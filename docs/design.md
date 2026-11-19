@@ -500,6 +500,10 @@ Fast path versus brute force (llevant's contract, kept):
 
      This goes beyond point sampling in TGeoChecker and Geant4, and is the checker's
      strongest claim.
+  - **Each logical volume is checked once, not once per instance.** Its daughters and
+    their transforms are in its own frame, so a problem found there is the same in every
+    instance of it. It is reported once, with how many instances it affects. On ATLAS
+    that means 9,459 volumes to check, not 29·10⁶ instances.
 - Later: volumes per volume or material (llevant's line-based estimator with an honest
   sigma), and fingerprints to diff two versions of a geometry.
 
@@ -1002,16 +1006,17 @@ The port keeps each module's tests (unit tests and property tests against brute 
 
 - **Descent.** With the mother as default, the next event at a level is the nearest daughter
   entry or the mother's exit. MANY rules 1–3 apply (section 6).
-- **Depth.** Detector hierarchies run about 10–20 levels deep *(to verify)*. Budget for
-  depth 16 and more. llevant's per-level private state was about 240 words per ray at 8
+- **Depth.** ATLAS, the reference model (section 12), is 12 levels deep; other detector
+  hierarchies may run deeper *(to verify)*. Budget for depth 16 and more. llevant's per-level private state was about 240 words per ray at 8
   levels, held in local memory (decision 0015), which is too much here. So:
   - keep per-level state minimal: placement index, transform index, and the current
     interval, not copied matrices;
   - use a stackless or restart BVH traversal, not one stack per level;
   - inline childless volumes (section 4) to cut levels.
-- **Per-instance tables** (colours, visibility) stay compact: indices into per-volume or
-  per-material tables where possible. Detector geometries reach 10⁶–10⁷ placed instances
-  *(to verify)*.
+- **No per-instance tables.** ATLAS has 29·10⁶ physical instances (ROOT's count), so
+  colours and visibility are per volume, per placement or per material, never per
+  instance. An instance's number is computed from its path when it is needed (picks, the
+  inspector), not stored.
 
 **Decisions carried over:**
 
@@ -1096,6 +1101,41 @@ The crate prefix `csgr` is a proposal.
 
 ## 12. Milestones
 
+**Reference model: ATLAS** (decided 2026-11-19), as llevant has its own reference model.
+Visualising it is one of the project's goals.
+
+- **The file:** `geomAtlas.gdml`, 26 MB, exported by ROOT. It is kept outside the
+  repository (`~/SHAPER_tests/CSG/root_tests`), and tests that need it are skipped when
+  `CSGR_REFERENCE` does not name it.
+- **What ROOT 6.40.02 measures on it:**
+
+  | | |
+  |---|---|
+  | logical volumes | 9,459 |
+  | placements | 68,962 `physvol`s and 201 `divisionvol`s |
+  | physical instances | 29,046,948 |
+  | depth | 12 levels |
+  | world | 28 × 28 × 47 m |
+  | materials | 170 |
+  | solids | trd 2,959, arb8 2,827, tube 1,500, cone 803, trap 559, box 424, para 147, polycone 33, cutTube 6 |
+
+- **Each milestone records its timings on it**, as llevant does, with the machine and
+  thread count:
+  - read, build, cached load, memory;
+  - points and lines per second;
+  - a whole-detector slice;
+  - CPU and GPU renders, previews and still views;
+  - the check, by pass.
+- **Correctness on it:** points against ROOT's `FindNode`, and placements against
+  ROOT's node matrices, as the reader already does for 13 smaller files.
+- **It may contain overlaps.** They are findings, not test failures. The checker's report
+  on ATLAS is kept, compared with TGeoChecker's, and each difference is explained. The
+  planted-fault tests (milestone 4) are what prove the checker; ATLAS shows what it
+  finds on a real detector.
+- **Smaller files** in `~/SHAPER_tests/CSG/root_tests` and the convention cases cover CI,
+  which does not have ATLAS.
+- **First step:** the reader needs polycone, cutTube and divisionvol (task #30).
+
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.
 2. **Readers and reference:**
@@ -1128,7 +1168,7 @@ The crate prefix `csgr` is a proposal.
    - the Python module;
    - polycone, polyhedra and xtru if not done in milestone 2;
    - genericPolycone, multiUnion;
-   - grids for many-daughter mothers, residual programs for GEOUNED booleans;
+   - residual programs for GEOUNED booleans (octrees are in section 7);
    - volumes, fingerprints.
 
 ## 13. Open questions
