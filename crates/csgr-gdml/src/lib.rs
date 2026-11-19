@@ -8,13 +8,16 @@
 //! with expressions ([`eval`]) and source spans ([`xml`]) added.
 
 pub mod convention;
+pub mod division;
 pub mod eval;
 pub mod model;
 pub mod reader;
 pub mod xml;
 
+pub use division::{CellCopy, Expansion};
 pub use model::{
-    BoolOp, Boolean, Component, Composition, Document, Element, ElementKind, Isotope, Material,
-    Notice, Physvol, Placement, Shape, Solid, Span, Src, State, Volume, VolumeKind, ZPlane,
+    Axis, BoolOp, Boolean, Component, Composition, Division, Document, Element, ElementKind,
+    Isotope, Material, Notice, Physvol, Placement, Shape, Solid, Span, Src, State, Volume,
+    VolumeKind, ZPlane,
 };
 pub use reader::{ReadError, read_file, read_str};

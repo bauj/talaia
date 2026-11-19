@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 
 use csgr_gdml::{
-    BoolOp, Component, Composition, Document, ElementKind, Shape, State, VolumeKind, read_str,
+    Axis, BoolOp, Component, Composition, Document, ElementKind, Shape, State, VolumeKind, read_str,
 };
 
 /// A document around `defines`, `solids` and the world's `physvols`, plus extra volumes.
@@ -409,6 +409,104 @@ fn cut_tube_normals_are_unitless() {
     );
 }
 
+/// The division of the volume named `name`, expanded.
+fn expand(doc: &Document, name: &str) -> (csgr_gdml::Division, csgr_gdml::Expansion) {
+    let v = doc.volumes.iter().find(|v| v.name == name).unwrap();
+    let VolumeKind::Volume { solid, .. } = v.kind else {
+        panic!("an assembly")
+    };
+    let d = v.divisions[0].clone();
+    let e = d.expand(&doc.solids[solid].shape).unwrap();
+    (d, e)
+}
+
+/// Where the cell's point `q` lands in the mother.
+fn to_mother(c: &csgr_gdml::CellCopy, q: [f64; 3]) -> [f64; 3] {
+    c.transform.apply_inv(q)
+}
+
+#[test]
+fn divisions_as_geant4_and_root_expand_them() {
+    let solids = r#"
+  <box name="slab" x="10" y="2" z="2" lunit="cm"/>
+  <tube name="ring" rmin="1" rmax="5" z="2" deltaphi="360" aunit="deg"/>
+  <tube name="cell" rmax="1" z="1" deltaphi="1"/>"#;
+    let volumes = r#"
+  <volume name="c"><materialref ref="Vac"/><solidref ref="cell"/></volume>
+  <volume name="bx"><materialref ref="Vac"/><solidref ref="slab"/>
+   <divisionvol axis="kXAxis" number="4" width="2" offset="1" unit="cm"><volumeref ref="c"/></divisionvol>
+  </volume>
+  <volume name="ph"><materialref ref="Vac"/><solidref ref="ring"/>
+   <divisionvol axis="kPhi" number="4" offset="-360" unit="deg"><volumeref ref="c"/></divisionvol>
+  </volume>
+  <volume name="rh"><materialref ref="Vac"/><solidref ref="ring"/>
+   <divisionvol axis="kRho" width="1.5" unit="mm"><volumeref ref="c"/></divisionvol>
+  </volume>"#;
+    let physvols = r#"
+   <physvol><volumeref ref="bx"/></physvol>
+   <physvol><volumeref ref="ph"/></physvol>
+   <physvol><volumeref ref="rh"/></physvol>"#;
+    let doc = read(&gdml("", solids, volumes, physvols));
+
+    // x: offset from -dx, copies centred and translated; numbered from 0.
+    let (d, e) = expand(&doc, "bx");
+    assert_eq!(
+        (d.axis, d.number, d.width, d.offset),
+        (Axis::X, 4, 20.0, 10.0)
+    );
+    assert_eq!(
+        e.shapes,
+        vec![Shape::Box {
+            x: 20.0,
+            y: 20.0,
+            z: 20.0
+        }]
+    );
+    let centres: Vec<f64> = e.copies.iter().map(|c| to_mother(c, [0.0; 3])[0]).collect();
+    assert_eq!(centres, vec![-30.0, -10.0, 10.0, 30.0]);
+    assert_eq!(
+        e.copies.iter().map(|c| c.number).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+
+    // φ: width from the number; -360° is 0°; the cell spans ±45° about x, rotated.
+    let (_, e) = expand(&doc, "ph");
+    let Shape::Tube {
+        rmin,
+        rmax,
+        startphi,
+        deltaphi,
+        ..
+    } = e.shapes[0]
+    else {
+        panic!("not a tube")
+    };
+    assert_eq!((rmin, rmax), (1.0, 5.0));
+    assert!(close(startphi, -PI / 4.0) && close(deltaphi, PI / 2.0));
+    let p = to_mother(&e.copies[1], [3.0, 0.0, 0.0]);
+    assert!(
+        close(p[0], -3.0 / 2f64.sqrt()) && close(p[1], 3.0 / 2f64.sqrt()),
+        "{p:?}"
+    );
+
+    // ρ: the number from the width (⌊4 / 1.5⌋ = 2), one ring per copy, in place.
+    let (_, e) = expand(&doc, "rh");
+    let radii: Vec<(f64, f64)> = e
+        .shapes
+        .iter()
+        .map(|s| match s {
+            Shape::Tube { rmin, rmax, .. } => (*rmin, *rmax),
+            _ => panic!("not a tube"),
+        })
+        .collect();
+    assert_eq!(radii, vec![(1.0, 2.5), (2.5, 4.0)]);
+    assert!(
+        e.copies
+            .iter()
+            .all(|c| c.transform.is_identity_linear() && c.transform.disp() == [0.0; 3])
+    );
+}
+
 fn error(s: &str) -> (String, usize) {
     let e = read_str(s).expect_err("should fail");
     (e.message, e.line)
@@ -481,6 +579,85 @@ fn errors_say_what_and_where() {
             bad_solid(r#"  <cutTube name="ct" rmax="1" z="1" lowZ="-1" highX="1"/>"#),
             "the high normal [1.0, 0.0, 0.0] must point up along z",
             11,
+        ),
+        (
+            gdml(
+                "",
+                r#"  <tube name="t" rmax="5" z="2" deltaphi="360" aunit="deg"/>"#,
+                r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="t"/></volume>
+  <volume name="d"><materialref ref="Vac"/><solidref ref="t"/>
+   <divisionvol axis="kPhi" number="4"><volumeref ref="c"/></divisionvol>
+  </volume>"#,
+                r#"   <physvol><volumeref ref="d"/></physvol>"#,
+            ),
+            "<divisionvol> has no unit",
+            16,
+        ),
+        (
+            gdml(
+                "",
+                r#"  <tube name="t" rmax="5" z="2" deltaphi="360" aunit="deg"/>"#,
+                r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="t"/></volume>
+  <volume name="d"><materialref ref="Vac"/><solidref ref="t"/>
+   <divisionvol axis="kPhi" number="4" unit="mm"><volumeref ref="c"/></divisionvol>
+  </volume>"#,
+                r#"   <physvol><volumeref ref="d"/></physvol>"#,
+            ),
+            "is not a unit of angle",
+            16,
+        ),
+        (
+            gdml(
+                "",
+                r#"  <tube name="t" rmax="5" z="2" deltaphi="360" aunit="deg"/>"#,
+                r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="t"/></volume>
+  <volume name="d"><materialref ref="Vac"/><solidref ref="t"/>
+   <divisionvol axis="kW" number="4" unit="mm"><volumeref ref="c"/></divisionvol>
+  </volume>"#,
+                r#"   <physvol><volumeref ref="d"/></physvol>"#,
+            ),
+            "unknown axis 'kW'",
+            16,
+        ),
+        (
+            gdml(
+                "",
+                r#"  <tube name="t" rmax="5" z="2" deltaphi="360" aunit="deg"/>"#,
+                r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="t"/></volume>
+  <volume name="d"><materialref ref="Vac"/><solidref ref="t"/>
+   <divisionvol axis="kZAxis" unit="mm"><volumeref ref="c"/></divisionvol>
+  </volume>"#,
+                r#"   <physvol><volumeref ref="d"/></physvol>"#,
+            ),
+            "number 0 and width 0",
+            16,
+        ),
+        (
+            gdml(
+                "",
+                r#"  <tube name="t" rmax="5" z="2" deltaphi="360" aunit="deg"/>"#,
+                r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="t"/></volume>
+  <volume name="d"><materialref ref="Vac"/><solidref ref="t"/>
+   <divisionvol axis="kZAxis" number="3" width="1" offset="0.5" unit="mm"><volumeref ref="c"/></divisionvol>
+  </volume>"#,
+                r#"   <physvol><volumeref ref="d"/></physvol>"#,
+            ),
+            "3 copies of width 1 from offset 0.5 overrun the axis's extent 2",
+            16,
+        ),
+        (
+            gdml(
+                "",
+                r#"  <tube name="t" rmax="5" z="2" deltaphi="360" aunit="deg"/>"#,
+                r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="t"/></volume>
+  <volume name="d"><materialref ref="Vac"/><solidref ref="t"/>
+   <divisionvol axis="kZAxis" width="1" unit="mm"><volumeref ref="c"/></divisionvol>
+   <physvol><volumeref ref="c"/></physvol>
+  </volume>"#,
+                r#"   <physvol><volumeref ref="d"/></physvol>"#,
+            ),
+            "has a <divisionvol> and other content",
+            15,
         ),
         (
             bad_solid(r#"  <sphere name="s" rmax="1" deltatheta="1"/>"#),

@@ -5,7 +5,22 @@ fn main() {
     for path in std::env::args().skip(1) {
         match csgr_gdml::read_file(path.as_ref()) {
             Ok(doc) => {
-                let placements: usize = doc.volumes.iter().map(|v| v.physvols.len()).sum();
+                // Division copies count as placements, expanded as the engine will.
+                let copies = |v: &csgr_gdml::Volume| -> usize {
+                    let csgr_gdml::VolumeKind::Volume { solid, .. } = v.kind else {
+                        return 0;
+                    };
+                    let mother = &doc.solids[solid].shape;
+                    v.divisions
+                        .iter()
+                        .map(|d| d.expand(mother).map_or(0, |e| e.copies.len()))
+                        .sum()
+                };
+                let placements: usize = doc
+                    .volumes
+                    .iter()
+                    .map(|v| v.physvols.len() + copies(v))
+                    .sum();
                 println!(
                     "{path}: ok, {} materials, {} solids, {} volumes, {placements} placements, world '{}', {} notices",
                     doc.materials.len(),

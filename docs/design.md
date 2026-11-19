@@ -143,6 +143,14 @@ Then, sharing their lowering with ROOT (section 3.2):
 - `scaledSolid`, `reflectedSolid`;
 - `assembly`;
 - `divisionvol` and `replicavol`, expanded;
+  - a `divisionvol` is kept as written, and `Division::expand` gives its copies, as
+    Geant4's division parameterisations and ROOT's `Divide` build them: the cell is the
+    divided volume's solid cut to its range (the `volumeref`'s own solid is replaced; its
+    daughters and material are kept), the offset is measured from the axis's low end
+    (−half length, rmin, startphi), copies are numbered from 0 as in Geant4;
+  - supported: box along x, y, z; tube along z, ρ, φ; cone and polycone along φ. Cones and
+    polycones along ρ or z come later;
+  - a divided volume holds nothing else; `unit` is required (Geant4);
 - `physvol` with `scale`.
 
 Read and ignored: `<matrix>`, optical surfaces, auxiliary data. Later: `<file>` (modular
@@ -1148,7 +1156,10 @@ Visualising it is one of the project's goals.
   finds on a real detector.
 - **Smaller files** in `~/SHAPER_tests/CSG/root_tests` and the convention cases cover CI,
   which does not have ATLAS.
-- **First step:** the reader needs polycone, cutTube and divisionvol (task #30).
+- **First step, done 2026-11-20:** the reader reads it whole, with polycone, cutTube and
+  divisionvol (task #30): 9,258 volumes, 97,221 placements once divisions are expanded,
+  29,046,948 physical instances and depth 12, as ROOT. Its 28,259 division copies match
+  ROOT's nodes (cell shapes and matrices, relative 1e-13).
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.

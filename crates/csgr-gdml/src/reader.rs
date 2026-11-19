@@ -20,9 +20,9 @@ use csgr::Vec3;
 
 use crate::eval::{Dim, Scope, unit};
 use crate::model::{
-    BoolOp, Boolean, Component, Composition, Document, Element as GdmlElement, ElementKind,
-    Isotope, Material, Notice, Physvol, Placement, Shape, Solid, Span, Src, State, Volume,
-    VolumeKind, ZPlane,
+    Axis, BoolOp, Boolean, Component, Composition, Division, Document, Element as GdmlElement,
+    ElementKind, Isotope, Material, Notice, Physvol, Placement, Shape, Solid, Span, Src, State,
+    Volume, VolumeKind, ZPlane,
 };
 use crate::xml::{self, Element};
 
@@ -376,6 +376,7 @@ fn read_root(root: &Element) -> Result<Document, E> {
         );
     }
     r.check_cycles()?;
+    r.check_divisions()?;
     r.repeated_names();
     Ok(Document {
         solids: r.solids,
@@ -1121,9 +1122,11 @@ impl Reader {
         let assembly = el.name == "assembly";
         let (mut solid, mut material) = (None, None);
         let mut physvols = Vec::new();
+        let mut divisions = Vec::new();
         for c in &el.children {
             match c.name.as_str() {
                 "physvol" => physvols.push(self.physvol(c)?),
+                "divisionvol" => divisions.push(self.division(c)?),
                 "solidref" if !assembly => {
                     let name = attr_ref(c)?;
                     solid = Some(self.solid_names.resolve(name, c.span.start).ok_or_else(
@@ -1154,7 +1157,7 @@ impl Reader {
                     c,
                     format!("<auxiliary> in {} is read and ignored", label(el)),
                 ),
-                "replicavol" | "divisionvol" | "paramvol" => {
+                "replicavol" | "paramvol" => {
                     return err(
                         c.span.start,
                         format!("<{}> in {} is not supported yet", c.name, label(el)),
@@ -1167,6 +1170,17 @@ impl Reader {
                     );
                 }
             }
+        }
+        // Geant4 and ROOT both make the division the divided volume's only content.
+        if !divisions.is_empty() && (divisions.len() > 1 || !physvols.is_empty() || assembly) {
+            return err(
+                el.span.start,
+                format!(
+                    "{} has a <divisionvol> and other content: a divided volume holds only \
+                     its division, and cannot be an <assembly>",
+                    label(el)
+                ),
+            );
         }
         let kind = if assembly {
             VolumeKind::Assembly
@@ -1185,8 +1199,98 @@ impl Reader {
             file_name: required_name(el)?.to_string(),
             kind,
             physvols,
+            divisions,
             src: src_of(el),
         })
+    }
+
+    /// A `<divisionvol>` as written. `unit` is required, as in Geant4 (ROOT takes its
+    /// default length unit even for φ), and must suit the axis.
+    fn division(&self, el: &Element) -> Result<Division, E> {
+        let axis = match el.value("axis") {
+            Some("kXAxis") => Axis::X,
+            Some("kYAxis") => Axis::Y,
+            Some("kZAxis") => Axis::Z,
+            Some("kRho") => Axis::Rho,
+            Some("kPhi") => Axis::Phi,
+            Some(a) => {
+                return err(
+                    el.span.start,
+                    format!("{} has an unknown axis '{a}'", label(el)),
+                );
+            }
+            None => return err(el.span.start, format!("{} has no axis", label(el))),
+        };
+        if el.attr("unit").is_none() {
+            return err(el.span.start, format!("{} has no unit", label(el)));
+        }
+        let dim = if axis == Axis::Phi {
+            Dim::Angle
+        } else {
+            Dim::Length
+        };
+        let u = self.unit(el, "unit", dim, "")?;
+        let number = match self.num(el, "number", 1.0)? {
+            None => 0,
+            Some(v) if v.fract() == 0.0 && (0.0..9.0e15).contains(&v) => v as i64,
+            Some(v) => {
+                return err(
+                    el.span.start,
+                    format!("{} number {v} is not a whole number ≥ 0", label(el)),
+                );
+            }
+        };
+        let mut volume = None;
+        for c in &el.children {
+            match c.name.as_str() {
+                "volumeref" => {
+                    let name = attr_ref(c)?;
+                    volume = Some(self.volume_names.resolve(name, c.span.start).ok_or_else(
+                        || E {
+                            message: format!("<volumeref ref='{name}'> names no volume"),
+                            at: c.span.start,
+                        },
+                    )?);
+                }
+                _ => {
+                    return err(
+                        c.span.start,
+                        format!("unsupported {} in {}", label(c), label(el)),
+                    );
+                }
+            }
+        }
+        Ok(Division {
+            name: el.value("name").map(str::to_string),
+            volume: volume.ok_or_else(|| E {
+                message: format!("{} has no <volumeref>", label(el)),
+                at: el.span.start,
+            })?,
+            axis,
+            number,
+            width: self.num_or(el, "width", 0.0, u)?,
+            offset: self.num_or(el, "offset", 0.0, u)?,
+            src: src_of(el),
+        })
+    }
+
+    /// Every division expands against its volume's solid (once all solids are read).
+    fn check_divisions(&self) -> Result<(), E> {
+        for v in &self.volumes {
+            let VolumeKind::Volume { solid, .. } = v.kind else {
+                continue;
+            };
+            for d in &v.divisions {
+                if let Err(m) = d.expand(&self.solids[solid].shape) {
+                    let at = d.src.span.start;
+                    return err(
+                        at,
+                        format!("<divisionvol> in <volume name='{}'>: {m}", v.file_name),
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn physvol(&self, el: &Element) -> Result<Physvol, E> {
@@ -1274,7 +1378,11 @@ impl Reader {
                 format!("solid '{}' uses itself", s.file_name),
             );
         }
-        let volume_deps = |i: usize| self.volumes[i].physvols.iter().map(|p| p.volume).collect();
+        let volume_deps = |i: usize| {
+            let v = &self.volumes[i];
+            let placed = v.physvols.iter().map(|p| p.volume);
+            placed.chain(v.divisions.iter().map(|d| d.volume)).collect()
+        };
         if let Some(i) = find_cycle(self.volumes.len(), volume_deps) {
             let v = &self.volumes[i];
             return err(

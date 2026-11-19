@@ -244,6 +244,9 @@ pub struct Volume {
     pub file_name: String,
     pub kind: VolumeKind,
     pub physvols: Vec<Physvol>,
+    /// `<divisionvol>`s, as written: at most one, and then no `physvol`. Their copies come
+    /// from [`Division::expand`].
+    pub divisions: Vec<Division>,
     pub src: Src,
 }
 
@@ -335,6 +338,33 @@ pub enum VolumeKind {
     Volume { solid: usize, material: String },
     /// An `assembly`: no solid, no material.
     Assembly,
+}
+
+/// A `<divisionvol>`: its volume is cut along `axis` into copies of `volume`, whose
+/// daughters and material each copy takes, and whose solid is replaced by the cell shape
+/// computed from the divided volume's (as Geant4 and ROOT do).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Division {
+    pub name: Option<String>,
+    /// Index in [`Document::volumes`].
+    pub volume: usize,
+    pub axis: Axis,
+    /// 0 when absent; then `width` gives the count.
+    pub number: i64,
+    /// mm or rad; 0 when absent, and then `number` gives the width.
+    pub width: f64,
+    /// From the low end of the axis (−half length, rmin, startphi); mm or rad.
+    pub offset: f64,
+    pub src: Src,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    X,
+    Y,
+    Z,
+    Rho,
+    Phi,
 }
 
 #[derive(Clone, Debug, PartialEq)]
