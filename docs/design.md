@@ -34,7 +34,8 @@ Inputs:
   format (section 3.2), not through ROOT's GDML export. Section 3.3 explains why.
 
 **Inspiration and code source: llevant** (the MCNP geometry engine, `/storage/Projects/llevant`).
-Its licence allows the reuse and its developers agreed. CSGRenderer is a new project, not a
+Its developers agreed to the reuse, and to the ported code being distributed under
+CSGRenderer's licence, LGPL-2.1-or-later (decided 2026-11-19; llevant itself is EUPL-1.2). CSGRenderer is a new project, not a
 fork: llevant's data model is MCNP's (half-space cells, universes, fills, lattices), while
 this one is GDML/ROOT's (bounded solids, logical and physical volumes, mother material by
 default). What is ported is listed in section 9.
@@ -228,9 +229,9 @@ Geometry
 Volume     { name, kind: Solid { solid, material } | Assembly,
              placements: span (in definition order), bvh over placement boxes,
              depth (max levels below) }
-Placement  { name, copy_number, volume, transform: Affine (mother ← daughter),
+Placement  { name, copy_number, volume, transform: Affine (mother → daughter),
              many: bool, bbox in the mother frame }
-Affine     { linear: 3×3, translation, kind: Rigid | Reflection | General }
+Affine     { linear: 3×3, translation, inverse linear: 3×3, kind: Rigid | Reflection | General }
 Material   { name, density (g/cm3), composition: Vec<(element or isotope, mass fraction)>,
              state, temperature }
 ```
@@ -245,9 +246,16 @@ Material   { name, density (g/cm3), composition: Vec<(element or isotope, mass f
   - Geant4 instead imprints GDML assemblies into the parent and renames the placements, so
     paths differ between the two oracles *(to verify)*.
 - **Transforms:**
-  - Rigid and reflection transforms keep llevant's fast inverse (the transpose).
-  - General transforms (scaled shapes) store their inverse, and the ray parameter t is
-    mapped between frames.
+  - **Direction (pinned 2026-11-19):** a placement's transform maps the mother frame into
+    the daughter's, `local = linear · p + translation`, as llevant's do; this is the
+    direction tracing uses. Both formats give the other direction (ROOT's
+    `LocalToMaster`, Geant4's `G4Transform3D` of a `physvol`), so readers build it with
+    `Affine::from_local_to_parent`, which inverts it. Boolean operand transforms follow
+    the same rule: they map the first solid's frame into the second's.
+  - Every transform stores the inverse of its linear part. For rigid and reflection
+    transforms it is the transpose (llevant's fast inverse), so it stays exact.
+  - Under general transforms (scaled shapes) the ray parameter t is mapped between
+    frames.
   - Quadrics and planes are closed under any affine map. A torus is closed only under
     rigid maps and reflections.
 - **Divisions and replicas** are expanded into explicit placements at import. A
@@ -329,7 +337,8 @@ Lowering rules:
     pin it with tests against ROOT and Geant4 (section 11), using asymmetric solids and
     non-trivial rotations, before anything else depends on it.
   - **ROOT exporter:** raw matrices, so there is no convention to guess. Test that a node's
-    matrix maps daughter to mother, as `TGeoMatrix::LocalToMaster` does.
+    matrix maps daughter to mother, as `TGeoMatrix::LocalToMaster` does, before
+    `Affine::from_local_to_parent` inverts it (section 4).
 
 **Boxes** come from the solid's parameters and are exact and cheap, so llevant's LP is not
 needed at first:
@@ -821,9 +830,10 @@ The crate prefix `csgr` is a proposal.
   have to look up overrides along its path, and neither GDML nor ROOT can store them.
 - **Structural edits** (add, delete, duplicate a placement; change a solid's type; change
   a material): which ones are needed early?
-- **Repository:** a new git repo here, its CI (Linux and Windows, GPU tests on lavapipe as
-  llevant does, PyROOT and geant4_pybind in a CI image for the oracles), and its licence
-  (llevant's).
+- **Repository:** its CI (Linux and Windows, GPU tests on lavapipe as llevant does, PyROOT
+  and geant4_pybind in a CI image for the oracles). *Decided 2026-11-19:* the git repo is
+  here, and the licence is LGPL-2.1-or-later, as ROOT's; llevant's developers agreed in
+  writing to their ported code being distributed under it.
 
 ## References
 

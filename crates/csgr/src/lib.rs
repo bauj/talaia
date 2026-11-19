@@ -1,0 +1,19 @@
+//! csgr: an exact geometry engine for constructive solid geometry read from
+//! GDML and ROOT (design.md).
+//!
+//! Milestone 1 holds the core maths, ported from llevant: points and
+//! directions ([`vec3`]), affine maps ([`transform`]), boxes ([`bbox`]),
+//! surfaces ([`surface`]), solid programs ([`expr`]) and the BVH ([`bvh`]).
+//! The modules are public while the geometry model is built on them; the
+//! API will narrow once queries exist.
+
+pub mod bbox;
+pub mod bvh;
+pub mod expr;
+pub mod surface;
+pub mod transform;
+pub mod vec3;
+
+pub use bbox::Aabb;
+pub use transform::{Affine, Kind, TransformError};
+pub use vec3::Vec3;
