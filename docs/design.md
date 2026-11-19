@@ -26,6 +26,14 @@ in Rust:
     overlaps can be broken by hand while watching them (section 8);
   - edits written back to the input.
 
+**Later: scores and tallies projected on the geometry.** These are results that a transport
+code computed on this geometry: Geant4 scorers and scoring meshes, per-volume scores,
+MCNP-style tallies. They will be drawn over it, a value per volume colouring that volume, and
+mesh values drawn over the slices and the 3D views. This follows llevant's fields and its
+Results workspace (llevant `docs/internals/rendering.md` "Fields", `docs/guide/viewer.md` "Tally
+results"). Read those in full before designing it. Not in the first version, but the
+data model and the views must not rule it out (section 12, item 8).
+
 Inputs:
 
 - **GDML**, from any producer: Geant4 applications, CAD→CSG converters, hand-written files,
@@ -730,7 +738,8 @@ ROOT exporter's reader. A `.root` file is refused with the command that exports 
   - a box: `{"lo": [x, y, z], "hi": [x, y, z]}`, or `null` when empty;
   - lengths are in mm, angles in degrees, densities in g/cm3.
 
-Not taken from llevant: MCNP fields and tallies (`--field`, `--tally`) and lattices.
+Not taken from llevant: lattices. Fields and tallies (`--field`, `--tally`) are not taken
+yet; they come back with scores and tallies on the geometry (section 1, section 12 item 8).
 
 ## 8. Interactivity and editing
 
@@ -997,7 +1006,7 @@ The port keeps each module's tests (unit tests and property tests against brute 
 | `llevant-render`: `colours`, `scale`, `shading` (direct PBR, decision 0007), `png`, `legend`, `labels`, `ghost` | as is or adapted | material looks keyed by name |
 | viewer: `view3d` (`backend`, `reproject` (0006), `passes` and its shaders, `budget`), `slice` (`tracer`, `grid`, `labels`), `camera`, `navigation`, `pick`, `cuts`, `theme`, `tasks`/`jobs` | adapted | the UI-thread rule (decision 0008) and the tracing-latency design (0013) kept |
 | `llevant-gpu` `patch.rs` | adapted | in-place GPU patches during drafts, with the slack area |
-| `llevant-cli`: `info`, `bbox`, `locate`, `trace`, `slice`, `render`, `check`, `materials`, `view`; `common`/`args` (formats, exit status, `--threads`, stdin) | adapted | section 7.3: names and paths for numbers, `--volume` for `--universe`, `check` with two passes; `--field`, `--tally` dropped |
+| `llevant-cli`: `info`, `bbox`, `locate`, `trace`, `slice`, `render`, `check`, `materials`, `view`; `common`/`args` (formats, exit status, `--threads`, stdin) | adapted | section 7.3: names and paths for numbers, `--volume` for `--universe`, `check` with two passes; `--field`, `--tally` left for later (section 1) |
 | `llevant-scene`: `query.rs`, `hiding.rs`, `index.rs`, `store.rs` | adapted | rules by name instead of number; the cache (section 8.7) |
 | viewer: `gizmo.rs`, `app/drag.rs`, `app/editing.rs`, the inspector panels, `selection.rs`, `ruler.rs`, `marks.rs`, undo history, view file | adapted | edit placements and solid parameters instead of card text |
 | viewer: MCNP card text, `input_edits`, FMESH `mesh/`, `Source`; `llevant-scene` `source/`, `labels.rs` | no | MCNP |
@@ -1169,7 +1178,11 @@ Visualising it is one of the project's goals.
    - polycone, polyhedra and xtru if not done in milestone 2;
    - genericPolycone, multiUnion;
    - residual programs for GEOUNED booleans (octrees are in section 7);
-   - volumes, fingerprints.
+   - volumes, fingerprints;
+   - **scores and tallies projected on the geometry** (section 1): per-volume values and
+     meshes read from transport results, drawn over slices and 3D views, following
+     llevant's fields (`llevant-scene` `Field`, `llevant-render` `FieldLook`, the Results
+     workspace).
 
 ## 13. Open questions
 
