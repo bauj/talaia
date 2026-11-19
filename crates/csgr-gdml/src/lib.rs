@@ -1,6 +1,20 @@
 //! csgr-gdml: the GDML reader (design.md, sections 3.1 and 5).
 //!
-//! For now it holds the transform convention ([`convention`]), pinned against ROOT and
-//! Geant4 before the parser depends on it.
+//! [`read_file`] and [`read_str`] give a [`Document`]: solids, volumes and placements with
+//! every value evaluated (mm, radians) and the byte span of every element and value.
+//! [`convention`] holds the transform convention, pinned against ROOT and Geant4.
+//!
+//! Ported from SHAPER's GDML reader (`ExchangePlugin_GDMLReader`, LGPL-2.1-or-later),
+//! with expressions ([`eval`]) and source spans ([`xml`]) added.
 
 pub mod convention;
+pub mod eval;
+pub mod model;
+pub mod reader;
+pub mod xml;
+
+pub use model::{
+    BoolOp, Boolean, Document, Notice, Physvol, Placement, Shape, Solid, Span, Src, Volume,
+    VolumeKind,
+};
+pub use reader::{ReadError, read_file, read_str};

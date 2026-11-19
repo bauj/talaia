@@ -1,0 +1,404 @@
+//! The GDML reader: values, defines, names, notices, spans and errors.
+
+use std::f64::consts::PI;
+
+use csgr_gdml::{BoolOp, Document, Shape, VolumeKind, read_str};
+
+/// A document around `defines`, `solids` and the world's `physvols`, plus extra volumes.
+fn gdml(defines: &str, solids: &str, volumes: &str, physvols: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+ <define>
+{defines}
+ </define>
+ <materials>
+  <material name="Vac" Z="1"><D value="1e-20"/><atom value="1.008"/></material>
+ </materials>
+ <solids>
+  <box name="WorldBox" x="1" y="1" z="1" lunit="m"/>
+{solids}
+ </solids>
+ <structure>
+{volumes}
+  <volume name="World"><materialref ref="Vac"/><solidref ref="WorldBox"/>
+{physvols}
+  </volume>
+ </structure>
+ <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>
+"#
+    )
+}
+
+fn read(s: &str) -> Document {
+    read_str(s).unwrap_or_else(|e| panic!("{e}\n{s}"))
+}
+
+fn shape<'a>(doc: &'a Document, name: &str) -> &'a Shape {
+    &doc.solids.iter().find(|s| s.name == name).unwrap().shape
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-12 * (1.0 + b.abs())
+}
+
+#[test]
+fn every_solid_with_units_and_expressions() {
+    let solids = r#"
+  <box name="b" x="2*cm" y="LEN" z="LEN/2" lunit="mm"/>
+  <tube name="t" rmin="1" rmax="2" z="3" deltaphi="90" aunit="deg" lunit="cm"/>
+  <cone name="c" rmin1="1" rmax1="2" rmin2="3" rmax2="4" z="5" startphi="0.5" deltaphi="1"/>
+  <sphere name="s" rmax="10" deltaphi="360" starttheta="10" deltatheta="80" aunit="deg"/>
+  <torus name="to" rmin="1" rmax="2" rtor="10" deltaphi="pi"/>
+  <eltube name="e" dx="1" dy="2" dz="3"/>
+  <ellipsoid name="el" ax="1" by="2" cz="3" zcut2="2.5"/>
+  <trd name="td" x1="1" x2="2" y1="3" y2="4" z="5"/>
+  <para name="pa" x="1" y="2" z="3" alpha="10" theta="20" phi="30" aunit="deg"/>
+  <trap name="tp" z="1" theta="0.1" phi="0.2" y1="2" x1="3" x2="4" alpha1="0.3"
+        y2="5" x3="6" x4="7" alpha2="0.4"/>
+  <arb8 name="a8" v1x="1" v1y="2" v2x="3" v2y="4" v3x="5" v3y="6" v4x="7" v4y="8"
+        v5x="9" v5y="10" v6x="11" v6y="12" v7x="13" v7y="14" v8x="15" v8y="16" dz="17"/>
+  <intersection name="i"><first ref="b"/><second ref="t"/></intersection>"#;
+    let doc = read(&gdml(
+        r#"  <constant name="LEN" value="3*mm"/>"#,
+        solids,
+        "",
+        "",
+    ));
+
+    assert_eq!(
+        *shape(&doc, "b"),
+        Shape::Box {
+            x: 20.0,
+            y: 3.0,
+            z: 1.5
+        }
+    );
+    let Shape::Tube {
+        rmin,
+        rmax,
+        z,
+        startphi,
+        deltaphi,
+    } = *shape(&doc, "t")
+    else {
+        panic!()
+    };
+    assert_eq!((rmin, rmax, z, startphi), (10.0, 20.0, 30.0, 0.0));
+    assert!(close(deltaphi, PI / 2.0));
+    assert!(matches!(
+        shape(&doc, "c"),
+        Shape::Cone {
+            rmin2: 3.0,
+            startphi: 0.5,
+            deltaphi: 1.0,
+            ..
+        }
+    ));
+    let Shape::Sphere {
+        starttheta,
+        deltatheta,
+        deltaphi,
+        ..
+    } = *shape(&doc, "s")
+    else {
+        panic!()
+    };
+    assert!(close(starttheta, PI / 18.0) && close(deltatheta, 80.0 * PI / 180.0));
+    assert!(close(deltaphi, 2.0 * PI));
+    assert!(
+        matches!(shape(&doc, "to"), Shape::Torus { rtor: 10.0, deltaphi, .. } if close(*deltaphi, PI))
+    );
+    assert_eq!(
+        *shape(&doc, "e"),
+        Shape::Eltube {
+            dx: 1.0,
+            dy: 2.0,
+            dz: 3.0
+        }
+    );
+    assert_eq!(
+        *shape(&doc, "el"),
+        Shape::Ellipsoid {
+            ax: 1.0,
+            by: 2.0,
+            cz: 3.0,
+            zcut1: None,
+            zcut2: Some(2.5)
+        }
+    );
+    assert_eq!(
+        *shape(&doc, "td"),
+        Shape::Trd {
+            x1: 1.0,
+            x2: 2.0,
+            y1: 3.0,
+            y2: 4.0,
+            z: 5.0
+        }
+    );
+    assert!(matches!(shape(&doc, "pa"), Shape::Para { alpha, .. } if close(*alpha, PI / 18.0)));
+    assert!(matches!(
+        shape(&doc, "tp"),
+        Shape::Trap {
+            x4: 7.0,
+            alpha2: 0.4,
+            ..
+        }
+    ));
+    let Shape::Arb8 { vertices, dz } = shape(&doc, "a8") else {
+        panic!()
+    };
+    assert_eq!(
+        (vertices[0], vertices[7], *dz),
+        ([1.0, 2.0], [15.0, 16.0], 17.0)
+    );
+    let Shape::Boolean(b) = shape(&doc, "i") else {
+        panic!()
+    };
+    assert_eq!(b.op, BoolOp::Intersection);
+    assert_eq!(doc.solids[b.first].name, "b");
+    assert_eq!(doc.solids[b.second].name, "t");
+}
+
+#[test]
+fn defines_refs_and_spans() {
+    let defines = r#"
+  <constant name="HALF" value="0.5"/>
+  <variable name="n" value="4"/>
+  <quantity name="len" type="length" value="2" unit="cm"/>
+  <expression name="twice">2*len</expression>
+  <position name="p" x="twice" y="-len" z="HALF" unit="mm"/>
+  <rotation name="r" x="90" y="0" z="n*10" unit="deg"/>
+  <scale name="flip" x="1" y="-1" z="1"/>"#;
+    let volumes = r#"  <volume name="v"><materialref ref="Vac"/><solidref ref="b"/></volume>"#;
+    let physvols = r#"   <physvol name="pv" copynumber="n+1"><volumeref ref="v"/>
+    <positionref ref="p"/><rotationref ref="r"/><scaleref ref="flip"/></physvol>
+   <physvol><volumeref ref="v"/><position name="q" x="1" unit="cm"/></physvol>"#;
+    let src = gdml(
+        defines,
+        r#"  <box name="b" x="len" y="len" z="len"/>"#,
+        volumes,
+        physvols,
+    );
+    let doc = read(&src);
+
+    let world = &doc.volumes[doc.world];
+    assert_eq!(world.name, "World");
+    let pv = &world.physvols[0];
+    assert_eq!((pv.name.as_deref(), pv.copy_number), (Some("pv"), 5));
+    assert_eq!(doc.volumes[pv.volume].name, "v");
+    let p = &pv.placement;
+    assert_eq!(p.position, [40.0, -20.0, 0.5]);
+    assert!(close(p.rotation[0], PI / 2.0) && close(p.rotation[2], 40.0 * PI / 180.0));
+    assert_eq!(p.scale, [1.0, -1.0, 1.0]);
+    // A ref's source is the <define> entry it names.
+    let ps = p.position_src.as_ref().unwrap();
+    assert!(src[ps.span.clone()].starts_with(r#"<position name="p""#));
+    assert_eq!(&src[ps.attr("x").unwrap().clone()], "twice");
+    let pv2 = &world.physvols[1];
+    assert_eq!((pv2.name.as_deref(), pv2.copy_number), (None, 0));
+    assert_eq!(pv2.placement.position, [10.0, 0.0, 0.0]);
+    assert_eq!(
+        &src[pv2.placement.position_src.as_ref().unwrap().span.clone()],
+        r#"<position name="q" x="1" unit="cm"/>"#
+    );
+    // Solid and volume spans cover their elements.
+    let b = doc.solids.iter().find(|s| s.name == "b").unwrap();
+    assert_eq!(
+        &src[b.src.span.clone()],
+        r#"<box name="b" x="len" y="len" z="len"/>"#
+    );
+    assert_eq!(&src[b.src.attr("y").unwrap().clone()], "len");
+    let v = &doc.volumes[pv.volume];
+    assert_eq!(&src[v.src.span.clone()], volumes.trim());
+    assert!(matches!(&v.kind, VolumeKind::Volume { material, .. } if material == "Vac"));
+}
+
+#[test]
+fn names_defined_twice_follow_root() {
+    // The same solid name twice: each reference takes the latest definition before it.
+    let solids = r#"
+  <box name="b" x="1" y="1" z="1"/>
+  <box name="b" x="2" y="2" z="2"/>"#;
+    let volumes = r#"
+  <volume name="v"><materialref ref="Vac"/><solidref ref="b"/></volume>
+  <volume name="v"><materialref ref="Vac"/><solidref ref="b"/>
+   <physvol name="in"><volumeref ref="v"/></physvol></volume>"#;
+    let physvols = r#"   <physvol name="pv"><volumeref ref="v"/></physvol>"#;
+    let doc = read(&gdml("", solids, volumes, physvols));
+    let names: Vec<_> = doc.solids.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["WorldBox", "b", "b_2"]);
+    let vnames: Vec<_> = doc.volumes.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(vnames, ["v", "v_2", "World"]);
+    // The second `v` places the first one, and the world the second one.
+    assert_eq!(doc.volumes[1].physvols[0].volume, 0);
+    assert_eq!(doc.volumes[doc.world].physvols[0].volume, 1);
+    let VolumeKind::Volume { solid, .. } = doc.volumes[1].kind else {
+        panic!()
+    };
+    assert_eq!(doc.solids[solid].name, "b_2");
+    let notes: Vec<_> = doc.notices.iter().map(|n| n.message.as_str()).collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("solid 'b' is defined 2 times")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("volume 'v' is defined 2 times")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn notices_for_what_is_not_taken_as_is() {
+    let defines = r#"  <matrix name="m" coldim="1" values="1 2"/>"#;
+    let volumes = r#"  <volume name="v"><materialref ref="Vac"/><solidref ref="t"/>
+   <auxiliary auxtype="SensDet" auxvalue="x"/></volume>"#;
+    let doc = read(&gdml(
+        defines,
+        r#"  <tube name="t" rmax="1" z="2"/>"#,
+        volumes,
+        "",
+    ));
+    let notes: Vec<_> = doc.notices.iter().map(|n| n.message.as_str()).collect();
+    assert_eq!(notes.len(), 4, "{notes:?}");
+    assert!(notes[0].contains("<matrix name='m'> is read and ignored"));
+    assert!(notes[1].contains("<materials> is not read yet"));
+    assert!(notes[2].contains("<tube name='t'> has no deltaphi: taken as a full turn"));
+    assert!(notes[3].contains("<auxiliary> in <volume name='v'>"));
+    assert!(matches!(shape(&doc, "t"), Shape::Tube { deltaphi, .. } if close(*deltaphi, 2.0 * PI)));
+}
+
+#[test]
+fn assemblies_have_no_solid() {
+    let volumes = r#"
+  <volume name="v"><materialref ref="Vac"/><solidref ref="b"/></volume>
+  <assembly name="as"><physvol name="a1"><volumeref ref="v"/></physvol>
+   <physvol name="a2"><volumeref ref="v"/><position name="d" x="5"/></physvol></assembly>"#;
+    let physvols = r#"   <physvol name="pa"><volumeref ref="as"/></physvol>"#;
+    let doc = read(&gdml(
+        "",
+        r#"  <box name="b" x="1" y="1" z="1"/>"#,
+        volumes,
+        physvols,
+    ));
+    let a = &doc.volumes[1];
+    assert_eq!(
+        (a.name.as_str(), &a.kind, a.physvols.len()),
+        ("as", &VolumeKind::Assembly, 2)
+    );
+}
+
+/// The error for a document, with its line.
+fn error(s: &str) -> (String, usize) {
+    let e = read_str(s).expect_err("should fail");
+    (e.message, e.line)
+}
+
+#[test]
+fn errors_say_what_and_where() {
+    let bad_solid = |solid: &str| gdml("", solid, "", "");
+    // In `gdml`: defines on line 4, solids 11, volumes 14, the world 15, its physvols 16,
+    // setup 19.
+    let cases: Vec<(String, &str, usize)> = vec![
+        (
+            bad_solid(r#"  <polycone name="pc" deltaphi="1"/>"#),
+            "unsupported solid <polycone name='pc'>",
+            11,
+        ),
+        (
+            bad_solid(r#"  <sphere name="s" rmax="1" deltatheta="1"/>"#),
+            "<sphere name='s'> has no deltaphi",
+            11,
+        ),
+        (
+            bad_solid(r#"  <box name="b" x="1" y="2*inch" z="1"/>"#),
+            "unknown name 'inch'",
+            11,
+        ),
+        (
+            bad_solid(r#"  <box name="b" x="1" y="1" z="1" lunit="deg"/>"#),
+            "is not a unit of length",
+            11,
+        ),
+        (
+            bad_solid(r#"  <box name="b" x="1" y="1"/>"#),
+            "<box name='b'> has no z",
+            11,
+        ),
+        (
+            bad_solid(r#"  <union name="u"><first ref="nope"/><second ref="WorldBox"/></union>"#),
+            "<first ref='nope'> names no solid",
+            11,
+        ),
+        (
+            bad_solid(r#"  <union name="u"><first ref="u"/><second ref="WorldBox"/></union>"#),
+            "solid 'u' uses itself",
+            11,
+        ),
+        (
+            gdml(r#"  <constant name="mm" value="2"/>"#, "", "", ""),
+            "built-in name",
+            4,
+        ),
+        (
+            gdml(
+                "",
+                "",
+                "",
+                r#"   <physvol><volumeref ref="World"/></physvol>"#,
+            ),
+            "volume 'World' is placed inside itself",
+            15,
+        ),
+        (
+            gdml(
+                "",
+                r#"  <box name="b" x="1" y="1" z="1"/>"#,
+                r#"  <volume name="v"><materialref ref="Vac"/><solidref ref="b"/></volume>"#,
+                r#"   <physvol><volumeref ref="v"/><scale name="s" x="2"/></physvol>"#,
+            ),
+            "only 1 or -1 (a mirror) is supported",
+            16,
+        ),
+        (
+            gdml(
+                "",
+                "",
+                r#"  <volume name="v"><solidref ref="WorldBox"/></volume>"#,
+                "",
+            ),
+            "has no <materialref>",
+            14,
+        ),
+        (
+            gdml("", "", "", "").replace(r#"<world ref="World"/>"#, r#"<world ref="Nope"/>"#),
+            "<world ref='Nope'> names no volume",
+            19,
+        ),
+        (
+            gdml("", "", r#"  <assembly name="as"/>"#, "")
+                .replace(r#"<world ref="World"/>"#, r#"<world ref="as"/>"#),
+            "is an <assembly>",
+            19,
+        ),
+        (
+            "<gdml><solids><box name='b' x='1'></solids></gdml>".into(),
+            "",
+            1,
+        ),
+    ];
+    for (src, want, line) in cases {
+        let (message, got_line) = error(&src);
+        assert!(
+            message.contains(want),
+            "{message:?} should contain {want:?}"
+        );
+        assert_eq!(got_line, line, "{message}");
+    }
+}

@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 csgr = { path = "../csgr" }
+quick-xml = "0.41"
 
 [lints]
 workspace = true

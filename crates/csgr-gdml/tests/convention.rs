@@ -2,9 +2,8 @@
 //!
 //! `tests/data/convention/<case>.gdml` and the matching `.golden` files are written by
 //! `tools/oracle/gdml_convention.py`. Each golden file holds ROOT's node matrices and the
-//! node ROOT's `FindNode` returns for random points. The scenes are rebuilt here by hand
-//! from the same parameters, because the parser does not exist yet. Once it does, the
-//! reader can load the `.gdml` files and replay the same golden data.
+//! node ROOT's `FindNode` returns for random points. Each case is read by the reader, and
+//! its boxes and booleans are located by brute force here.
 //!
 //! Every solid is asymmetric and every angle distinct and not a multiple of 90°, so a
 //! transposed rotation, a wrong axis order or a wrong sign changes the answers. The test
@@ -15,6 +14,7 @@ use std::path::PathBuf;
 
 use csgr::{Affine, Vec3};
 use csgr_gdml::convention::{operand_transform, physvol_transform, rotation};
+use csgr_gdml::{BoolOp, Document, Placement, Shape};
 
 // ---------------------------------------------------------------------------------------
 // Golden files
@@ -67,7 +67,7 @@ fn read_golden(case: &str) -> Golden {
 }
 
 // ---------------------------------------------------------------------------------------
-// Scenes, rebuilt by hand from the parameters in tools/oracle/gdml_convention.py
+// Scenes, from the reader
 
 /// Which convention a scene is built with: the pinned one, or the pinned one with the
 /// physvol and boolean rotations swapped (the classic bug), to check that the data
@@ -78,32 +78,26 @@ enum Convention {
     Swapped,
 }
 
-/// GDML angles in degrees → radians.
-fn deg(a: [f64; 3]) -> Vec3 {
-    a.map(f64::to_radians)
-}
-
-fn pv_t(c: Convention, pos: Vec3, rot_deg: [f64; 3], scale: Vec3) -> Affine {
-    let a = deg(rot_deg);
+fn pv_t(c: Convention, p: &Placement) -> Affine {
     match c {
-        Convention::Pinned => physvol_transform(pos, a, scale).unwrap(),
+        Convention::Pinned => p.physvol_transform().unwrap(),
         Convention::Swapped => {
-            let r = rotation(a);
-            let lin = [0, 1, 2].map(|i| [0, 1, 2].map(|j| r[i][j] * scale[j]));
-            Affine::from_local_to_parent(lin, pos).unwrap()
+            let r = rotation(p.rotation);
+            let lin = [0, 1, 2].map(|i| [0, 1, 2].map(|j| r[i][j] * p.scale[j]));
+            Affine::from_local_to_parent(lin, p.position).unwrap()
         }
     }
 }
 
-fn op_t(c: Convention, pos: Vec3, rot_deg: [f64; 3]) -> Affine {
+fn op_t(c: Convention, p: &Placement) -> Affine {
     match c {
-        Convention::Pinned => operand_transform(pos, deg(rot_deg)).unwrap(),
-        Convention::Swapped => physvol_transform(pos, deg(rot_deg), [1.0; 3]).unwrap(),
+        Convention::Pinned => operand_transform(p.position, p.rotation).unwrap(),
+        Convention::Swapped => physvol_transform(p.position, p.rotation, [1.0; 3]).unwrap(),
     }
 }
 
 enum Solid {
-    /// Half-lengths (GDML gives full lengths).
+    /// Half-lengths.
     Box(Vec3),
     /// Each operand with its engine transform (boolean frame → operand frame).
     Union(Box<(Solid, Affine)>, Box<(Solid, Affine)>),
@@ -125,124 +119,68 @@ impl Solid {
 }
 
 struct Pv {
-    name: &'static str,
+    name: String,
     /// Engine transform: mother → daughter.
     t: Affine,
     solid: Solid,
     daughters: Vec<Pv>,
 }
 
-/// Boxes from GDML full lengths.
-fn bx(x: f64, y: f64, z: f64) -> Solid {
-    Solid::Box([x / 2.0, y / 2.0, z / 2.0])
-}
-fn a_box() -> Solid {
-    bx(20.0, 40.0, 60.0)
-}
-fn b_box() -> Solid {
-    bx(8.0, 14.0, 30.0)
-}
-fn first(s: Solid) -> Box<(Solid, Affine)> {
-    Box::new((s, Affine::IDENTITY))
-}
-fn pv(name: &'static str, t: Affine, solid: Solid) -> Pv {
-    Pv {
-        name,
-        t,
-        solid,
-        daughters: Vec::new(),
+fn solid(doc: &Document, i: usize, c: Convention) -> Solid {
+    match &doc.solids[i].shape {
+        Shape::Box { x, y, z } => Solid::Box([x / 2.0, y / 2.0, z / 2.0]),
+        Shape::Boolean(b) => {
+            let first = Box::new((solid(doc, b.first, c), op_t(c, &b.first_placement)));
+            let second = Box::new((solid(doc, b.second, c), op_t(c, &b.second_placement)));
+            match b.op {
+                BoolOp::Union => Solid::Union(first, second),
+                BoolOp::Subtraction => Solid::Subtraction(first, second),
+                BoolOp::Intersection => unreachable!("no intersection in the cases"),
+            }
+        }
+        s => panic!("no brute-force solid for {s:?}"),
     }
 }
 
-const ROT: [f64; 3] = [30.0, 40.0, 50.0];
-const POS: Vec3 = [12.0, -21.0, 33.0];
-const NO_SCALE: Vec3 = [1.0; 3];
+/// The daughters of volume `v`.
+fn daughters(doc: &Document, v: usize, c: Convention) -> Vec<Pv> {
+    doc.volumes[v]
+        .physvols
+        .iter()
+        .map(|p| {
+            let csgr_gdml::VolumeKind::Volume { solid: s, .. } = doc.volumes[p.volume].kind else {
+                panic!("no assemblies in the cases");
+            };
+            Pv {
+                name: p.name.clone().expect("named physvols"),
+                t: pv_t(c, &p.placement),
+                solid: solid(doc, s, c),
+                daughters: daughters(doc, p.volume, c),
+            }
+        })
+        .collect()
+}
 
-/// The daughters of the world for each case.
 fn scene(case: &str, c: Convention) -> Vec<Pv> {
-    let ident = |pos: Vec3| pv_t(c, pos, [0.0; 3], NO_SCALE);
-    match case {
-        "physvol_rot_x" => vec![pv(
-            "pvA",
-            pv_t(c, [0.0; 3], [35.0, 0.0, 0.0], NO_SCALE),
-            a_box(),
-        )],
-        "physvol_rot_y" => vec![pv(
-            "pvA",
-            pv_t(c, [0.0; 3], [0.0, 35.0, 0.0], NO_SCALE),
-            a_box(),
-        )],
-        "physvol_rot_z" => vec![pv(
-            "pvA",
-            pv_t(c, [0.0; 3], [0.0, 0.0, 35.0], NO_SCALE),
-            a_box(),
-        )],
-        // physvol_refs_units is the same placement through refs, in cm and rad.
-        "physvol_rot_xyz" | "physvol_refs_units" => {
-            vec![pv("pvA", pv_t(c, POS, ROT, NO_SCALE), a_box())]
-        }
-        "physvol_mirror" => {
-            let l = Solid::Union(
-                first(a_box()),
-                Box::new((b_box(), op_t(c, [14.0, 9.0, 5.0], [0.0; 3]))),
-            );
-            vec![pv("pvL", pv_t(c, POS, ROT, [-1.0, 1.0, 1.0]), l)]
-        }
-        "physvol_nested" => {
-            let mut outer = pv(
-                "pvO",
-                pv_t(c, [30.0, -10.0, 5.0], [10.0, 20.0, 30.0], NO_SCALE),
-                bx(120.0, 90.0, 150.0),
-            );
-            outer.daughters.push(pv(
-                "pvA",
-                pv_t(c, [-15.0, 10.0, 20.0], [-25.0, 15.0, 60.0], NO_SCALE),
-                a_box(),
-            ));
-            vec![outer]
-        }
-        "bool_union_second" => {
-            let u = Solid::Union(first(a_box()), Box::new((b_box(), op_t(c, POS, ROT))));
-            vec![pv("pvU", ident([0.0; 3]), u)]
-        }
-        "bool_subtraction_second" => {
-            let s = Solid::Subtraction(
-                first(a_box()),
-                Box::new((b_box(), op_t(c, [6.0, -9.0, 14.0], ROT))),
-            );
-            vec![pv("pvS", ident([0.0; 3]), s)]
-        }
-        "bool_first" => {
-            let u = Solid::Union(
-                Box::new((a_box(), op_t(c, [-7.0, 4.0, 9.0], ROT))),
-                Box::new((b_box(), op_t(c, [20.0, 5.0, -10.0], [-20.0, 35.0, 15.0]))),
-            );
-            vec![pv("pvU", ident([0.0; 3]), u)]
-        }
-        "bool_in_rotated_physvol" => {
-            let u = Solid::Union(
-                first(a_box()),
-                Box::new((b_box(), op_t(c, [14.0, 9.0, 5.0], [-20.0, 35.0, 15.0]))),
-            );
-            vec![pv("pvU", pv_t(c, POS, ROT, NO_SCALE), u)]
-        }
-        _ => panic!("no scene for case {case}"),
-    }
+    let doc = csgr_gdml::read_file(&data_dir().join(format!("{case}.gdml")))
+        .unwrap_or_else(|e| panic!("{case}.gdml: {e}"));
+    daughters(&doc, doc.world, c)
 }
 
-const CASES: [&str; 11] = [
-    "physvol_rot_x",
-    "physvol_rot_y",
-    "physvol_rot_z",
-    "physvol_rot_xyz",
-    "physvol_refs_units",
-    "physvol_mirror",
-    "physvol_nested",
-    "bool_union_second",
-    "bool_subtraction_second",
-    "bool_first",
-    "bool_in_rotated_physvol",
-];
+/// The cases: every `.gdml` in the data directory.
+fn cases() -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(data_dir())
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.unwrap().path();
+            (p.extension()? == "gdml")
+                .then(|| p.file_stem().unwrap().to_string_lossy().into_owned())
+        })
+        .collect();
+    out.sort();
+    assert_eq!(out.len(), 11, "cases: {out:?}");
+    out
+}
 
 /// Points closer than this to a boundary (mm) are skipped: they test tolerance, not the
 /// convention.
@@ -262,7 +200,7 @@ fn locate(world: &[Pv], p: Vec3) -> Option<String> {
                 return None;
             }
             if m > 0.0 {
-                path.push(d.name);
+                path.push(&d.name);
                 daughters = &d.daughters;
                 q = local;
                 continue 'down;
@@ -314,7 +252,8 @@ fn mismatches(case: &str, c: Convention, g: &Golden) -> (usize, usize, Vec<Strin
 
 #[test]
 fn node_matrices_match_root() {
-    for case in CASES {
+    for case in cases() {
+        let case = case.as_str();
         let g = read_golden(case);
         let world = scene(case, Convention::Pinned);
         let mut by_path = BTreeMap::new();
@@ -341,7 +280,8 @@ fn node_matrices_match_root() {
 
 #[test]
 fn points_locate_as_in_root() {
-    for case in CASES {
+    for case in cases() {
+        let case = case.as_str();
         let g = read_golden(case);
         let (bad, skipped, shown) = mismatches(case, Convention::Pinned, &g);
         assert!(
@@ -364,7 +304,8 @@ fn points_locate_as_in_root() {
 
 #[test]
 fn swapped_convention_is_caught() {
-    for case in CASES {
+    for case in cases() {
+        let case = case.as_str();
         let g = read_golden(case);
         let (bad, _, _) = mismatches(case, Convention::Swapped, &g);
         assert!(

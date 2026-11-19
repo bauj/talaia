@@ -1,0 +1,234 @@
+//! What the reader gives: a GDML document as plain data.
+//!
+//! Every value is evaluated, in mm and radians, with no `<define>` reference left.
+//! Every element keeps where it came from in the file ([`Src`]), for write-back
+//! (design.md, section 8.6). References between solids and volumes are indices.
+
+use std::ops::Range;
+
+use csgr::{Affine, TransformError, Vec3};
+
+use crate::convention;
+
+/// Bytes of the source file.
+pub type Span = Range<usize>;
+
+/// Where an element and its attribute values are in the file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Src {
+    /// From `<` to the end of the element.
+    pub span: Span,
+    /// The raw value of each attribute, between the quotes.
+    pub attrs: Vec<(String, Span)>,
+}
+
+impl Src {
+    pub fn attr(&self, name: &str) -> Option<&Span> {
+        self.attrs.iter().find(|a| a.0 == name).map(|a| &a.1)
+    }
+}
+
+/// A GDML file.
+#[derive(Clone, Debug)]
+pub struct Document {
+    /// In file order. Booleans refer to earlier entries.
+    pub solids: Vec<Solid>,
+    /// `volume`s and `assembly`s, in file order.
+    pub volumes: Vec<Volume>,
+    /// Index in `volumes` of the volume `<setup><world>` names.
+    pub world: usize,
+    /// What the reader did not take as it is: elements read and ignored, defaults it
+    /// chose, names defined twice. Never errors: those stop the reading.
+    pub notices: Vec<Notice>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notice {
+    pub message: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Solid {
+    /// Unique in the document: the name in the file, or `<name>_2`, `<name>_3`… when the
+    /// file defines it again.
+    pub name: String,
+    /// The name in the file.
+    pub file_name: String,
+    pub shape: Shape,
+    pub src: Src,
+}
+
+/// A solid's parameters, as GDML gives them (full or half lengths as in the file), in mm
+/// and radians.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shape {
+    /// Full lengths.
+    Box { x: f64, y: f64, z: f64 },
+    /// `z` is the full length.
+    Tube {
+        rmin: f64,
+        rmax: f64,
+        z: f64,
+        startphi: f64,
+        deltaphi: f64,
+    },
+    /// `z` is the full length.
+    Cone {
+        rmin1: f64,
+        rmax1: f64,
+        rmin2: f64,
+        rmax2: f64,
+        z: f64,
+        startphi: f64,
+        deltaphi: f64,
+    },
+    Sphere {
+        rmin: f64,
+        rmax: f64,
+        startphi: f64,
+        deltaphi: f64,
+        starttheta: f64,
+        deltatheta: f64,
+    },
+    Torus {
+        rmin: f64,
+        rmax: f64,
+        rtor: f64,
+        startphi: f64,
+        deltaphi: f64,
+    },
+    /// Half-axes and half length.
+    Eltube { dx: f64, dy: f64, dz: f64 },
+    /// Semi-axes; a cut is `None` when the file has no such attribute.
+    Ellipsoid {
+        ax: f64,
+        by: f64,
+        cz: f64,
+        zcut1: Option<f64>,
+        zcut2: Option<f64>,
+    },
+    /// Full lengths.
+    Trd {
+        x1: f64,
+        x2: f64,
+        y1: f64,
+        y2: f64,
+        z: f64,
+    },
+    /// Full lengths.
+    Para {
+        x: f64,
+        y: f64,
+        z: f64,
+        alpha: f64,
+        theta: f64,
+        phi: f64,
+    },
+    /// Full lengths.
+    Trap {
+        z: f64,
+        theta: f64,
+        phi: f64,
+        y1: f64,
+        x1: f64,
+        x2: f64,
+        alpha1: f64,
+        y2: f64,
+        x3: f64,
+        x4: f64,
+        alpha2: f64,
+    },
+    /// The (x, y) vertices v1…v8 (v1–v4 at −dz) and the half height.
+    Arb8 { vertices: [[f64; 2]; 8], dz: f64 },
+    /// Boxed: two placements with their sources make it far larger than the others.
+    Boolean(Box<Boolean>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoolOp {
+    Union,
+    Subtraction,
+    Intersection,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Boolean {
+    pub op: BoolOp,
+    /// Indices in [`Document::solids`].
+    pub first: usize,
+    pub second: usize,
+    /// `firstposition`/`firstrotation`; identity when absent.
+    pub first_placement: Placement,
+    pub second_placement: Placement,
+}
+
+/// A position, rotation and scale as GDML gives them. What they mean depends on where
+/// they are (design.md, section 5): see [`Placement::physvol_transform`] and
+/// [`Placement::operand_transform`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placement {
+    /// mm.
+    pub position: Vec3,
+    /// The GDML angles, in radians.
+    pub rotation: Vec3,
+    /// 1 or −1 per axis (a mirror); only a `physvol` has one.
+    pub scale: Vec3,
+    /// The elements holding the values: inline, or the `<define>` entry a ref names.
+    pub position_src: Option<Src>,
+    pub rotation_src: Option<Src>,
+    pub scale_src: Option<Src>,
+}
+
+impl Default for Placement {
+    fn default() -> Placement {
+        Placement {
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            position_src: None,
+            rotation_src: None,
+            scale_src: None,
+        }
+    }
+}
+
+impl Placement {
+    /// The engine transform (mother → daughter) of a `physvol` placed this way.
+    pub fn physvol_transform(&self) -> Result<Affine, TransformError> {
+        convention::physvol_transform(self.position, self.rotation, self.scale)
+    }
+
+    /// The engine transform (boolean → operand) of a boolean operand placed this way.
+    pub fn operand_transform(&self) -> Result<Affine, TransformError> {
+        convention::operand_transform(self.position, self.rotation)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Volume {
+    /// Unique in the document, as [`Solid::name`].
+    pub name: String,
+    pub file_name: String,
+    pub kind: VolumeKind,
+    pub physvols: Vec<Physvol>,
+    pub src: Src,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum VolumeKind {
+    /// A `volume`: a solid (index in [`Document::solids`]) and a material name.
+    Volume { solid: usize, material: String },
+    /// An `assembly`: no solid, no material.
+    Assembly,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Physvol {
+    pub name: Option<String>,
+    /// Index in [`Document::volumes`].
+    pub volume: usize,
+    pub copy_number: i64,
+    pub placement: Placement,
+    pub src: Src,
+}
