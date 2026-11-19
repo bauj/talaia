@@ -140,7 +140,16 @@ Then, sharing their lowering with ROOT (section 3.2):
 
 - `cutTube`, `hype`, `paraboloid`, `elcone`, `orb`;
 - `polycone`, `genericPolycone`, `polyhedra`, `xtru`;
+  - a polyhedra's zplane radii are distances to the sides (apothems), its first corner at
+    startphi (Geant4 and ROOT); `numsides` is required;
+  - an xtru keeps its vertices and sections as written, in file order (Geant4; ROOT
+    stores each section at its `zOrder`), clockwise or not; equal section z is a step
+    (ROOT reads it, Geant4 refuses it); a self-crossing polygon is a notice, as in ROOT;
+  - a genericPolycone (Geant4 only: ROOT does not read it) must not cross itself;
 - `scaledSolid`, `reflectedSolid`;
+  - `reflectedSolid` follows Geant4: the solid's point q is at `R·S·q + pos`, the rotation
+    not inverted (as for a boolean operand). ROOT calls it obsolete, ignores its units and
+    inverts the rotation;
 - `assembly`;
 - `divisionvol` and `replicavol`, expanded;
   - a `divisionvol` is kept as written, and `Division::expand` gives its copies, as
@@ -148,8 +157,20 @@ Then, sharing their lowering with ROOT (section 3.2):
     divided volume's solid cut to its range (the `volumeref`'s own solid is replaced; its
     daughters and material are kept), the offset is measured from the axis's low end
     (−half length, rmin, startphi), copies are numbered from 0 as in Geant4;
-  - supported: box along x, y, z; tube along z, ρ, φ; cone and polycone along φ. Cones and
-    polycones along ρ or z come later;
+  - a tube, cone or polycone over a full turn divides along φ from 0°, whatever its
+    startphi: Geant4 resets it, and ROOT reads such a tube or cone without one (ROOT keeps
+    a polycone's; geomD0's UCHT is the one place it shows). Over a full turn the copies may
+    wrap past 360°;
+  - copies that run past the end of the axis are kept as written, with a notice: ROOT
+    builds them (geomD0 has a 4 µm overrun), and the checker reports them as protrusions;
+  - supported: box along x, y, z; tube along z, ρ, φ; cone along z, φ; polycone and
+    polyhedra along z (within two consecutive planes, as ROOT asks; radii interpolated)
+    and φ (a polyhedra into cells of whole sides). Cones, polycones and polyhedra along ρ
+    are refused, by ROOT too;
+  - a `replicavol` is Geant4's replica, read as a division with Geant4's offset: along
+    x, y, z the copies are centred (the offset is unused, with a notice; ROOT would shift
+    them); along ρ and φ it is measured from r = 0 and φ = 0. `number`, `<width>` and a
+    `unit` on each value are required;
   - a divided volume holds nothing else; `unit` is required (Geant4);
 - `physvol` with `scale`.
 
@@ -421,6 +442,9 @@ Navigation follows Geant4 and ROOT, for non-overlapping (ONLY) placements:
 - Otherwise it is in the volume itself: the **mother material fills what the daughters do
   not**. There are no gaps, and no generated "rest" cells.
 - The world volume's solid bounds the geometry. A point outside it is `Outside`.
+- The world may be an assembly, as ROOT allows (Geant4 does not; geomAlice_itsv's world
+  is one; decided 2026-11-20). It has no solid: a point outside all its daughters is
+  `Outside`, and the reader gives a notice.
 
 **MANY placements** (ROOT's `AddNodeOverlap`), with ROOT's rules (`TGeoVolume.cxx`, class
 documentation):

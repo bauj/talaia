@@ -39,7 +39,8 @@ pub struct Document {
     pub isotopes: Vec<Isotope>,
     pub elements: Vec<Element>,
     pub materials: Vec<Material>,
-    /// Index in `volumes` of the volume `<setup><world>` names.
+    /// Index in `volumes` of the volume `<setup><world>` names: a volume, or an assembly
+    /// as ROOT allows (then the geometry has no world solid).
     pub world: usize,
     /// What the reader did not take as it is: elements read and ignored, defaults it
     /// chose, names defined twice. Never errors: those stop the reading.
@@ -164,16 +165,101 @@ pub enum Shape {
         deltaphi: f64,
         planes: Vec<ZPlane>,
     },
+    /// A polycone whose sections are regular polygons of `numsides` equal sides between
+    /// `startphi` and `startphi + deltaphi`, the first corner at `startphi`. A plane's rmin
+    /// and rmax are the distances from the axis to the sides (apothems, not corner radii),
+    /// as Geant4 and ROOT read them. The planes follow the polycone's rules.
+    Polyhedra {
+        startphi: f64,
+        deltaphi: f64,
+        numsides: u32,
+        planes: Vec<ZPlane>,
+    },
+    /// A polygon extruded through z sections, each a copy of it scaled about the origin
+    /// and shifted: at least 3 vertices, at least 2 sections, z never decreasing. The
+    /// vertices are as written, clockwise or not (Geant4 reverses an anticlockwise
+    /// polygon, ROOT reads both).
+    Xtru {
+        vertices: Vec<Vertex2>,
+        sections: Vec<Section>,
+    },
+    /// A full sphere.
+    Orb { r: f64 },
+    /// A tube whose inner and outer surfaces are hyperboloids: radius `rmin` (`rmax`) at
+    /// z = 0, opening at the stereo angle `inst` (`outst`) to the z axis, as written (the
+    /// sign does not matter). `z` is the full length.
+    Hype {
+        rmin: f64,
+        rmax: f64,
+        inst: f64,
+        outst: f64,
+        z: f64,
+    },
+    /// A paraboloid of revolution, radius `rlo` at z = −dz and `rhi` at z = +dz (`dz` is
+    /// the half length).
+    Paraboloid { rlo: f64, rhi: f64, dz: f64 },
+    /// An elliptical cone with its apex at z = zmax: the semi-axes at height z are
+    /// `dx·(zmax − z)` and `dy·(zmax − z)` (`dx`, `dy` unitless), cut at z = ±zcut. `zcut`
+    /// is as written; Geant4 and ROOT take it as at most zmax.
+    Elcone {
+        dx: f64,
+        dy: f64,
+        zmax: f64,
+        zcut: f64,
+    },
+    /// A polycone given by its (r, z) outline, as written: at least 3 points, r ≥ 0, the
+    /// outline not crossing itself.
+    GenericPolycone {
+        startphi: f64,
+        deltaphi: f64,
+        points: Vec<RzPoint>,
+    },
+    /// Another solid (index in [`Document::solids`]) scaled along x, y, z
+    /// about its origin; a negative factor mirrors it.
+    Scaled {
+        solid: usize,
+        scale: Vec3,
+        scale_src: Option<Src>,
+    },
+    /// Another solid (index in [`Document::solids`]) scaled (±1 mirrors), rotated and
+    /// moved: see [`Placement::reflected_transform`]. GDML's older way to mirror a solid.
+    Reflected { solid: usize, placement: Placement },
     /// Boxed: two placements with their sources make it far larger than the others.
     Boolean(Box<Boolean>),
 }
 
-/// A `<zplane>` of a polycone (later polyhedra), in mm.
+/// A `<zplane>` of a polycone or polyhedra, in mm.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ZPlane {
     pub z: f64,
     pub rmin: f64,
     pub rmax: f64,
+    pub src: Src,
+}
+
+/// An `<rzpoint>` of a genericPolycone, in mm.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RzPoint {
+    pub r: f64,
+    pub z: f64,
+    pub src: Src,
+}
+
+/// A `<twoDimVertex>` of an xtru, in mm.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Vertex2 {
+    pub x: f64,
+    pub y: f64,
+    pub src: Src,
+}
+
+/// A `<section>` of an xtru: at `z`, the polygon is scaled by `scale` (> 0) about the
+/// origin and then shifted by `offset`. Lengths in mm.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Section {
+    pub z: f64,
+    pub offset: [f64; 2],
+    pub scale: f64,
     pub src: Src,
 }
 
@@ -204,7 +290,7 @@ pub struct Placement {
     pub position: Vec3,
     /// The GDML angles, in radians.
     pub rotation: Vec3,
-    /// 1 or −1 per axis (a mirror); only a `physvol` has one.
+    /// 1 or −1 per axis (a mirror); only a `physvol` or a `reflectedSolid` has one.
     pub scale: Vec3,
     /// The elements holding the values: inline, or the `<define>` entry a ref names.
     pub position_src: Option<Src>,
@@ -234,6 +320,13 @@ impl Placement {
     /// The engine transform (boolean → operand) of a boolean operand placed this way.
     pub fn operand_transform(&self) -> Result<Affine, TransformError> {
         convention::operand_transform(self.position, self.rotation)
+    }
+
+    /// The engine transform (reflected solid → its solid) of a `reflectedSolid`: the
+    /// solid's point q is at `R·S·q + pos`, as Geant4 builds it (`G4Transform3D(R, pos) *
+    /// G4Scale3D(S)`, the rotation not inverted, as for a boolean operand).
+    pub fn reflected_transform(&self) -> Result<Affine, TransformError> {
+        convention::reflected_transform(self.position, self.rotation, self.scale)
     }
 }
 
@@ -353,8 +446,13 @@ pub struct Division {
     pub number: i64,
     /// mm or rad; 0 when absent, and then `number` gives the width.
     pub width: f64,
-    /// From the low end of the axis (−half length, rmin, startphi); mm or rad.
+    /// From the low end of the axis (−half length, rmin, startphi); mm or rad. For a
+    /// replica, as Geant4 takes it: unused along x, y, z (the copies are centred), from
+    /// the axis (r = 0, φ = 0) along ρ and φ.
     pub offset: f64,
+    /// A `<replicavol>`: Geant4's replica, read as a division with the offset above. Its
+    /// number and width are both given.
+    pub replica: bool,
     pub src: Src,
 }
 

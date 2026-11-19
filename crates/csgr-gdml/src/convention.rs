@@ -50,6 +50,19 @@ pub fn operand_transform(position: Vec3, angles: Vec3) -> Result<Affine, Transfo
     Affine::from_local_to_parent(rotation(angles), position)
 }
 
+/// The engine transform of a `reflectedSolid` from its position (mm), rotation angles
+/// (rad) and scale: it maps the reflected solid's frame into its solid's. Solid →
+/// reflected is `p = R·S·q + pos` (Geant4's `G4Transform3D(R, pos) * G4Scale3D(S)`).
+pub fn reflected_transform(
+    position: Vec3,
+    angles: Vec3,
+    scale: Vec3,
+) -> Result<Affine, TransformError> {
+    let r = rotation(angles);
+    let lin = [0, 1, 2].map(|i| [0, 1, 2].map(|j| r[i][j] * scale[j]));
+    Affine::from_local_to_parent(lin, position)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

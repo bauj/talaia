@@ -17,7 +17,7 @@ pub mod xml;
 pub use division::{CellCopy, Expansion};
 pub use model::{
     Axis, BoolOp, Boolean, Component, Composition, Division, Document, Element, ElementKind,
-    Isotope, Material, Notice, Physvol, Placement, Shape, Solid, Span, Src, State, Volume,
-    VolumeKind, ZPlane,
+    Isotope, Material, Notice, Physvol, Placement, RzPoint, Section, Shape, Solid, Span, Src,
+    State, Vertex2, Volume, VolumeKind, ZPlane,
 };
 pub use reader::{ReadError, read_file, read_str};

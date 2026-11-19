@@ -276,6 +276,20 @@ fn notices_for_what_is_not_taken_as_is() {
 }
 
 #[test]
+fn an_assembly_world_as_root_reads_it() {
+    let doc = read(
+        &gdml("", "", r#"  <assembly name="as"/>"#, "")
+            .replace(r#"<world ref="World"/>"#, r#"<world ref="as"/>"#),
+    );
+    assert_eq!(doc.volumes[doc.world].kind, VolumeKind::Assembly);
+    assert!(
+        doc.notices
+            .iter()
+            .any(|n| n.message.contains("is an <assembly>: read as ROOT does"))
+    );
+}
+
+#[test]
 fn assemblies_have_no_solid() {
     let volumes = r#"
   <volume name="v"><materialref ref="Vac"/><solidref ref="b"/></volume>
@@ -507,6 +521,359 @@ fn divisions_as_geant4_and_root_expand_them() {
     );
 }
 
+#[test]
+fn polyhedra_and_xtru_as_written() {
+    let solids = r#"
+  <polyhedra name="ph" startphi="22.5" deltaphi="360" numsides="8" aunit="deg" lunit="cm">
+   <zplane z="5" rmin="1" rmax="2"/>
+   <zplane z="-5" rmax="3"/>
+  </polyhedra>
+  <xtru name="x" lunit="cm">
+   <twoDimVertex x="0" y="0"/><twoDimVertex x="0" y="1"/><twoDimVertex x="1" y="0"/>
+   <section zOrder="0" zPosition="-1" xOffset="0.5" scalingFactor="2"/>
+   <section zOrder="1" zPosition="1"/>
+   <section zOrder="5" zPosition="1" yOffset="1"/>
+  </xtru>
+  <xtru name="bow">
+   <twoDimVertex x="0" y="0"/><twoDimVertex x="1" y="1"/><twoDimVertex x="1" y="0"/>
+   <twoDimVertex x="0" y="1"/>
+   <section zPosition="0"/><section zPosition="1"/>
+  </xtru>"#;
+    let doc = read(&gdml("", solids, "", ""));
+    let Shape::Polyhedra {
+        startphi,
+        deltaphi,
+        numsides,
+        planes,
+    } = shape(&doc, "ph")
+    else {
+        panic!("not a polyhedra")
+    };
+    assert!(close(*startphi, PI / 8.0) && close(*deltaphi, 2.0 * PI));
+    assert_eq!(*numsides, 8);
+    let p: Vec<_> = planes.iter().map(|p| (p.z, p.rmin, p.rmax)).collect();
+    assert_eq!(p, vec![(50.0, 10.0, 20.0), (-50.0, 0.0, 30.0)]);
+
+    let Shape::Xtru { vertices, sections } = shape(&doc, "x") else {
+        panic!("not an xtru")
+    };
+    let v: Vec<_> = vertices.iter().map(|v| (v.x, v.y)).collect();
+    assert_eq!(v, vec![(0.0, 0.0), (0.0, 10.0), (10.0, 0.0)]);
+    let s: Vec<_> = sections.iter().map(|s| (s.z, s.offset, s.scale)).collect();
+    assert_eq!(
+        s,
+        vec![
+            (-10.0, [5.0, 0.0], 2.0),
+            (10.0, [0.0, 0.0], 1.0),
+            (10.0, [0.0, 10.0], 1.0)
+        ]
+    );
+    let notices: Vec<&str> = doc.notices.iter().map(|n| n.message.as_str()).collect();
+    for want in [
+        "two sections at z 10: kept as a step",
+        "section 2 has zOrder 5: file order kept",
+        "<xtru name='bow'>: polygon side 0 crosses side 2",
+    ] {
+        assert!(
+            notices.iter().any(|m| m.contains(want)),
+            "{want} in {notices:?}"
+        );
+    }
+}
+
+#[test]
+fn divisions_of_cones_polycones_and_polyhedra() {
+    let solids = r#"
+  <cone name="co" rmax1="1" rmax2="3" z="4" deltaphi="360" aunit="deg"/>
+  <polycone name="pc" startphi="10" deltaphi="360" aunit="deg">
+   <zplane z="2" rmax="5"/><zplane z="0" rmin="1" rmax="3"/><zplane z="-4" rmin="1" rmax="3"/>
+  </polycone>
+  <polyhedra name="ph" startphi="10" deltaphi="360" numsides="6" aunit="deg">
+   <zplane z="0" rmax="2"/><zplane z="4" rmax="4"/>
+  </polyhedra>
+  <tube name="tu" rmax="2" z="1" startphi="337.5" deltaphi="360" aunit="deg"/>
+  <tube name="cell" rmax="1" z="1" deltaphi="1"/>"#;
+    let div = |name: &str, solid: &str, d: &str| {
+        format!(
+            r#"  <volume name="{name}"><materialref ref="Vac"/><solidref ref="{solid}"/>
+   {d}<volumeref ref="c"/></divisionvol>
+  </volume>"#
+        )
+    };
+    let volumes = [
+        r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="cell"/></volume>"#.into(),
+        div(
+            "coz",
+            "co",
+            r#"<divisionvol axis="kZAxis" number="2" unit="mm">"#,
+        ),
+        div(
+            "pcz",
+            "pc",
+            r#"<divisionvol axis="kZAxis" number="2" width="1" offset="1" unit="mm">"#,
+        ),
+        div(
+            "phz",
+            "ph",
+            r#"<divisionvol axis="kZAxis" number="4" unit="mm">"#,
+        ),
+        div(
+            "php",
+            "ph",
+            r#"<divisionvol axis="kPhi" number="3" unit="deg">"#,
+        ),
+        div(
+            "tup",
+            "tu",
+            r#"<divisionvol axis="kPhi" number="16" offset="-360" unit="deg">"#,
+        ),
+        div(
+            "ovr",
+            "tu",
+            r#"<divisionvol axis="kZAxis" number="3" width="0.34" unit="mm">"#,
+        ),
+    ]
+    .join("\n");
+    let physvols: String = ["coz", "pcz", "phz", "php", "tup", "ovr"]
+        .iter()
+        .map(|v| format!("   <physvol><volumeref ref=\"{v}\"/></physvol>\n"))
+        .collect();
+    let doc = read(&gdml("", solids, &volumes, &physvols));
+
+    // A cone along z: radii interpolated, each cell its own cone, centred.
+    let (_, e) = expand(&doc, "coz");
+    let cones: Vec<_> = e
+        .shapes
+        .iter()
+        .map(|s| match s {
+            Shape::Cone {
+                rmax1, rmax2, z, ..
+            } => (*rmax1, *rmax2, *z),
+            _ => panic!("not a cone"),
+        })
+        .collect();
+    assert_eq!(cones, vec![(1.0, 2.0, 2.0), (2.0, 3.0, 2.0)]);
+    let zs: Vec<f64> = e.copies.iter().map(|c| to_mother(c, [0.0; 3])[2]).collect();
+    assert_eq!(zs, vec![-1.0, 1.0]);
+    assert_eq!(e.overrun, 0.0);
+
+    // A polycone along z, planes written downwards: z from the lowest plane (-4), the
+    // range [-3, -1] within the slab [-4, 0].
+    let (_, e) = expand(&doc, "pcz");
+    let Shape::Polycone { planes, .. } = &e.shapes[1] else {
+        panic!("not a polycone")
+    };
+    let p: Vec<_> = planes.iter().map(|p| (p.z, p.rmin, p.rmax)).collect();
+    assert_eq!(p, vec![(-0.5, 1.0, 3.0), (0.5, 1.0, 3.0)]);
+    let zs: Vec<f64> = e.copies.iter().map(|c| to_mother(c, [0.0; 3])[2]).collect();
+    assert_eq!(zs, vec![-2.5, -1.5]);
+
+    // A polyhedra along z keeps its sides; along φ, cells of two sides from startphi.
+    let (_, e) = expand(&doc, "phz");
+    let Shape::Polyhedra {
+        numsides, planes, ..
+    } = &e.shapes[3]
+    else {
+        panic!("not a polyhedra")
+    };
+    assert_eq!(*numsides, 6);
+    assert_eq!((planes[0].rmax, planes[1].rmax), (3.5, 4.0));
+    let (_, e) = expand(&doc, "php");
+    let Shape::Polyhedra {
+        startphi,
+        deltaphi,
+        numsides,
+        ..
+    } = &e.shapes[0]
+    else {
+        panic!("not a polyhedra")
+    };
+    assert_eq!(*numsides, 2);
+    assert!(close(*startphi, -PI / 3.0) && close(*deltaphi, 2.0 * PI / 3.0));
+    // Copy 0 is centred at 10° + 60° = 70°.
+    let p = to_mother(&e.copies[0], [1.0, 0.0, 0.0]);
+    assert!(close(p[0], 70f64.to_radians().cos()) && close(p[1], 70f64.to_radians().sin()));
+
+    // A full tube starts at 0 whatever its startphi (Geant4, ROOT): copy 0 at 11.25°.
+    let (_, e) = expand(&doc, "tup");
+    let p = to_mother(&e.copies[0], [1.0, 0.0, 0.0]);
+    assert!(close(p[1].atan2(p[0]), 11.25f64.to_radians()), "{p:?}");
+
+    // Copies running past the end are kept, with a notice.
+    let (_, e) = expand(&doc, "ovr");
+    assert!(close(e.overrun, 0.02));
+    assert!(
+        doc.notices
+            .iter()
+            .any(|n| n.message.contains("<volume name='ovr'>: the copies go"))
+    );
+}
+
+#[test]
+fn the_other_solids_as_geant4_reads_them() {
+    let defines = r#"  <scale name="sc" x="2" y="0.5" z="-1"/>"#;
+    let solids = r#"
+  <orb name="o" r="3" lunit="cm"/>
+  <hype name="h" rmin="1" rmax="4" inst="10" outst="20" z="6" aunit="deg" lunit="cm"/>
+  <paraboloid name="pa" rlo="5" rhi="1" dz="7"/>
+  <elcone name="ec" dx="0.5" dy="0.25" zmax="2" zcut="3" lunit="cm"/>
+  <genericPolycone name="gp" deltaphi="360" aunit="deg">
+   <rzpoint r="1" z="0"/><rzpoint r="2" z="0"/><rzpoint r="1" z="5"/>
+  </genericPolycone>
+  <scaledSolid name="ss"><solidref ref="o"/><scaleref ref="sc"/></scaledSolid>
+  <reflectedSolid name="rs" solid="o" sx="-1" rz="90" dx="1" aunit="deg" lunit="cm"/>"#;
+    let doc = read(&gdml(defines, solids, "", ""));
+    assert_eq!(shape(&doc, "o"), &Shape::Orb { r: 30.0 });
+    let Shape::Hype {
+        rmin,
+        rmax,
+        inst,
+        outst,
+        z,
+    } = *shape(&doc, "h")
+    else {
+        panic!("not a hype")
+    };
+    assert_eq!((rmin, rmax, z), (10.0, 40.0, 60.0));
+    assert!(close(inst, 10f64.to_radians()) && close(outst, 20f64.to_radians()));
+    assert_eq!(
+        shape(&doc, "pa"),
+        &Shape::Paraboloid {
+            rlo: 5.0,
+            rhi: 1.0,
+            dz: 7.0
+        }
+    );
+    // dx, dy are ratios: lunit leaves them alone.
+    assert_eq!(
+        shape(&doc, "ec"),
+        &Shape::Elcone {
+            dx: 0.5,
+            dy: 0.25,
+            zmax: 20.0,
+            zcut: 30.0
+        }
+    );
+    let Shape::GenericPolycone { points, .. } = shape(&doc, "gp") else {
+        panic!("not a genericPolycone")
+    };
+    assert_eq!(points.len(), 3);
+    let Shape::Scaled {
+        solid,
+        scale,
+        scale_src,
+    } = shape(&doc, "ss")
+    else {
+        panic!("not a scaledSolid")
+    };
+    assert_eq!(
+        (doc.solids[*solid].name.as_str(), *scale),
+        ("o", [2.0, 0.5, -1.0])
+    );
+    assert!(scale_src.is_some());
+
+    // reflectedSolid: the solid's (1, 0, 0) is mirrored to (-1, 0, 0), turned by +90°
+    // about z to (0, -1, 0) and moved by (10, 0, 0) mm, as Geant4 builds it.
+    let Shape::Reflected { solid, placement } = shape(&doc, "rs") else {
+        panic!("not a reflectedSolid")
+    };
+    assert_eq!(doc.solids[*solid].name, "o");
+    let t = placement.reflected_transform().unwrap();
+    let p = t.apply_inv([1.0, 0.0, 0.0]);
+    assert!(
+        close(p[0], 10.0) && close(p[1], -1.0) && p[2].abs() < 1e-12,
+        "{p:?}"
+    );
+
+    let notices: Vec<&str> = doc.notices.iter().map(|n| n.message.as_str()).collect();
+    for want in [
+        "rlo 5 > rhi 1, read as ROOT does",
+        "zcut 30 > zmax 20: kept as written",
+    ] {
+        assert!(
+            notices.iter().any(|m| m.contains(want)),
+            "{want} in {notices:?}"
+        );
+    }
+}
+
+#[test]
+fn replicas_as_geant4_places_them() {
+    let solids = r#"
+  <box name="slab" x="12" y="4" z="2" lunit="cm"/>
+  <tube name="ring" rmin="0" rmax="10" z="2" deltaphi="360" aunit="deg" lunit="cm"/>
+  <tube name="any" rmax="1" z="1" deltaphi="360" aunit="deg"/>"#;
+    let rep = |name: &str, solid: &str, n: u32, dir: &str, w: &str, off: &str| {
+        format!(
+            r#"  <volume name="{name}"><materialref ref="Vac"/><solidref ref="{solid}"/>
+   <replicavol number="{n}"><volumeref ref="c"/><replicate_along_axis><direction {dir}="1"/>
+    <width {w}/><offset {off}/></replicate_along_axis></replicavol>
+  </volume>"#
+        )
+    };
+    let volumes = [
+        r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="any"/></volume>"#.into(),
+        rep(
+            "rx",
+            "slab",
+            3,
+            "x",
+            r#"value="3" unit="cm""#,
+            r#"value="5" unit="cm""#,
+        ),
+        rep(
+            "rr",
+            "ring",
+            3,
+            "rho",
+            r#"value="2" unit="cm""#,
+            r#"value="1" unit="cm""#,
+        ),
+        rep(
+            "rp",
+            "ring",
+            6,
+            "phi",
+            r#"value="60" unit="deg""#,
+            r#"value="30" unit="deg""#,
+        ),
+    ]
+    .join("\n");
+    let physvols: String = ["rx", "rr", "rp"]
+        .iter()
+        .map(|v| format!("   <physvol><volumeref ref=\"{v}\"/></physvol>\n"))
+        .collect();
+    let doc = read(&gdml("", solids, &volumes, &physvols));
+
+    // x: centred in the mother, the offset unused (with a notice).
+    let (d, e) = expand(&doc, "rx");
+    assert!(d.replica);
+    let xs: Vec<f64> = e.copies.iter().map(|c| to_mother(c, [0.0; 3])[0]).collect();
+    assert_eq!(xs, vec![-30.0, 0.0, 30.0]);
+    assert!(
+        doc.notices
+            .iter()
+            .any(|n| n.message.contains("the offset 50 along X is ignored"))
+    );
+
+    // ρ: from r = 0 plus the offset.
+    let (_, e) = expand(&doc, "rr");
+    let radii: Vec<(f64, f64)> = e
+        .shapes
+        .iter()
+        .map(|s| match s {
+            Shape::Tube { rmin, rmax, .. } => (*rmin, *rmax),
+            _ => panic!("not a tube"),
+        })
+        .collect();
+    assert_eq!(radii, vec![(10.0, 30.0), (30.0, 50.0), (50.0, 70.0)]);
+
+    // φ: copy i centred at offset + (i + ½)·width = 60°, 120°…
+    let (_, e) = expand(&doc, "rp");
+    let p = to_mother(&e.copies[0], [1.0, 0.0, 0.0]);
+    assert!(close(p[1].atan2(p[0]), PI / 3.0), "{p:?}");
+}
+
 fn error(s: &str) -> (String, usize) {
     let e = read_str(s).expect_err("should fail");
     (e.message, e.line)
@@ -519,8 +886,132 @@ fn errors_say_what_and_where() {
     // setup 19.
     let cases: Vec<(String, &str, usize)> = vec![
         (
+            bad_solid(r#"  <orb name="o" r="0"/>"#),
+            "<orb name='o'> r 0 must be > 0",
+            11,
+        ),
+        (
+            bad_solid(r#"  <hype name="h" rmin="2" rmax="1" z="1"/>"#),
+            "radii must be 0 ≤ rmin < rmax",
+            11,
+        ),
+        (
+            bad_solid(r#"  <hype name="h" rmin="1" rmax="2" inst="1.5" z="10"/>"#),
+            "the inner surface passes the outer one",
+            11,
+        ),
+        (
+            bad_solid(r#"  <paraboloid name="p" rlo="1" rhi="1" dz="1"/>"#),
+            "must be ≥ 0 and differ",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <genericPolycone name="g" deltaphi="1"><rzpoint r="0" z="0"/><rzpoint r="1" z="1"/><rzpoint r="1" z="0"/><rzpoint r="0" z="1"/></genericPolycone>"#,
+            ),
+            "outline side 0 crosses side 2",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <genericPolycone name="g" deltaphi="1"><rzpoint r="-1" z="0"/></genericPolycone>"#,
+            ),
+            "rzpoint r -1 < 0",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <scaledSolid name="s"><solidref ref="WorldBox"/><scale name="k" x="0"/></scaledSolid>"#,
+            ),
+            "has a factor 0",
+            11,
+        ),
+        (
+            bad_solid(r#"  <reflectedSolid name="r" solid="WorldBox" sx="2"/>"#),
+            "sx, sy, sz must be ±1",
+            11,
+        ),
+        (
+            bad_solid(r#"  <reflectedSolid name="r" solid="nope"/>"#),
+            "solid 'nope' names no solid",
+            11,
+        ),
+        (
+            gdml(
+                "",
+                r#"  <tube name="t" rmax="5" z="2" deltaphi="360" aunit="deg"/>"#,
+                r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="t"/></volume>
+  <volume name="d"><materialref ref="Vac"/><solidref ref="t"/>
+   <replicavol number="2"><volumeref ref="c"/><replicate_along_axis><direction z="1"/><width value="1"/></replicate_along_axis></replicavol>
+  </volume>"#,
+                r#"   <physvol><volumeref ref="d"/></physvol>"#,
+            ),
+            "<width> has no unit",
+            16,
+        ),
+        (
+            gdml(
+                "",
+                r#"  <tube name="t" rmax="5" z="2" deltaphi="360" aunit="deg"/>"#,
+                r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="t"/></volume>
+  <volume name="d"><materialref ref="Vac"/><solidref ref="t"/>
+   <replicavol number="3"><volumeref ref="c"/><replicate_along_axis><direction z="1"/><width value="1" unit="mm"/></replicate_along_axis></replicavol>
+  </volume>"#,
+                r#"   <physvol><volumeref ref="d"/></physvol>"#,
+            ),
+            "3 copies of width 1 start before the axis's low end",
+            16,
+        ),
+        (
+            bad_solid(r#"  <tet name="te"/>"#),
+            "unsupported solid <tet name='te'>",
+            11,
+        ),
+        (
             bad_solid(r#"  <polyhedra name="ph" deltaphi="1" numsides="3"/>"#),
-            "unsupported solid <polyhedra name='ph'>",
+            "<polyhedra name='ph'> needs at least 2 zplanes, has 0",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <polyhedra name="ph" deltaphi="1"><zplane z="0" rmax="1"/><zplane z="1" rmax="1"/></polyhedra>"#,
+            ),
+            "<polyhedra name='ph'> has no numsides",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <polyhedra name="ph" deltaphi="1" numsides="2.5"><zplane z="0" rmax="1"/><zplane z="1" rmax="1"/></polyhedra>"#,
+            ),
+            "numsides 2.5 is not a whole number ≥ 1",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <xtru name="x"><twoDimVertex x="0" y="0"/><twoDimVertex x="1" y="0"/><section zOrder="0" zPosition="0"/><section zOrder="1" zPosition="1"/></xtru>"#,
+            ),
+            "<xtru name='x'> needs at least 3 twoDimVertex and 2 sections, has 2 and 2",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <xtru name="x"><twoDimVertex x="0" y="0"/><twoDimVertex x="1" y="0"/><twoDimVertex x="0" y="0"/><section zPosition="0"/><section zPosition="1"/></xtru>"#,
+            ),
+            "twoDimVertex (0, 0) is given twice",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <xtru name="x"><twoDimVertex x="0" y="0"/><twoDimVertex x="1" y="0"/><twoDimVertex x="0" y="1"/><section zPosition="1"/><section zPosition="0"/></xtru>"#,
+            ),
+            "section z 0 after 1 decreases",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <xtru name="x"><twoDimVertex x="0" y="0"/><twoDimVertex x="1" y="0"/><twoDimVertex x="0" y="1"/><section zPosition="0"/><section zPosition="1" scalingFactor="0"/></xtru>"#,
+            ),
+            "section scalingFactor 0 ≤ 0",
             11,
         ),
         (
@@ -638,11 +1129,37 @@ fn errors_say_what_and_where() {
                 r#"  <tube name="t" rmax="5" z="2" deltaphi="360" aunit="deg"/>"#,
                 r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="t"/></volume>
   <volume name="d"><materialref ref="Vac"/><solidref ref="t"/>
-   <divisionvol axis="kZAxis" number="3" width="1" offset="0.5" unit="mm"><volumeref ref="c"/></divisionvol>
+   <divisionvol axis="kPhi" number="3" width="180" unit="deg"><volumeref ref="c"/></divisionvol>
   </volume>"#,
                 r#"   <physvol><volumeref ref="d"/></physvol>"#,
             ),
-            "3 copies of width 1 from offset 0.5 overrun the axis's extent 2",
+            "3 copies of width 3.14159",
+            16,
+        ),
+        (
+            gdml(
+                "",
+                r#"  <polycone name="p" deltaphi="360" aunit="deg"><zplane z="0" rmax="1"/><zplane z="1" rmax="2"/><zplane z="3" rmax="2"/></polycone>"#,
+                r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="p"/></volume>
+  <volume name="d"><materialref ref="Vac"/><solidref ref="p"/>
+   <divisionvol axis="kZAxis" number="3" unit="mm"><volumeref ref="c"/></divisionvol>
+  </volume>"#,
+                r#"   <physvol><volumeref ref="d"/></physvol>"#,
+            ),
+            "not between two consecutive planes",
+            16,
+        ),
+        (
+            gdml(
+                "",
+                r#"  <polyhedra name="p" deltaphi="360" numsides="6" aunit="deg"><zplane z="0" rmax="1"/><zplane z="1" rmax="2"/></polyhedra>"#,
+                r#"  <volume name="c"><materialref ref="Vac"/><solidref ref="p"/></volume>
+  <volume name="d"><materialref ref="Vac"/><solidref ref="p"/>
+   <divisionvol axis="kPhi" number="4" unit="deg"><volumeref ref="c"/></divisionvol>
+  </volume>"#,
+                r#"   <physvol><volumeref ref="d"/></physvol>"#,
+            ),
+            "divides along φ only into whole sides",
             16,
         ),
         (
@@ -656,7 +1173,7 @@ fn errors_say_what_and_where() {
   </volume>"#,
                 r#"   <physvol><volumeref ref="d"/></physvol>"#,
             ),
-            "has a <divisionvol> and other content",
+            "has a <divisionvol> or <replicavol> and other content",
             15,
         ),
         (
@@ -727,12 +1244,6 @@ fn errors_say_what_and_where() {
         (
             gdml("", "", "", "").replace(r#"<world ref="World"/>"#, r#"<world ref="Nope"/>"#),
             "<world ref='Nope'> names no volume",
-            19,
-        ),
-        (
-            gdml("", "", r#"  <assembly name="as"/>"#, "")
-                .replace(r#"<world ref="World"/>"#, r#"<world ref="as"/>"#),
-            "is an <assembly>",
             19,
         ),
         (

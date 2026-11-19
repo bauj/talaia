@@ -21,8 +21,8 @@ use csgr::Vec3;
 use crate::eval::{Dim, Scope, unit};
 use crate::model::{
     Axis, BoolOp, Boolean, Component, Composition, Division, Document, Element as GdmlElement,
-    ElementKind, Isotope, Material, Notice, Physvol, Placement, Shape, Solid, Span, Src, State,
-    Volume, VolumeKind, ZPlane,
+    ElementKind, Isotope, Material, Notice, Physvol, Placement, RzPoint, Section, Shape, Solid,
+    Span, Src, State, Vertex2, Volume, VolumeKind, ZPlane,
 };
 use crate::xml::{self, Element};
 
@@ -176,6 +176,30 @@ impl Names {
 /// Children of `<solids>` that are read and ignored.
 fn ignored_in_solids(tag: &str) -> bool {
     matches!(tag, "opticalsurface")
+}
+
+/// The first two sides of a closed polygon that cross, numbered from 0 (side i joins
+/// vertices i and i + 1). Sides sharing a vertex do not count, nor sides only touching.
+fn crossing(v: &[[f64; 2]]) -> Option<(usize, usize)> {
+    let n = v.len();
+    let p = |i: usize| v[i % n];
+    let orient = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).signum()
+    };
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let (a, b, c, d) = (p(i), p(i + 1), p(j), p(j + 1));
+            let (o1, o2) = (orient(a, b, c), orient(a, b, d));
+            let (o3, o4) = (orient(c, d, a), orient(c, d, b));
+            if o1 * o2 < 0.0 && o3 * o4 < 0.0 {
+                return Some((i, j));
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------------------
@@ -369,10 +393,15 @@ fn read_root(root: &Element) -> Result<Document, E> {
         message: format!("<world ref='{world_name}'> names no volume"),
         at: world_el.span.start,
     })?;
+    // ROOT takes an assembly as its top volume; Geant4 refuses it (design.md, section 6).
     if r.volumes[world].kind == VolumeKind::Assembly {
-        return err(
-            world_el.span.start,
-            format!("<world ref='{world_name}'> is an <assembly>: the world needs a solid"),
+        r.notice(
+            world_el,
+            format!(
+                "<world ref='{world_name}'> is an <assembly>: read as ROOT does, with no \
+                 world solid (outside every daughter is outside the geometry); Geant4 \
+                 refuses it"
+            ),
         );
     }
     r.check_cycles()?;
@@ -436,6 +465,18 @@ impl Reader {
             message: format!("{} has no {name}", label(el)),
             at: el.span.start,
         })
+    }
+
+    /// Attribute `name`, required, a whole number ≥ 1.
+    fn count(&self, el: &Element, name: &str) -> Result<u32, E> {
+        let v = self.req(el, name, 1.0)?;
+        if v.fract() != 0.0 || !(1.0..=u32::MAX as f64).contains(&v) {
+            return err(
+                el.span.start,
+                format!("{} {name} {v} is not a whole number ≥ 1", label(el)),
+            );
+        }
+        Ok(v as u32)
     }
 
     /// The unit attribute `attr` (`lunit`, `aunit`, `unit`) of the given kind.
@@ -680,6 +721,76 @@ impl Reader {
                 deltaphi: self.req(el, "deltaphi", a)?,
                 planes: self.zplanes(el, l)?,
             },
+            // As a polycone; numsides has no default (Geant4 0, an error; ROOT 1).
+            "polyhedra" => Shape::Polyhedra {
+                startphi: self.num_or(el, "startphi", 0.0, a)?,
+                deltaphi: self.req(el, "deltaphi", a)?,
+                numsides: self.count(el, "numsides")?,
+                planes: self.zplanes(el, l)?,
+            },
+            "xtru" => self.xtru(el, l)?,
+            "orb" => {
+                let r = self.req(el, "r", l)?;
+                self.positive(el, &[("r", r)])?;
+                Shape::Orb { r }
+            }
+            "hype" => self.hype(el, l, a)?,
+            "paraboloid" => {
+                let (rlo, rhi, dz) = (
+                    self.req(el, "rlo", l)?,
+                    self.req(el, "rhi", l)?,
+                    self.req(el, "dz", l)?,
+                );
+                self.positive(el, &[("dz", dz)])?;
+                if rlo < 0.0 || rhi < 0.0 || rlo == rhi {
+                    return err(
+                        el.span.start,
+                        format!(
+                            "{}: rlo {rlo} and rhi {rhi} must be ≥ 0 and differ (ROOT)",
+                            label(el)
+                        ),
+                    );
+                }
+                if rlo > rhi {
+                    self.notice(
+                        el,
+                        format!(
+                            "{}: rlo {rlo} > rhi {rhi}, read as ROOT does (Geant4 refuses it)",
+                            label(el)
+                        ),
+                    );
+                }
+                Shape::Paraboloid { rlo, rhi, dz }
+            }
+            // dx and dy are ratios, without lunit (Geant4 and ROOT).
+            "elcone" => {
+                let (dx, dy) = (self.req(el, "dx", 1.0)?, self.req(el, "dy", 1.0)?);
+                let (zmax, zcut) = (self.req(el, "zmax", l)?, self.req(el, "zcut", l)?);
+                self.positive(
+                    el,
+                    &[("dx", dx), ("dy", dy), ("zmax", zmax), ("zcut", zcut)],
+                )?;
+                if zcut > zmax {
+                    self.notice(
+                        el,
+                        format!(
+                            "{}: zcut {zcut} > zmax {zmax}: kept as written; Geant4 and ROOT \
+                             cut at zmax",
+                            label(el)
+                        ),
+                    );
+                }
+                Shape::Elcone { dx, dy, zmax, zcut }
+            }
+            // ROOT does not read it; Geant4 takes a missing deltaphi as a full turn, which
+            // ROOT does not for a polycone: it must be given, as there.
+            "genericPolycone" => Shape::GenericPolycone {
+                startphi: self.num_or(el, "startphi", 0.0, a)?,
+                deltaphi: self.req(el, "deltaphi", a)?,
+                points: self.rzpoints(el, l)?,
+            },
+            "scaledSolid" => self.scaled(el)?,
+            "reflectedSolid" => self.reflected(el, l, a)?,
             "union" => Shape::Boolean(Box::new(self.boolean(el, BoolOp::Union)?)),
             "subtraction" => Shape::Boolean(Box::new(self.boolean(el, BoolOp::Subtraction)?)),
             "intersection" => Shape::Boolean(Box::new(self.boolean(el, BoolOp::Intersection)?)),
@@ -688,7 +799,7 @@ impl Reader {
         Ok(shape)
     }
 
-    /// The `<zplane>`s of a polycone, lengths in `l` (z is not halved). rmin defaults to 0
+    /// The `<zplane>`s of a polycone or polyhedra, lengths in `l` (z is not halved). rmin defaults to 0
     /// as in Geant4 (ROOT leaves it unset); rmax and z are required. The checks are those
     /// both ROOT and Geant4 make: at least two planes, rmin ≤ rmax, and z never turning
     /// back (ROOT's "Wrong section order"). Order is kept as written, increasing or not.
@@ -747,6 +858,318 @@ impl Reader {
             }
         }
         Ok(planes)
+    }
+
+    /// Each value must be > 0.
+    fn positive(&self, el: &Element, values: &[(&str, f64)]) -> Result<(), E> {
+        for (name, v) in values {
+            if !(*v > 0.0) {
+                return err(
+                    el.span.start,
+                    format!("{} {name} {v} must be > 0", label(el)),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A `<hype>`, with Geant4's checks: z > 0, 0 ≤ rmin < rmax, and the inner surface
+    /// inside the outer one at the ends (ROOT checks the last two as well, allowing
+    /// rmin = rmax).
+    fn hype(&self, el: &Element, l: f64, a: f64) -> Result<Shape, E> {
+        let (rmin, rmax) = (self.num_or(el, "rmin", 0.0, l)?, self.req(el, "rmax", l)?);
+        let (inst, outst) = (
+            self.num_or(el, "inst", 0.0, a)?,
+            self.num_or(el, "outst", 0.0, a)?,
+        );
+        let z = self.req(el, "z", l)?;
+        self.positive(el, &[("z", z)])?;
+        if rmin < 0.0 || rmin >= rmax {
+            return err(
+                el.span.start,
+                format!(
+                    "{}: radii must be 0 ≤ rmin < rmax, are {rmin} and {rmax}",
+                    label(el)
+                ),
+            );
+        }
+        let end = |r: f64, st: f64| r * r + (st.tan() * z / 2.0).powi(2);
+        if end(rmin, inst) > end(rmax, outst) {
+            return err(
+                el.span.start,
+                format!(
+                    "{}: the inner surface passes the outer one at the ends (stereo angles)",
+                    label(el)
+                ),
+            );
+        }
+        Ok(Shape::Hype {
+            rmin,
+            rmax,
+            inst,
+            outst,
+            z,
+        })
+    }
+
+    /// The `<rzpoint>`s of a genericPolycone, with Geant4's checks: at least 3 points, no
+    /// r < 0, an outline of some area that does not cross itself. Kept in file order
+    /// (Geant4 reverses a clockwise outline).
+    fn rzpoints(&self, el: &Element, l: f64) -> Result<Vec<RzPoint>, E> {
+        let mut points = Vec::with_capacity(el.children.len());
+        for c in &el.children {
+            if c.name != "rzpoint" {
+                return err(
+                    c.span.start,
+                    format!("unsupported {} in {}", label(c), label(el)),
+                );
+            }
+            let p = RzPoint {
+                r: self.num_or(c, "r", 0.0, l)?,
+                z: self.num_or(c, "z", 0.0, l)?,
+                src: src_of(c),
+            };
+            if p.r < 0.0 {
+                return err(
+                    c.span.start,
+                    format!("{}: rzpoint r {} < 0", label(el), p.r),
+                );
+            }
+            points.push(p);
+        }
+        if points.len() < 3 {
+            return err(
+                el.span.start,
+                format!(
+                    "{} needs at least 3 rzpoints, has {}",
+                    label(el),
+                    points.len()
+                ),
+            );
+        }
+        let outline: Vec<[f64; 2]> = points.iter().map(|p| [p.r, p.z]).collect();
+        if let Some((i, j)) = crossing(&outline) {
+            return err(
+                el.span.start,
+                format!(
+                    "{}: outline side {i} crosses side {j} (Geant4: R/Z segments cross)",
+                    label(el)
+                ),
+            );
+        }
+        let n = outline.len();
+        let area: f64 = (0..n)
+            .map(|i| {
+                let (a, b) = (outline[i], outline[(i + 1) % n]);
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum();
+        if area == 0.0 {
+            return err(
+                el.span.start,
+                format!("{}: the outline has no area", label(el)),
+            );
+        }
+        Ok(points)
+    }
+
+    /// A `<scaledSolid>`: a `<solidref>` and a `<scale>` or `<scaleref>` (1, 1, 1 when
+    /// absent, as in Geant4), no factor 0.
+    fn scaled(&self, el: &Element) -> Result<Shape, E> {
+        let (mut solid, mut scale, mut scale_src) = (None, [1.0; 3], None);
+        for c in &el.children {
+            match c.name.as_str() {
+                "solidref" => solid = Some(self.solid_ref(c)?),
+                "scale" => {
+                    scale = self.xyz(c, 1.0, 1.0)?;
+                    scale_src = Some(src_of(c));
+                }
+                "scaleref" => {
+                    let (v, src) = self.lookup(c, Table::Scale)?;
+                    (scale, scale_src) = (v, Some(src));
+                }
+                _ => {
+                    return err(
+                        c.span.start,
+                        format!("unsupported {} in {}", label(c), label(el)),
+                    );
+                }
+            }
+        }
+        if scale.contains(&0.0) {
+            return err(
+                el.span.start,
+                format!("{}: scale {scale:?} has a factor 0", label(el)),
+            );
+        }
+        Ok(Shape::Scaled {
+            solid: solid.ok_or_else(|| E {
+                message: format!("{} has no <solidref>", label(el)),
+                at: el.span.start,
+            })?,
+            scale,
+            scale_src,
+        })
+    }
+
+    /// A `<reflectedSolid>` as Geant4 reads it: `solid`, sx sy sz (±1), rx ry rz in aunit,
+    /// dx dy dz in lunit. ROOT calls it obsolete, ignores the units and inverts the
+    /// rotation; Geant4's reading is kept.
+    fn reflected(&self, el: &Element, l: f64, a: f64) -> Result<Shape, E> {
+        let name = match el.value("solid") {
+            Some(n) if !n.is_empty() => n,
+            _ => return err(el.span.start, format!("{} has no solid", label(el))),
+        };
+        let solid = self
+            .solid_names
+            .resolve(name, el.span.start)
+            .ok_or_else(|| E {
+                message: format!("{}: solid '{name}' names no solid", label(el)),
+                at: el.span.start,
+            })?;
+        let three = |names: [&str; 3], default: f64, u: f64| -> Result<Vec3, E> {
+            Ok([
+                self.num_or(el, names[0], default, u)?,
+                self.num_or(el, names[1], default, u)?,
+                self.num_or(el, names[2], default, u)?,
+            ])
+        };
+        let scale = three(["sx", "sy", "sz"], 1.0, 1.0)?;
+        if scale.iter().any(|s| s.abs() != 1.0) {
+            return err(
+                el.span.start,
+                format!("{}: sx, sy, sz must be ±1, are {scale:?}", label(el)),
+            );
+        }
+        let placement = Placement {
+            position: three(["dx", "dy", "dz"], 0.0, l)?,
+            rotation: three(["rx", "ry", "rz"], 0.0, a)?,
+            scale,
+            ..Placement::default()
+        };
+        Ok(Shape::Reflected { solid, placement })
+    }
+
+    /// An `<xtru>`: its `<twoDimVertex>`s and `<section>`s, lengths in `l`. Missing values
+    /// are 0 and a missing scalingFactor is 1, as in Geant4 (ROOT leaves them unset or 0).
+    /// The checks are those of ROOT and Geant4: 3 vertices and 2 sections at least, no two
+    /// vertices equal (ROOT), z never decreasing, scale > 0. Equal z (a step) is kept with
+    /// a notice: ROOT reads it, Geant4 refuses it. Sections stay in file order, as Geant4
+    /// takes them; ROOT stores each at its `zOrder`, so a zOrder out of order is noticed.
+    fn xtru(&mut self, el: &Element, l: f64) -> Result<Shape, E> {
+        let (mut vertices, mut sections) = (Vec::new(), Vec::<Section>::new());
+        for c in &el.children {
+            match c.name.as_str() {
+                "twoDimVertex" => vertices.push(Vertex2 {
+                    x: self.num_or(c, "x", 0.0, l)?,
+                    y: self.num_or(c, "y", 0.0, l)?,
+                    src: src_of(c),
+                }),
+                "section" => {
+                    let s = Section {
+                        z: self.num_or(c, "zPosition", 0.0, l)?,
+                        offset: [
+                            self.num_or(c, "xOffset", 0.0, l)?,
+                            self.num_or(c, "yOffset", 0.0, l)?,
+                        ],
+                        scale: self.num_or(c, "scalingFactor", 1.0, 1.0)?,
+                        src: src_of(c),
+                    };
+                    if !(s.scale > 0.0) {
+                        return err(
+                            c.span.start,
+                            format!("{}: section scalingFactor {} ≤ 0", label(el), s.scale),
+                        );
+                    }
+                    if let Some(prev) = sections.last() {
+                        if s.z < prev.z {
+                            return err(
+                                c.span.start,
+                                format!(
+                                    "{}: section z {} after {} decreases (sections go up in z)",
+                                    label(el),
+                                    s.z,
+                                    prev.z
+                                ),
+                            );
+                        }
+                        if s.z == prev.z {
+                            self.notice(
+                                c,
+                                format!(
+                                    "{}: two sections at z {}: kept as a step, as ROOT reads \
+                                     it (Geant4 refuses it)",
+                                    label(el),
+                                    s.z
+                                ),
+                            );
+                        }
+                    }
+                    if let Some(order) = self.num(c, "zOrder", 1.0)?
+                        && order != sections.len() as f64
+                    {
+                        self.notice(
+                            c,
+                            format!(
+                                "{}: section {} has zOrder {order}: file order kept, as \
+                                     Geant4 does (ROOT stores it at its zOrder)",
+                                label(el),
+                                sections.len()
+                            ),
+                        );
+                    }
+                    sections.push(s);
+                }
+                _ => {
+                    return err(
+                        c.span.start,
+                        format!("unsupported {} in {}", label(c), label(el)),
+                    );
+                }
+            }
+        }
+        if vertices.len() < 3 || sections.len() < 2 {
+            return err(
+                el.span.start,
+                format!(
+                    "{} needs at least 3 twoDimVertex and 2 sections, has {} and {}",
+                    label(el),
+                    vertices.len(),
+                    sections.len()
+                ),
+            );
+        }
+        for (i, a) in vertices.iter().enumerate() {
+            if let Some(b) = vertices[i + 1..].iter().find(|b| a.x == b.x && a.y == b.y) {
+                return err(
+                    b.src.span.start,
+                    format!(
+                        "{}: twoDimVertex ({}, {}) is given twice (ROOT: 2 vertices cannot \
+                         be identical)",
+                        label(el),
+                        a.x,
+                        a.y
+                    ),
+                );
+            }
+        }
+        let polygon: Vec<[f64; 2]> = vertices.iter().map(|v| [v.x, v.y]).collect();
+        if let Some((i, j)) = crossing(&polygon) {
+            self.notice(
+                el,
+                format!(
+                    "{}: polygon side {i} crosses side {j} (ROOT: illegal polygon)",
+                    label(el)
+                ),
+            );
+        }
+        if sections[0].z == sections[sections.len() - 1].z {
+            return err(
+                el.span.start,
+                format!("{}: all sections have the same z", label(el)),
+            );
+        }
+        Ok(Shape::Xtru { vertices, sections })
     }
 
     /// A cut tube's `lowX/Y/Z` or `highX/Y/Z` normal, unitless as in Geant4 (ROOT multiplies
@@ -1127,6 +1550,7 @@ impl Reader {
             match c.name.as_str() {
                 "physvol" => physvols.push(self.physvol(c)?),
                 "divisionvol" => divisions.push(self.division(c)?),
+                "replicavol" => divisions.push(self.replica(c)?),
                 "solidref" if !assembly => {
                     let name = attr_ref(c)?;
                     solid = Some(self.solid_names.resolve(name, c.span.start).ok_or_else(
@@ -1157,7 +1581,7 @@ impl Reader {
                     c,
                     format!("<auxiliary> in {} is read and ignored", label(el)),
                 ),
-                "replicavol" | "paramvol" => {
+                "paramvol" => {
                     return err(
                         c.span.start,
                         format!("<{}> in {} is not supported yet", c.name, label(el)),
@@ -1176,8 +1600,8 @@ impl Reader {
             return err(
                 el.span.start,
                 format!(
-                    "{} has a <divisionvol> and other content: a divided volume holds only \
-                     its division, and cannot be an <assembly>",
+                    "{} has a <divisionvol> or <replicavol> and other content: a divided \
+                     volume holds only its division, and cannot be an <assembly>",
                     label(el)
                 ),
             );
@@ -1270,26 +1694,166 @@ impl Reader {
             number,
             width: self.num_or(el, "width", 0.0, u)?,
             offset: self.num_or(el, "offset", 0.0, u)?,
+            replica: false,
+            src: src_of(el),
+        })
+    }
+
+    /// A `<replicavol number="n">` with a `<volumeref>` and a `<replicate_along_axis>`
+    /// holding `<direction>` (one of x, y, z, rho, phi set to 1), `<width>` and `<offset>`
+    /// (each a `value` and a `unit`, which must be given: Geant4 reads a missing unit as 0).
+    /// Read as a division of Geant4's replica: see [`Division::offset`].
+    fn replica(&mut self, el: &Element) -> Result<Division, E> {
+        let number = match self.num(el, "number", 1.0)? {
+            Some(v) if v.fract() == 0.0 && (1.0..9.0e15).contains(&v) => v as i64,
+            Some(v) => {
+                return err(
+                    el.span.start,
+                    format!("{} number {v} is not a whole number ≥ 1", label(el)),
+                );
+            }
+            None => return err(el.span.start, format!("{} has no number", label(el))),
+        };
+        let (mut volume, mut along) = (None, None);
+        for c in &el.children {
+            match c.name.as_str() {
+                "volumeref" => {
+                    let name = attr_ref(c)?;
+                    volume = Some(self.volume_names.resolve(name, c.span.start).ok_or_else(
+                        || E {
+                            message: format!("<volumeref ref='{name}'> names no volume"),
+                            at: c.span.start,
+                        },
+                    )?);
+                }
+                "replicate_along_axis" => along = Some(c),
+                _ => {
+                    return err(
+                        c.span.start,
+                        format!("unsupported {} in {}", label(c), label(el)),
+                    );
+                }
+            }
+        }
+        let missing = |what: &str| E {
+            message: format!("{} has no <{what}>", label(el)),
+            at: el.span.start,
+        };
+        let along = along.ok_or_else(|| missing("replicate_along_axis"))?;
+        let (mut axis, mut width, mut offset) = (None, None, 0.0);
+        for c in &along.children {
+            match c.name.as_str() {
+                "direction" => {
+                    let mut set = Vec::new();
+                    for (name, a) in [
+                        ("x", Axis::X),
+                        ("y", Axis::Y),
+                        ("z", Axis::Z),
+                        ("rho", Axis::Rho),
+                        ("phi", Axis::Phi),
+                    ] {
+                        if self.num(c, name, 1.0)? == Some(1.0) {
+                            set.push(a);
+                        }
+                    }
+                    let [a] = set[..] else {
+                        return err(
+                            c.span.start,
+                            "<direction> must set one of x, y, z, rho, phi to 1".to_string(),
+                        );
+                    };
+                    axis = Some(a);
+                }
+                "width" | "offset" => {
+                    if c.attr("unit").is_none() {
+                        return err(c.span.start, format!("<{}> has no unit", c.name));
+                    }
+                    let u = match self.unit(c, "unit", Dim::Length, "") {
+                        Ok(u) => u,
+                        Err(_) => self.unit(c, "unit", Dim::Angle, "")?,
+                    };
+                    let v = self.req(c, "value", u)?;
+                    if c.name == "width" {
+                        width = Some(v);
+                    } else {
+                        offset = v;
+                    }
+                }
+                "position" | "positionref" | "rotation" | "rotationref" => self.notice(
+                    c,
+                    format!(
+                        "<{}> in <replicate_along_axis> is read and ignored, as Geant4 \
+                             does",
+                        c.name
+                    ),
+                ),
+                _ => {
+                    return err(
+                        c.span.start,
+                        format!("unsupported {} in <replicate_along_axis>", label(c)),
+                    );
+                }
+            }
+        }
+        let axis = axis.ok_or_else(|| missing("direction"))?;
+        let width = width.ok_or_else(|| missing("width"))?;
+        if !(width > 0.0) {
+            return err(
+                el.span.start,
+                format!("{} width {width} must be > 0", label(el)),
+            );
+        }
+        if matches!(axis, Axis::X | Axis::Y | Axis::Z) && offset != 0.0 {
+            self.notice(
+                el,
+                format!(
+                    "{}: the offset {offset} along {axis:?} is ignored, as Geant4 does (the \
+                     copies are centred); ROOT would shift them",
+                    label(el)
+                ),
+            );
+        }
+        Ok(Division {
+            name: el.value("name").map(str::to_string),
+            volume: volume.ok_or_else(|| missing("volumeref"))?,
+            axis,
+            number,
+            width,
+            offset,
+            replica: true,
             src: src_of(el),
         })
     }
 
     /// Every division expands against its volume's solid (once all solids are read).
-    fn check_divisions(&self) -> Result<(), E> {
+    fn check_divisions(&mut self) -> Result<(), E> {
+        let mut notices = Vec::new();
         for v in &self.volumes {
             let VolumeKind::Volume { solid, .. } = v.kind else {
                 continue;
             };
             for d in &v.divisions {
-                if let Err(m) = d.expand(&self.solids[solid].shape) {
-                    let at = d.src.span.start;
-                    return err(
-                        at,
-                        format!("<divisionvol> in <volume name='{}'>: {m}", v.file_name),
-                    );
+                let at = d.src.span.start;
+                match d.expand(&self.solids[solid].shape) {
+                    Err(m) => {
+                        return err(
+                            at,
+                            format!("<divisionvol> in <volume name='{}'>: {m}", v.file_name),
+                        );
+                    }
+                    Ok(e) if e.overrun > 0.0 => notices.push(Notice {
+                        message: format!(
+                            "<divisionvol> in <volume name='{}'>: the copies go {} past the \
+                             end of the axis (mm or rad); kept as written, as ROOT builds them",
+                            v.file_name, e.overrun
+                        ),
+                        span: d.src.span.clone(),
+                    }),
+                    Ok(_) => {}
                 }
             }
         }
+        self.notices.extend(notices);
         Ok(())
     }
 
@@ -1369,6 +1933,7 @@ impl Reader {
     fn check_cycles(&self) -> Result<(), E> {
         let solid_deps = |i: usize| match &self.solids[i].shape {
             Shape::Boolean(b) => vec![b.first, b.second],
+            Shape::Scaled { solid, .. } | Shape::Reflected { solid, .. } => vec![*solid],
             _ => Vec::new(),
         };
         if let Some(i) = find_cycle(self.solids.len(), solid_deps) {
