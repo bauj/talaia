@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gdml xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+ <define>
+ </define>
+ <materials>
+  <material name="Vac" Z="1"><D value="1e-20"/><atom value="1.008"/></material>
+ </materials>
+ <solids>
+  <box name="WorldBox" x="400" y="400" z="400" lunit="mm"/>
+  <box name="A" x="20" y="40" z="60" lunit="mm"/>
+  <box name="B" x="8" y="14" z="30" lunit="mm"/>
+  <union name="U"><first ref="A"/><second ref="B"/><position name="U_p" x="14" y="9" z="5" unit="mm"/><rotation name="U_r" x="-20" y="35" z="15" unit="deg"/></union>
+ </solids>
+ <structure>
+  <volume name="vU"><materialref ref="Vac"/><solidref ref="U"/>
+  </volume>
+  <volume name="World"><materialref ref="Vac"/><solidref ref="WorldBox"/>
+   <physvol name="pvU"><volumeref ref="vU"/><position name="pvU_p" x="12" y="-21" z="33" unit="mm"/><rotation name="pvU_r" x="30" y="40" z="50" unit="deg"/></physvol>
+  </volume>
+ </structure>
+ <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>

@@ -355,9 +355,22 @@ Lowering rules:
         for a `firstrotation`.
       - SHAPER's GDML reader: `GDMLPlugin_Tools::getPhysVolTransform` negates the angles
         for physvols only.
-    - Still to do: reader tests with asymmetric solids, and point checks against the
-      oracles once they run (section 11). ROOT handles physvol scales other than ±1
-      inconsistently (per SHAPER), so test those separately.
+    - Tested in `crates/csgr-gdml/tests/convention.rs` against ROOT golden data written
+      by `tools/oracle/gdml_convention.py`. There are 11 asymmetric scenes:
+      - physvol rotations about each axis and about all three;
+      - refs, and units in cm and rad;
+      - a mirror;
+      - nesting;
+      - union and subtraction operands;
+      - `firstrotation`;
+      - a boolean inside a rotated physvol.
+
+      For each scene the test checks the node matrices and 2000 located points. A guard
+      checks that the swapped convention fails every case.
+    - Still to do:
+      - feed the same `.gdml` files through the reader once it exists;
+      - the Geant4 oracle, which is not installed yet;
+      - physvol scales other than ±1, which ROOT handles inconsistently (per SHAPER).
   - **ROOT exporter:** raw matrices, so there is no convention to guess. Test that a node's
     matrix maps daughter to mother, as `TGeoMatrix::LocalToMaster` does, before
     `Affine::from_local_to_parent` inverts it (section 4).

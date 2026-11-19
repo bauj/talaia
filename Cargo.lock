@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "csgr"
 version = "0.1.0"
+
+[[package]]
+name = "csgr-gdml"
+version = "0.1.0"
+dependencies = [
+ "csgr",
+]
