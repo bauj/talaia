@@ -634,6 +634,100 @@ settings.
 The fast path and the brute force of section 6 are a different pair: both run on the CPU,
 and brute force is only the tests' reference.
 
+### 7.3 The `csgr` command
+
+Taken from llevant's command (its `docs/guide/cli.md`), adapted to GDML and ROOT: volumes,
+placements and paths in place of cells, universes and MCNP numbers; mm in place of cm.
+
+```sh
+csgr info   det.gdml                         # sizes, extent, depth, reader notices
+csgr bbox   det.gdml --select 'lv "ECAL*"'   # boxes of the matching placements, and around them all
+csgr locate det.gdml 0 0 0  120 -3.5 40      # or --points file|-, --format text|csv|json
+csgr trace  det.gdml --from -100,0,0 --to 100,0,0   # or --lines file|- (x0 y0 z0 x1 y1 z1)
+csgr slice  det.gdml --plane z=37 --px 1200 --colour material -o slice.png
+csgr render det.gdml --clip 0,0,0,0,-1,0 --hide 'mat G4_AIR' -o view.png  # cut away y > 0
+csgr render det.gdml --gpu -o view.png       # on the GPU (section 7.2)
+csgr check  det.gdml                         # both passes; exit status 1 if anything is found
+csgr check  det.gdml --select 'in path /world/cave/ITS' --pass lines --h 0.5
+csgr materials det.gdml                      # each material's look in realistic images
+csgr view   det.gdml                         # the viewer
+csgr locate geom.csgr.json 0 0 0             # ROOT, through the exporter (section 3.2)
+```
+
+**Commands.**
+
+| Command | What it gives |
+|---|---|
+| `info` | volumes, solids, placements and instances; depth; extent; materials; the solids not supported, by kind; the reader's notices |
+| `bbox` | the box (world frame) of each placement a rule selects, and the one around them all, to frame a view or give `--region` |
+| `locate` | per point: the label (status, path, volume, material, density) |
+| `trace` | per line: the segments, with their labels and the surfaces entered and left |
+| `slice` | the image of a plane: exact boundaries along rows (section 7.1) |
+| `render` | a 3D view: the first visible volume along each pixel's ray, shaded; on the CPU, or with `--gpu` on the GPU |
+| `check` | overlaps and protrusions (section 7), largest first |
+| `materials` | what each material looks like in realistic images, and why (from its composition, section 4) |
+| `view` | the viewer (feature `viewer`), at a saved view with `--state` |
+| `volume`, `fingerprint` | later, with their queries (section 7) |
+
+**Options shared by the commands.**
+
+- `--threads n` (section 7.1).
+- `--format text|csv|json`, for `info`, `bbox`, `locate`, `trace`, `materials` and `check`.
+- **Rules** are the viewer's selection language (section 8.1): `--select RULE`,
+  `--hide RULE` and `--ghost RULE` (shells with what they hold showing through).
+- `--level n` stops at a level of the hierarchy (0 is the world's daughters), as ROOT's
+  `SetVisLevel`; `--region x0,y0,z0,x1,y1,z1` frames a slice or render, or bounds a check.
+- `--volume NAME` opens one logical volume as the geometry, in its own frame, with
+  everything it holds. llevant's `--universe` does the same for a universe: much faster
+  than hiding everything else.
+- `--colour volume|material|instance|depth|realistic` for `slice` and `render`;
+  `--outline-by volume|material` for slices; `--looks file` and `--look NAME=SPEC` for
+  material looks.
+
+**`check`:**
+- `--pass lines|boxes|both` (default `both`). `lines` takes `--h` (spacing in mm),
+  `--probes` and `--seed`, as llevant's lattices of lines in random directions.
+  `boxes` takes `--min-box` (the resolution limit, in mm).
+- `--select RULE` limits the check to the mothers it selects; `--depth-min` hides
+  problems shallower than a depth along the normal.
+- Each problem gives its kind (overlap or protrusion), the two placements' paths, its
+  depth along the normal, a point in it, its box, and which pass found it. Pairs the boxes
+  pass leaves undecided are listed with `--undecided`.
+- Exit status 1 when an overlap or protrusion is found. Undecided pairs alone do not set it.
+
+**Inputs.** `.gdml` goes to the GDML reader, and `.csgr.json` (or `.csgr.cbor`) to the
+ROOT exporter's reader. A `.root` file is refused with the command that exports it.
+
+**Scripting.**
+- Data goes to stdout. Progress, timings, warnings and the reader's notices go to stderr,
+  so `2>/dev/null` leaves only the data.
+- `--points` and `--lines` read a file, or stdin with `-`. Each line holds one point or
+  one line, as numbers separated by spaces or commas; `#` starts a comment. They are
+  answered in one batch, on every core. For many small queries in a row, Python keeps
+  the geometry in memory.
+- Exit status:
+
+  | Status | Meaning |
+  |---|---|
+  | 0 | done |
+  | 1 | done, and the answer is "no": `check` found an overlap or protrusion, or `bbox` matched nothing |
+  | 2 | an error: bad arguments, an unreadable file, an unknown name. The message is on stderr; with JSON output it is also on stdout as `{"error": "..."}` |
+
+- **JSON** describes a label, a surface and a box the same way in every command, with the
+  same fields as Python's:
+  - a label:
+    `{"status": "inside", "path": [{"placement": "ECAL_1", "copy": 3, "volume": "ECAL"}, …],
+    "volume": "PbWO4Crystal", "material": "PbWO4", "density": 8.28, "instance": 1041,
+    "involved": [], "text": "inside /World/ECAL_1[3]/Crystal_7[12]"}`;
+  - `status` is one of section 6's statuses (`inside`, `overlap`, `on-surface`,
+    `outside`, `unsupported`, `too-deep`), and `involved` lists the placements of an
+    overlap or an on-surface point;
+  - a surface: `{"solid": "CrystalTrd", "face": 2}`, or `null` at the ends of a line;
+  - a box: `{"lo": [x, y, z], "hi": [x, y, z]}`, or `null` when empty;
+  - lengths are in mm, angles in degrees, densities in g/cm3.
+
+Not taken from llevant: MCNP fields and tallies (`--field`, `--tally`) and lattices.
+
 ## 8. Interactivity and editing
 
 The viewer is meant to be as interactive as llevant's, and to go further on editing: the
@@ -840,6 +934,7 @@ The port keeps each module's tests (unit tests and property tests against brute 
 | `llevant-render`: `colours`, `scale`, `shading` (direct PBR, decision 0007), `png`, `legend`, `labels`, `ghost` | as is or adapted | material looks keyed by name |
 | viewer: `view3d` (`backend`, `reproject` (0006), `passes` and its shaders, `budget`), `slice` (`tracer`, `grid`, `labels`), `camera`, `navigation`, `pick`, `cuts`, `theme`, `tasks`/`jobs` | adapted | the UI-thread rule (decision 0008) and the tracing-latency design (0013) kept |
 | `llevant-gpu` `patch.rs` | adapted | in-place GPU patches during drafts, with the slack area |
+| `llevant-cli`: `info`, `bbox`, `locate`, `trace`, `slice`, `render`, `check`, `materials`, `view`; `common`/`args` (formats, exit status, `--threads`, stdin) | adapted | section 7.3: names and paths for numbers, `--volume` for `--universe`, `check` with two passes; `--field`, `--tally` dropped |
 | `llevant-scene`: `query.rs`, `hiding.rs`, `index.rs`, `store.rs` | adapted | rules by name instead of number; the cache later |
 | viewer: `gizmo.rs`, `app/drag.rs`, `app/editing.rs`, the inspector panels, `selection.rs`, `ruler.rs`, `marks.rs`, undo history, view file | adapted | edit placements and solid parameters instead of card text |
 | viewer: MCNP card text, `input_edits`, FMESH `mesh/`, `Source`; `llevant-scene` `source/`, `labels.rs` | no | MCNP |
@@ -884,7 +979,8 @@ csgr-render   colours, shading, PNG
 csgr-gpu      wgpu first hits
 csgr-scene    rules, hiding, looks, edit list and undo history, cache
 csgr-viewer   egui viewer and widgets, drafts and editing tools
-csgr-cli      `csgr` command (info, locate, trace, slice, render, check), JSON output
+csgr-cli      `csgr` command (section 7.3): info, bbox, locate, trace, slice, render,
+              check, materials, view; text, CSV or JSON output
 csgr-py       Python module (PyO3, abi3)
 tools/root-export   PyROOT exporter (section 3.2) and edit-list apply script (section 8.6)
 tools/oracle        Python: ROOT and Geant4 references
