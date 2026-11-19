@@ -105,7 +105,7 @@ fn src_of(el: &Element) -> Src {
         attrs: el
             .attrs
             .iter()
-            .map(|a| (a.name.clone(), a.span.clone()))
+            .map(|a| (crate::model::attr_name(a.name), a.span.clone()))
             .collect(),
     }
 }
@@ -259,10 +259,10 @@ fn read_root(root: &Element) -> Result<Document, E> {
     let mut isotope_unique = Vec::new();
     let mut element_unique = Vec::new();
     for top in &root.children {
-        match top.name.as_str() {
+        match top.name {
             "materials" => {
                 for el in &top.children {
-                    let (names, unique) = match el.name.as_str() {
+                    let (names, unique) = match el.name {
                         "isotope" => (&mut r.isotope_names, &mut isotope_unique),
                         "element" => (&mut r.element_names, &mut element_unique),
                         "material" => (&mut r.material_names, &mut r.material_unique),
@@ -274,7 +274,7 @@ fn read_root(root: &Element) -> Result<Document, E> {
                 }
             }
             "solids" => {
-                for el in top.children.iter().filter(|c| !ignored_in_solids(&c.name)) {
+                for el in top.children.iter().filter(|c| !ignored_in_solids(c.name)) {
                     let name = required_name(el)?;
                     solid_unique.push(r.solid_names.declare(name, el.span.end, ns));
                     ns += 1;
@@ -296,11 +296,11 @@ fn read_root(root: &Element) -> Result<Document, E> {
     // Pass 2, in file order: a `<define>` value is the latest one read so far.
     let mut world_ref: Option<&Element> = None;
     for top in &root.children {
-        match top.name.as_str() {
+        match top.name {
             "define" => r.defines(top)?,
             "materials" => {
                 for el in &top.children {
-                    match el.name.as_str() {
+                    match el.name {
                         "isotope" => {
                             let mut i = r.isotope(el)?;
                             i.name = isotope_unique[r.isotopes.len()].clone();
@@ -327,7 +327,7 @@ fn read_root(root: &Element) -> Result<Document, E> {
             }
             "solids" => {
                 for el in &top.children {
-                    if ignored_in_solids(&el.name) {
+                    if ignored_in_solids(el.name) {
                         r.notice(el, format!("{} is read and ignored", label(el)));
                         continue;
                     }
@@ -343,7 +343,7 @@ fn read_root(root: &Element) -> Result<Document, E> {
             }
             "structure" => {
                 for el in &top.children {
-                    match el.name.as_str() {
+                    match el.name {
                         "volume" | "assembly" => {
                             let mut v = r.volume(el)?;
                             v.name = volume_unique[r.volumes.len()].clone();
@@ -418,14 +418,14 @@ fn read_root(root: &Element) -> Result<Document, E> {
     })
 }
 
-fn required_name(el: &Element) -> Result<&str, E> {
+fn required_name<'a>(el: &'a Element) -> Result<&'a str, E> {
     match el.value("name") {
         Some(n) if !n.is_empty() => Ok(n),
         _ => err(el.span.start, format!("<{}> has no name", el.name)),
     }
 }
 
-fn attr_ref(el: &Element) -> Result<&str, E> {
+fn attr_ref<'a>(el: &'a Element) -> Result<&'a str, E> {
     match el.value("ref") {
         Some(n) if !n.is_empty() => Ok(n),
         _ => err(el.span.start, format!("<{}> has no ref", el.name)),
@@ -482,7 +482,7 @@ impl Reader {
     /// The unit attribute `attr` (`lunit`, `aunit`, `unit`) of the given kind.
     fn unit(&self, el: &Element, attr: &str, dim: Dim, default: &str) -> Result<f64, E> {
         let (name, at) = match el.attr(attr) {
-            Some(a) => (a.value.as_str(), a.span.start),
+            Some(a) => (&*a.value, a.span.start),
             None => (default, el.span.start),
         };
         unit(name.trim(), dim).map_err(|e| E {
@@ -514,7 +514,7 @@ impl Reader {
 
     fn defines(&mut self, define: &Element) -> Result<(), E> {
         for el in &define.children {
-            let tag = el.name.as_str();
+            let tag = el.name;
             if tag == "matrix" {
                 self.notice(el, format!("{} is read and ignored", label(el)));
                 continue;
@@ -614,7 +614,7 @@ impl Reader {
         let l = self.unit(el, "lunit", Dim::Length, "mm")?;
         let a = self.unit(el, "aunit", Dim::Angle, "rad")?;
         let full = 2.0 * std::f64::consts::PI;
-        let shape = match el.name.as_str() {
+        let shape = match el.name {
             "box" => Shape::Box {
                 x: self.req(el, "x", l)?,
                 y: self.req(el, "y", l)?,
@@ -978,7 +978,7 @@ impl Reader {
     fn scaled(&self, el: &Element) -> Result<Shape, E> {
         let (mut solid, mut scale, mut scale_src) = (None, [1.0; 3], None);
         for c in &el.children {
-            match c.name.as_str() {
+            match c.name {
                 "solidref" => solid = Some(self.solid_ref(c)?),
                 "scale" => {
                     scale = self.xyz(c, 1.0, 1.0)?;
@@ -1059,7 +1059,7 @@ impl Reader {
     fn xtru(&mut self, el: &Element, l: f64) -> Result<Shape, E> {
         let (mut vertices, mut sections) = (Vec::new(), Vec::<Section>::new());
         for c in &el.children {
-            match c.name.as_str() {
+            match c.name {
                 "twoDimVertex" => vertices.push(Vertex2 {
                     x: self.num_or(c, "x", 0.0, l)?,
                     y: self.num_or(c, "y", 0.0, l)?,
@@ -1225,7 +1225,7 @@ impl Reader {
         let mut fp = Placement::default();
         let mut sp = Placement::default();
         for c in &el.children {
-            match c.name.as_str() {
+            match c.name {
                 "first" => first = Some(self.solid_ref(c)?),
                 "second" => second = Some(self.solid_ref(c)?),
                 "position" => self.set_position(&mut sp, c, false)?,
@@ -1348,7 +1348,7 @@ impl Reader {
         let mut a = None;
         let mut isotopes = Vec::new();
         for c in &el.children {
-            match c.name.as_str() {
+            match c.name {
                 "atom" => a = Some(self.molar_mass(c)?),
                 "fraction" => {
                     let name = attr_ref(c)?;
@@ -1408,7 +1408,7 @@ impl Reader {
         let mut fractions = Vec::new();
         let mut atoms = Vec::new();
         for c in &el.children {
-            match c.name.as_str() {
+            match c.name {
                 "D" | "Dref" => density = Some(self.measure(c, "g/cm3", "g/cm3")?),
                 "T" | "Tref" => temperature = Some(self.measure(c, "K", "K")?),
                 "P" | "Pref" => pressure = Some(self.measure(c, "pascal", "pascal")?),
@@ -1547,7 +1547,7 @@ impl Reader {
         let mut physvols = Vec::new();
         let mut divisions = Vec::new();
         for c in &el.children {
-            match c.name.as_str() {
+            match c.name {
                 "physvol" => physvols.push(self.physvol(c)?),
                 "divisionvol" => divisions.push(self.division(c)?),
                 "replicavol" => divisions.push(self.replica(c)?),
@@ -1666,7 +1666,7 @@ impl Reader {
         };
         let mut volume = None;
         for c in &el.children {
-            match c.name.as_str() {
+            match c.name {
                 "volumeref" => {
                     let name = attr_ref(c)?;
                     volume = Some(self.volume_names.resolve(name, c.span.start).ok_or_else(
@@ -1716,7 +1716,7 @@ impl Reader {
         };
         let (mut volume, mut along) = (None, None);
         for c in &el.children {
-            match c.name.as_str() {
+            match c.name {
                 "volumeref" => {
                     let name = attr_ref(c)?;
                     volume = Some(self.volume_names.resolve(name, c.span.start).ok_or_else(
@@ -1742,7 +1742,7 @@ impl Reader {
         let along = along.ok_or_else(|| missing("replicate_along_axis"))?;
         let (mut axis, mut width, mut offset) = (None, None, 0.0);
         for c in &along.children {
-            match c.name.as_str() {
+            match c.name {
                 "direction" => {
                     let mut set = Vec::new();
                     for (name, a) in [
@@ -1861,7 +1861,7 @@ impl Reader {
         let mut volume = None;
         let mut p = Placement::default();
         for c in &el.children {
-            match c.name.as_str() {
+            match c.name {
                 "volumeref" => {
                     let name = attr_ref(c)?;
                     volume = Some(self.volume_names.resolve(name, c.span.start).ok_or_else(

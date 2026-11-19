@@ -4,6 +4,7 @@
 //! Every element keeps where it came from in the file ([`Src`]), for write-back
 //! (design.md, section 8.6). References between solids and volumes are indices.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use csgr::{Affine, TransformError, Vec3};
@@ -18,8 +19,104 @@ pub type Span = Range<usize>;
 pub struct Src {
     /// From `<` to the end of the element.
     pub span: Span,
-    /// The raw value of each attribute, between the quotes.
-    pub attrs: Vec<(String, Span)>,
+    /// The raw value of each attribute, between the quotes. Names are borrowed from
+    /// [`ATTR_NAMES`] when listed there, so that a large file does not copy them all.
+    pub attrs: Vec<(Cow<'static, str>, Span)>,
+}
+
+/// The attribute names GDML defines, sorted, for [`Src::attrs`].
+pub const ATTR_NAMES: &[&str] = &[
+    "A",
+    "D",
+    "MEE",
+    "N",
+    "P",
+    "T",
+    "Z",
+    "alpha",
+    "alpha1",
+    "alpha2",
+    "aunit",
+    "ax",
+    "axis",
+    "by",
+    "copynumber",
+    "cz",
+    "deltaphi",
+    "deltatheta",
+    "dx",
+    "dy",
+    "dz",
+    "formula",
+    "inst",
+    "lunit",
+    "n",
+    "name",
+    "number",
+    "numsides",
+    "offset",
+    "outst",
+    "phi",
+    "r",
+    "ref",
+    "rhi",
+    "rlo",
+    "rmax",
+    "rmax1",
+    "rmax2",
+    "rmin",
+    "rmin1",
+    "rmin2",
+    "rtor",
+    "scale",
+    "scalingFactor",
+    "startphi",
+    "starttheta",
+    "state",
+    "theta",
+    "type",
+    "unit",
+    "v1x",
+    "v1y",
+    "v2x",
+    "v2y",
+    "v3x",
+    "v3y",
+    "v4x",
+    "v4y",
+    "v5x",
+    "v5y",
+    "v6x",
+    "v6y",
+    "v7x",
+    "v7y",
+    "v8x",
+    "v8y",
+    "value",
+    "width",
+    "x",
+    "x1",
+    "x2",
+    "x3",
+    "x4",
+    "xOffset",
+    "y",
+    "y1",
+    "y2",
+    "yOffset",
+    "z",
+    "zOrder",
+    "zPosition",
+    "zcut",
+    "zmax",
+];
+
+/// `name` as stored in [`Src::attrs`]: borrowed from [`ATTR_NAMES`], or copied.
+pub fn attr_name(name: &str) -> Cow<'static, str> {
+    match ATTR_NAMES.binary_search(&name) {
+        Ok(i) => Cow::Borrowed(ATTR_NAMES[i]),
+        Err(_) => Cow::Owned(name.to_string()),
+    }
 }
 
 impl Src {

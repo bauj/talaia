@@ -4,7 +4,11 @@
 //! attribute the span of its raw value (between the quotes). The reader passes these on
 //! to the model, so an edit can later be written back into the file without touching
 //! anything else (design.md, section 8.6).
+//!
+//! Names, values and text borrow from the source; only a value or text that entities or
+//! whitespace normalisation change is copied. ATLAS (26 MB, 1M attributes) needs this.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use quick_xml::XmlVersion;
@@ -13,21 +17,21 @@ use quick_xml::reader::Reader;
 
 /// An XML element.
 #[derive(Clone, Debug)]
-pub struct Element {
-    pub name: String,
+pub struct Element<'a> {
+    pub name: &'a str,
     /// Bytes from `<` to the end of the closing tag (or of `/>`).
     pub span: Range<usize>,
-    pub attrs: Vec<Attr>,
-    pub children: Vec<Element>,
+    pub attrs: Vec<Attr<'a>>,
+    pub children: Vec<Element<'a>>,
     /// Character data directly inside the element, entities resolved, untrimmed.
-    pub text: String,
+    pub text: Cow<'a, str>,
 }
 
 /// An attribute, its value with entities resolved and whitespace normalised.
 #[derive(Clone, Debug)]
-pub struct Attr {
-    pub name: String,
-    pub value: String,
+pub struct Attr<'a> {
+    pub name: &'a str,
+    pub value: Cow<'a, str>,
     /// Bytes of the raw value between the quotes.
     pub span: Range<usize>,
 }
@@ -39,28 +43,27 @@ pub struct XmlError {
     pub offset: usize,
 }
 
-impl Element {
-    pub fn attr(&self, name: &str) -> Option<&Attr> {
+impl<'a> Element<'a> {
+    pub fn attr(&self, name: &str) -> Option<&Attr<'a>> {
         self.attrs.iter().find(|a| a.name == name)
     }
 
     pub fn value(&self, name: &str) -> Option<&str> {
-        self.attr(name).map(|a| a.value.as_str())
+        self.attr(name).map(|a| &*a.value)
     }
 
     /// The first child with this tag.
-    pub fn child(&self, name: &str) -> Option<&Element> {
+    pub fn child(&self, name: &str) -> Option<&Element<'a>> {
         self.children.iter().find(|c| c.name == name)
     }
 }
 
 /// Parses `src` into its root element.
-pub fn parse(src: &str) -> Result<Element, XmlError> {
+pub fn parse(src: &str) -> Result<Element<'_>, XmlError> {
     let mut reader = Reader::from_str(src);
     // Spans need every byte accounted for: whitespace is kept as text events and dropped
     // here, not trimmed by the reader.
     reader.config_mut().trim_text(false);
-    let base = src.as_ptr() as usize;
 
     let mut stack: Vec<Element> = Vec::new();
     let mut root: Option<Element> = None;
@@ -72,9 +75,9 @@ pub fn parse(src: &str) -> Result<Element, XmlError> {
             .map_err(|e| err(e.to_string(), reader.error_position() as usize))?;
         let end = reader.buffer_position() as usize;
         match event {
-            Event::Start(e) => stack.push(element(&e, start..end, base, src)?),
+            Event::Start(e) => stack.push(element(&e, start..end, src)?),
             Event::Empty(e) => {
-                let el = element(&e, start..end, base, src)?;
+                let el = element(&e, start..end, src)?;
                 close(el, &mut stack, &mut root, start)?;
             }
             Event::End(_) => {
@@ -88,11 +91,11 @@ pub fn parse(src: &str) -> Result<Element, XmlError> {
                 let s = t
                     .xml_content(XmlVersion::Implicit1_0)
                     .map_err(|e| err(e.to_string(), start))?;
-                push_text(&mut stack, &s, start)?;
+                push_text(&mut stack, borrow(src, start..end, s), start)?;
             }
             Event::CData(t) => {
                 let s = t.decode().map_err(|e| err(e.to_string(), start))?;
-                push_text(&mut stack, &s, start)?;
+                push_text(&mut stack, Cow::Owned(s.into_owned()), start)?;
             }
             Event::GeneralRef(r) => {
                 let name = r.decode().map_err(|e| err(e.to_string(), start))?;
@@ -102,7 +105,7 @@ pub fn parse(src: &str) -> Result<Element, XmlError> {
                         start,
                     )
                 })?;
-                push_text(&mut stack, &s, start)?;
+                push_text(&mut stack, Cow::Owned(s), start)?;
             }
             Event::Eof => break,
             Event::Comment(_) | Event::Decl(_) | Event::PI(_) | Event::DocType(_) => {}
@@ -120,35 +123,44 @@ pub fn parse(src: &str) -> Result<Element, XmlError> {
     })
 }
 
-fn element(
-    e: &BytesStart,
-    span: Range<usize>,
-    base: usize,
-    src: &str,
-) -> Result<Element, XmlError> {
+/// The part of `src` that `bytes` (borrowed from it by the XML reader) occupies.
+fn locate<'a>(src: &'a str, bytes: &[u8]) -> Option<(&'a str, usize)> {
+    let off = (bytes.as_ptr() as usize).wrapping_sub(src.as_ptr() as usize);
+    let end = off.checked_add(bytes.len())?;
+    Some((src.get(off..end)?, off))
+}
+
+/// `value` borrowed from `src[raw]` when it is that text unchanged, else copied.
+fn borrow<'a>(src: &'a str, raw: Range<usize>, value: Cow<'_, str>) -> Cow<'a, str> {
+    match src.get(raw) {
+        Some(r) if r == value => Cow::Borrowed(r),
+        _ => Cow::Owned(value.into_owned()),
+    }
+}
+
+fn element<'a>(e: &BytesStart, span: Range<usize>, src: &'a str) -> Result<Element<'a>, XmlError> {
     let err = |message: String| XmlError {
         message,
         offset: span.start,
     };
-    let name = String::from_utf8(e.name().as_ref().to_vec()).map_err(|e| err(e.to_string()))?;
-    let mut attrs = Vec::new();
+    // Reading from a `&str`, quick-xml hands out slices of it: their place in `src` is a
+    // pointer difference.
+    let outside = || err("XML name outside the source".into());
+    let (name, _) = locate(src, e.name().as_ref()).ok_or_else(outside)?;
+    let mut attrs = Vec::with_capacity(e.attributes().count());
     for a in e.attributes() {
         let a = a.map_err(|e| err(e.to_string()))?;
-        let aname = String::from_utf8(a.key.as_ref().to_vec()).map_err(|e| err(e.to_string()))?;
-        // The raw value borrows from `src`, so its position is a pointer difference.
-        let off = (a.value.as_ptr() as usize).wrapping_sub(base);
-        let vspan = if off + a.value.len() <= src.len() {
-            off..off + a.value.len()
-        } else {
-            span.clone()
+        let (aname, _) = locate(src, a.key.as_ref()).ok_or_else(outside)?;
+        let vspan = match locate(src, &a.value) {
+            Some((_, off)) => off..off + a.value.len(),
+            None => span.clone(),
         };
         let value = a
             .normalized_value(XmlVersion::Implicit1_0)
-            .map_err(|e| err(format!("attribute {aname}: {e}")))?
-            .into_owned();
+            .map_err(|e| err(format!("attribute {aname}: {e}")))?;
         attrs.push(Attr {
             name: aname,
-            value,
+            value: borrow(src, vspan.clone(), value),
             span: vspan,
         });
     }
@@ -157,16 +169,18 @@ fn element(
         span,
         attrs,
         children: Vec::new(),
-        text: String::new(),
+        text: Cow::Borrowed(""),
     })
 }
 
-fn close(
-    el: Element,
-    stack: &mut [Element],
-    root: &mut Option<Element>,
+fn close<'a>(
+    mut el: Element<'a>,
+    stack: &mut [Element<'a>],
+    root: &mut Option<Element<'a>>,
     at: usize,
 ) -> Result<(), XmlError> {
+    // A `Vec` grows by doubling: trimmed, the tree of a large file is a third smaller.
+    el.children.shrink_to_fit();
     match stack.last_mut() {
         Some(parent) => parent.children.push(el),
         None if root.is_none() => *root = Some(el),
@@ -180,9 +194,10 @@ fn close(
     Ok(())
 }
 
-fn push_text(stack: &mut [Element], s: &str, at: usize) -> Result<(), XmlError> {
+fn push_text<'a>(stack: &mut [Element<'a>], s: Cow<'a, str>, at: usize) -> Result<(), XmlError> {
     match stack.last_mut() {
-        Some(el) => el.text.push_str(s),
+        Some(el) if el.text.is_empty() => el.text = s,
+        Some(el) => el.text.to_mut().push_str(&s),
         None if s.trim().is_empty() => {}
         None => {
             return Err(XmlError {
