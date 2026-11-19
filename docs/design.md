@@ -331,11 +331,33 @@ Lowering rules:
   shape are shared when the transform is bit-identical (llevant's `transform_key`).
   TGeoHalfSpace is allowed only as an operand.
 - **Transform conventions:**
-  - **GDML:** Geant4's GDML reader builds a `physvol` placement (and a boolean's second
-    solid) with `G4Transform3D(R.inverse(), position)`, where `R` is
-    rotateX(x)·rotateY(y)·rotateZ(z) of the GDML angles. This is a classic source of bugs:
-    pin it with tests against ROOT and Geant4 (section 11), using asymmetric solids and
-    non-trivial rotations, before anything else depends on it.
+  - **GDML (pinned 2026-11-19):** let `R = Rz(z)·Ry(y)·Rx(x)` be the right-handed
+    rotation built from the GDML angles: x first, then y, then z. This is CLHEP's
+    `rotateX; rotateY; rotateZ`, where each call multiplies on the left. A `physvol` and
+    a boolean operand use **opposite** directions:
+
+    | GDML | daughter → mother | engine (mother → daughter) |
+    |---|---|---|
+    | `physvol` position/rotation, `scale` S | `p = Rᵀ·S·q + pos` | `q = S·R·(p − pos)` |
+    | boolean `second` position/rotation | `p = R·q + pos` | `q = Rᵀ·(p − pos)` |
+    | boolean `firstposition`/`firstrotation` | `p = R·q + pos` (the first operand) | `q = Rᵀ·(p − pos)` |
+
+    Readers pass the daughter → mother column to `Affine::from_local_to_parent`: for a
+    `physvol`, the linear part `Rᵀ·S`; for a boolean operand, `R`.
+    - S is applied in the daughter frame, before the rotation (Geant4: `transform * G4Scale3D`).
+    - Sources:
+      - Geant4 master `G4GDMLReadStructure::PhysvolRead`:
+        `G4Transform3D(GetRotationMatrix(rot).inverse(), pos)`.
+      - Geant4 `G4GDMLReadSolids::BooleanRead`: `G4Transform3D(GetRotationMatrix(rot), pos)`,
+        with no inverse; the first operand goes through a `G4DisplacedSolid`.
+      - ROOT 6.40.02: measured with PyROOT on angles (30°, 40°, 50°). The physvol node
+        matrix is `Rᵀ`; the `TGeoBoolNode` right matrix is `R`, and the left matrix is `R`
+        for a `firstrotation`.
+      - SHAPER's GDML reader: `GDMLPlugin_Tools::getPhysVolTransform` negates the angles
+        for physvols only.
+    - Still to do: reader tests with asymmetric solids, and point checks against the
+      oracles once they run (section 11). ROOT handles physvol scales other than ±1
+      inconsistently (per SHAPER), so test those separately.
   - **ROOT exporter:** raw matrices, so there is no convention to guess. Test that a node's
     matrix maps daughter to mother, as `TGeoMatrix::LocalToMaster` does, before
     `Affine::from_local_to_parent` inverts it (section 4).
