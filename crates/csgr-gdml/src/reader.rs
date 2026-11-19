@@ -22,7 +22,7 @@ use crate::eval::{Dim, Scope, unit};
 use crate::model::{
     BoolOp, Boolean, Component, Composition, Document, Element as GdmlElement, ElementKind,
     Isotope, Material, Notice, Physvol, Placement, Shape, Solid, Span, Src, State, Volume,
-    VolumeKind,
+    VolumeKind, ZPlane,
 };
 use crate::xml::{self, Element};
 
@@ -664,12 +664,79 @@ impl Reader {
                     dz: self.req(el, "dz", l)?,
                 }
             }
+            // ROOT reads a missing deltaphi as 0 and Geant4 as a full turn: it must be given.
+            "polycone" => Shape::Polycone {
+                startphi: self.num_or(el, "startphi", 0.0, a)?,
+                deltaphi: self.req(el, "deltaphi", a)?,
+                planes: self.zplanes(el, l)?,
+            },
             "union" => Shape::Boolean(Box::new(self.boolean(el, BoolOp::Union)?)),
             "subtraction" => Shape::Boolean(Box::new(self.boolean(el, BoolOp::Subtraction)?)),
             "intersection" => Shape::Boolean(Box::new(self.boolean(el, BoolOp::Intersection)?)),
             _ => return err(el.span.start, format!("unsupported solid {}", label(el))),
         };
         Ok(shape)
+    }
+
+    /// The `<zplane>`s of a polycone, lengths in `l` (z is not halved). rmin defaults to 0
+    /// as in Geant4 (ROOT leaves it unset); rmax and z are required. The checks are those
+    /// both ROOT and Geant4 make: at least two planes, rmin ≤ rmax, and z never turning
+    /// back (ROOT's "Wrong section order"). Order is kept as written, increasing or not.
+    fn zplanes(&self, el: &Element, l: f64) -> Result<Vec<ZPlane>, E> {
+        let mut planes = Vec::with_capacity(el.children.len());
+        for c in &el.children {
+            if c.name != "zplane" {
+                return err(
+                    c.span.start,
+                    format!("unsupported {} in {}", label(c), label(el)),
+                );
+            }
+            let p = ZPlane {
+                z: self.req(c, "z", l)?,
+                rmin: self.num_or(c, "rmin", 0.0, l)?,
+                rmax: self.req(c, "rmax", l)?,
+                src: src_of(c),
+            };
+            if p.rmin > p.rmax {
+                return err(
+                    c.span.start,
+                    format!("{}: zplane rmin {} > rmax {}", label(el), p.rmin, p.rmax),
+                );
+            }
+            planes.push(p);
+        }
+        if planes.len() < 2 {
+            return err(
+                el.span.start,
+                format!(
+                    "{} needs at least 2 zplanes, has {}",
+                    label(el),
+                    planes.len()
+                ),
+            );
+        }
+        let (first, last) = (planes[0].z, planes[planes.len() - 1].z);
+        if first == last {
+            return err(
+                el.span.start,
+                format!("{}: all zplanes have the same z", label(el)),
+            );
+        }
+        let up = last > first;
+        for w in planes.windows(2) {
+            if (up && w[1].z < w[0].z) || (!up && w[1].z > w[0].z) {
+                return err(
+                    w[1].src.span.start,
+                    format!(
+                        "{}: zplane z {} after {} turns back (ROOT: wrong section order)",
+                        label(el),
+                        w[1].z,
+                        w[0].z
+                    ),
+                );
+            }
+        }
+        Ok(planes)
     }
 
     /// `deltaphi` of a tube or cone: a full turn when absent, as ROOT reads it.

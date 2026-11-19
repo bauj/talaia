@@ -296,6 +296,60 @@ fn assemblies_have_no_solid() {
 }
 
 /// The error for a document, with its line.
+#[test]
+fn polycone_planes_in_file_order() {
+    let solids = r#"
+  <polycone name="up" startphi="10" deltaphi="90" aunit="deg" lunit="cm">
+   <zplane z="-1" rmin="0.5" rmax="2"/>
+   <zplane z="LEN/100" rmax="2"/>
+   <zplane z="LEN/100" rmin="1" rmax="3"/>
+   <zplane z="4" rmin="3" rmax="3"/>
+  </polycone>
+  <polycone name="down" deltaphi="2*pi">
+   <zplane z="5" rmax="1"/>
+   <zplane z="-5" rmax="2"/>
+  </polycone>"#;
+    let src = gdml(r#"  <constant name="LEN" value="200"/>"#, solids, "", "");
+    let doc = read(&src);
+    let Shape::Polycone {
+        startphi,
+        deltaphi,
+        planes,
+    } = shape(&doc, "up")
+    else {
+        panic!("not a polycone")
+    };
+    assert!(close(*startphi, PI / 18.0) && close(*deltaphi, PI / 2.0));
+    // Lengths in mm, z not halved, rmin 0 when absent, a step at equal z kept.
+    let zr: Vec<[f64; 3]> = planes.iter().map(|p| [p.z, p.rmin, p.rmax]).collect();
+    let want = [
+        [-10.0, 5.0, 20.0],
+        [20.0, 0.0, 20.0],
+        [20.0, 10.0, 30.0],
+        [40.0, 30.0, 30.0],
+    ];
+    for (g, w) in zr.iter().zip(&want) {
+        assert!(g.iter().zip(w).all(|(a, b)| close(*a, *b)), "{zr:?}");
+    }
+    assert_eq!(zr.len(), 4);
+    // Each plane keeps its source, for write-back.
+    let p1 = &planes[1];
+    assert_eq!(&src[p1.src.attr("z").unwrap().clone()], "LEN/100");
+    assert!(src[p1.src.span.clone()].starts_with("<zplane"));
+    // Decreasing z is kept as written (ROOT reverses it, Geant4 does not).
+    let Shape::Polycone {
+        startphi,
+        deltaphi,
+        planes,
+    } = shape(&doc, "down")
+    else {
+        panic!("not a polycone")
+    };
+    assert_eq!(*startphi, 0.0);
+    assert!(close(*deltaphi, 2.0 * PI));
+    assert_eq!((planes[0].z, planes[1].z), (5.0, -5.0));
+}
+
 fn error(s: &str) -> (String, usize) {
     let e = read_str(s).expect_err("should fail");
     (e.message, e.line)
@@ -308,8 +362,55 @@ fn errors_say_what_and_where() {
     // setup 19.
     let cases: Vec<(String, &str, usize)> = vec![
         (
-            bad_solid(r#"  <polycone name="pc" deltaphi="1"/>"#),
-            "unsupported solid <polycone name='pc'>",
+            bad_solid(r#"  <polyhedra name="ph" deltaphi="1" numsides="3"/>"#),
+            "unsupported solid <polyhedra name='ph'>",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <polycone name="pc"><zplane z="0" rmax="1"/><zplane z="1" rmax="1"/></polycone>"#,
+            ),
+            "<polycone name='pc'> has no deltaphi",
+            11,
+        ),
+        (
+            bad_solid(r#"  <polycone name="pc" deltaphi="1"><zplane z="0" rmax="1"/></polycone>"#),
+            "needs at least 2 zplanes, has 1",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <polycone name="pc" deltaphi="1"><zplane z="0"/><zplane z="1" rmax="1"/></polycone>"#,
+            ),
+            "<zplane> has no rmax",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <polycone name="pc" deltaphi="1"><zplane z="0" rmin="2" rmax="1"/><zplane z="1" rmax="1"/></polycone>"#,
+            ),
+            "zplane rmin 2 > rmax 1",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <polycone name="pc" deltaphi="1"><zplane z="0" rmax="1"/><zplane z="0" rmax="2"/></polycone>"#,
+            ),
+            "all zplanes have the same z",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <polycone name="pc" deltaphi="1"><zplane z="0" rmax="1"/><zplane z="2" rmax="1"/><zplane z="1" rmax="1"/></polycone>"#,
+            ),
+            "zplane z 1 after 2 turns back",
+            11,
+        ),
+        (
+            bad_solid(
+                r#"  <polycone name="pc" deltaphi="1"><zplane z="0" rmax="1"/><box name="b" x="1" y="1" z="1"/></polycone>"#,
+            ),
+            "unsupported <box name='b'> in <polycone name='pc'>",
             11,
         ),
         (

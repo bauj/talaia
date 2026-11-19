@@ -145,8 +145,24 @@ pub enum Shape {
     },
     /// The (x, y) vertices v1…v8 (v1–v4 at −dz) and the half height.
     Arb8 { vertices: [[f64; 2]; 8], dz: f64 },
+    /// `<zplane>`s in file order: at least two, z monotonic (increasing or decreasing),
+    /// rmin ≤ rmax on each. Consecutive planes may share a z (a step in radius).
+    Polycone {
+        startphi: f64,
+        deltaphi: f64,
+        planes: Vec<ZPlane>,
+    },
     /// Boxed: two placements with their sources make it far larger than the others.
     Boolean(Box<Boolean>),
+}
+
+/// A `<zplane>` of a polycone (later polyhedra), in mm.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZPlane {
+    pub z: f64,
+    pub rmin: f64,
+    pub rmax: f64,
+    pub src: Src,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
