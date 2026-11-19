@@ -92,7 +92,7 @@ Rust (decided 2026-11-19). The reasons:
 - the code worth porting is Rust (section 9);
 - wgpu runs one WGSL shader on Vulkan, Metal and D3D12;
 - egui is the viewer UI;
-- rayon threads share one read-only model;
+- rayon threads share one read-only model (section 7.1);
 - PyO3 gives abi3 Python wheels for scripting and notebooks.
 
 ROOT and Geant4 are used only from Python: the ROOT exporter and the oracles (section 11).
@@ -508,12 +508,131 @@ Fast path versus brute force (llevant's contract, kept):
 - One BVH per logical volume over its placements' boxes, in the volume's frame. Assemblies
   are flattened into their nearest non-assembly ancestor's BVH, with their level kept in
   paths.
-- **Mothers with many daughters** (calorimeters: 10⁴ cells in one mother) also get a uniform
-  grid or llevant's octree. Each BVH leaf hit costs a full root solve of that daughter's
-  program.
+- **Sometimes an octree as well: chosen per volume when it is built, as llevant chooses per
+  universe** (its `docs/internals/engine.md`, "Octrees of candidate cells"):
+  - The BVH is always built and always complete. An octree is only an accelerator on top
+    of it.
+  - A volume gets an octree only where its candidates' boxes overlap a lot. llevant's
+    threshold is a sampled mean of at least 8 boxes over a point. Candidates are the
+    daughters; the threshold is to be measured again on detector geometries, whose
+    boxes are tighter than MCNP's curved cells.
+  - The octree is adaptive. Each leaf keeps only the daughters whose program is not false
+    over the whole leaf (`eval_box`). Refinement goes best-first by volume × candidates,
+    within a memory budget per daughter.
+  - It is kept only if it at least halves the sampled candidates; otherwise it is dropped
+    and the volume keeps its BVH alone.
+  - A query uses the octree leaf when the point is inside the octree's root box, and the
+    BVH everywhere else. The CPU engine and the GPU renderer make the same choice from
+    the same exported structures. The octree's candidate lists are proven in f64, so the
+    f32 renderer can use them as they are.
+  - `GridMode::{Auto, Always, Off}`. The tests force `Always`, and compare against `Off`
+    and against brute force.
+  - Octrees are built last, in the background pool (section 7.1). Until a volume's octree
+    lands, queries there go through the BVH: exact, only slower. A draft drops the
+    octrees of the volumes it touches and refits their BVHs (section 8.3).
+  - Each daughter found in a BVH leaf or an octree leaf costs a full evaluation of its
+    program, which an octree reduces by giving fewer candidates.
 - **Large programs.** Detector GDML gives small programs. GEOUNED output can give large
   unions of convex pieces. llevant's residual programs (its decision 0002) stay an option:
   measure on GEOUNED outputs first.
+
+### 7.1 Threads
+
+Taken from llevant (its `docs/internals/engine.md`, "Batches and threads", and decision
+0008).
+
+- **One shared geometry.** Once built, the compiled geometry is read-only and shared by
+  every thread (an `Arc`). An edit makes a new one, or a draft (section 8.3). No query
+  takes a lock.
+- **Every query takes arrays.** `locate`, `trace`, `first_hits` and the checker take
+  batches. rayon splits a batch into chunks, and each chunk runs on one thread.
+  - Lines: chunks of up to 64 lines, fewer for small batches, so that the rows of an
+    image still keep every thread busy.
+  - Each thread has its own tracer (crossing cache, per-level buffers), made once per
+    thread and reused across chunks (`map_init`), never once per line.
+  - A single pick is traced on the calling thread, with a tracer kept between calls. In
+    llevant a pick takes 0.07 ms this way, and 0.33 ms as a parallel batch, almost all of
+    it setting up.
+- **Identical results for any thread count** (section 6):
+  - results are written by index, never in the order threads finish;
+  - labels are interned per thread, merged by hash shards, then numbered by first
+    occurrence in input order;
+  - sums (volumes, later) are added as integers in fixed units, so their order does not
+    matter;
+  - the tests run each query on 1 thread and on N, and compare.
+- **What runs in parallel:**
+
+  | Work | Split over |
+  |---|---|
+  | `locate` | chunks of points |
+  | `trace` | chunks of lines |
+  | 2D slices | chunks of rows: a row is one line; the viewer traces `4 × threads` rows at a time and stops when a newer view is asked for |
+  | `first_hits` on the CPU | chunks of rays |
+  | check, pass 1 (lines) | chunks of lines |
+  | check, pass 2 (boxes) | pairs (sibling–sibling, daughter–mother), one pair per task, each pair's subdivision sequential; results sorted by pair |
+  | building | solids lowered in parallel; one BVH per logical volume, volumes in parallel; grids and octrees of crowded mothers |
+  | readers | not parallel: one file, read in order |
+
+- **Thread pools:**
+  - rayon's global pool runs queries and tracing. Its size is set by `--threads n` on the
+    CLI (a pool for that run), `set_threads(n)` in Python (before the first query), or
+    `RAYON_NUM_THREADS`.
+  - In the viewer, the UI thread does no model-sized work (decision 0008).
+  - A small UI pool (half the cores, at least 2) does the pixel work a frame waits for,
+    such as composing the slice image, so that frames do not queue behind the tracers.
+  - A background pool at a lower priority builds what can come later (grids, octrees)
+    while the geometry is already shown. The views are slower until those builds land.
+- **Cancelling:** long batches take an optional `Progress`, checked between chunks.
+
+### 7.2 Rendering: GPU or CPU
+
+Taken from llevant (decision 0001; its `docs/internals/rendering.md`, "Backends").
+
+There is one compiled geometry and two evaluators:
+
+- **The CPU engine is exact, slower, and the reference.**
+  - It works in f64, within the stated tolerance, with all four MANY rules.
+  - It answers every query: locate, trace, slices, the checker, picks, CLI renders, and
+    the 3D view when there is no GPU.
+- **The GPU renderer (`csgr-gpu`) is fast, approximate, and only draws the 3D view.**
+  - It works in f32. A pixel may be wrong at an edge, and it does not detect gaps or
+    overlaps. It approximates MANY rule 4 (section 6).
+  - It reads the engine's export, never GDML or ROOT.
+- **Why the engine itself does not run on the GPU** (llevant's figures):
+  - an interactive 3D view needs about 1.2·10⁸ rays a second, and the CPU's
+    `first_hits` does about 6·10⁵ on 96 threads;
+  - checks need f64, which consumer GPUs run at 1/32 to 1/64 of their f32 speed;
+  - work per line varies a lot, so GPU threads would diverge;
+  - CI runners and many users' machines have no GPU.
+
+**Choosing the 3D backend:** `--backend auto|gpu|cpu`, also offered in the viewer's
+settings.
+
+- `auto` (the default):
+  - the GPU when the adapter is a hardware one, discrete before integrated, and Vulkan or
+    Metal before D3D12;
+  - the CPU when the only adapter is a software one (lavapipe, wgpu's `DeviceType::Cpu`)
+    or there is none.
+- `gpu`: the GPU, even on a software adapter (the CI's GPU tests on lavapipe).
+- `cpu`: everything on the CPU, exactly.
+- WARP (D3D12's software adapter) is refused unless asked for by name
+  (`WGPU_ADAPTER_NAME`): llevant's renders never finished there.
+
+**Whatever the backend:**
+
+- Picks, the inspector, the ruler and the problem overlays are exact CPU queries, drawn
+  over the GPU image. The 2D slice is always traced on the CPU.
+- With the CPU backend, previews are permissive, like the GPU: they hide gaps and
+  problems, and only search where the visibility leaves something to see.
+  Full-resolution images are exact for the scene's visibility.
+- There is no hybrid with CPU previews and GPU refinement. llevant dropped it: GPU only
+  orbited at 19 ms a frame against 25 ms with CPU threads tracing beside the UI, and
+  refined a still view in 0.7 s against 2.4 s.
+- Both backends take one batch at a time and give up stale ones (decision 0013).
+- The GPU is checked against the CPU ray by ray (section 11).
+
+The fast path and the brute force of section 6 are a different pair: both run on the CPU,
+and brute force is only the tests' reference.
 
 ## 8. Interactivity and editing
 
@@ -525,7 +644,8 @@ write the fix back to the input**.
 
 Taken from llevant's viewer, adapted to volumes and placements:
 
-- **Views:** 3D and an exact 2D slice side by side, kept in step.
+- **Views:** 3D and an exact 2D slice side by side, kept in step. The 3D view is traced
+  on the GPU or the CPU (`--backend auto|gpu|cpu`, section 7.2).
   - Level shown, cutaways (planes and boxes), ghosts.
   - Realistic shading.
   - Reprojection while the camera moves.
