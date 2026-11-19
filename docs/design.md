@@ -313,6 +313,11 @@ Lowering rules:
   deltatheta. θ = 90° is the plane z = 0, and θ = 0 or 180° adds nothing.
 - **`rmin` = 0** leaves the inner surface out. The rmin of a torus is a second torus with the
   same major radius.
+- **`cutTube` / TGeoCtub:** a tube whose end planes are replaced by the cut planes through
+  (0, 0, ∓dz), normals normalised by the engine. The reader keeps the normals as written and
+  unitless; ROOT's GDML reader multiplies them by lunit, which keeps their direction.
+  Geant4 refuses cut planes that cross inside the outer cylinder; check the same when
+  lowering (the two planes' line against the cylinder rmax), as an error.
 - **`arb8` / TGeoArb8 / TGeoGtra, lateral faces.** Each face is ruled between an edge at −dz
   and the matching edge at +dz, its vertices interpolated linearly in z. Its implicit equation
   `(x − xa(z))(yb(z) − ya(z)) − (y − ya(z))(xb(z) − xa(z)) = 0` has only x·z, y·z, z² and

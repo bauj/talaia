@@ -350,6 +350,65 @@ fn polycone_planes_in_file_order() {
     assert_eq!((planes[0].z, planes[1].z), (5.0, -5.0));
 }
 
+#[test]
+fn cut_tube_normals_are_unitless() {
+    let solids = r#"
+  <cutTube name="ct" rmin="1" rmax="5" z="10" startphi="30" deltaphi="90" aunit="deg" lunit="cm"
+    lowX="0" lowY="0.6" lowZ="-0.8" highX="0.3" highZ="NZ"/>
+  <cutTube name="plain" rmax="5" z="10"/>"#;
+    let doc = read(&gdml(
+        r#"  <constant name="NZ" value="0.9"/>"#,
+        solids,
+        "",
+        "",
+    ));
+    let Shape::CutTube {
+        rmin,
+        rmax,
+        z,
+        startphi,
+        deltaphi,
+        low,
+        high,
+    } = shape(&doc, "ct")
+    else {
+        panic!("not a cut tube")
+    };
+    // Lengths in mm and z the full length; normals as written, not scaled by lunit
+    // (ROOT scales them) and not normalised; a missing component is 0.
+    assert_eq!((*rmin, *rmax, *z), (10.0, 50.0, 100.0));
+    assert!(close(*startphi, PI / 6.0) && close(*deltaphi, PI / 2.0));
+    assert_eq!((*low, *high), ([0.0, 0.6, -0.8], [0.3, 0.0, 0.9]));
+    // No deltaphi is a full turn, as for a tube; no normals are the z axis, as in Geant4.
+    let Shape::CutTube {
+        deltaphi,
+        low,
+        high,
+        ..
+    } = shape(&doc, "plain")
+    else {
+        panic!("not a cut tube")
+    };
+    assert!(close(*deltaphi, 2.0 * PI));
+    assert_eq!((*low, *high), ([0.0, 0.0, -1.0], [0.0, 0.0, 1.0]));
+    let notices: Vec<&str> = doc.notices.iter().map(|n| n.message.as_str()).collect();
+    assert!(
+        notices
+            .iter()
+            .any(|m| m.contains("<cutTube name='plain'> has no deltaphi"))
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|m| m.contains("has no low normal: taken as (0, 0, -1)"))
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|m| m.contains("has no high normal: taken as (0, 0, 1)"))
+    );
+}
+
 fn error(s: &str) -> (String, usize) {
     let e = read_str(s).expect_err("should fail");
     (e.message, e.line)
@@ -411,6 +470,16 @@ fn errors_say_what_and_where() {
                 r#"  <polycone name="pc" deltaphi="1"><zplane z="0" rmax="1"/><box name="b" x="1" y="1" z="1"/></polycone>"#,
             ),
             "unsupported <box name='b'> in <polycone name='pc'>",
+            11,
+        ),
+        (
+            bad_solid(r#"  <cutTube name="ct" rmax="1" z="1" lowZ="0.5" highZ="1"/>"#),
+            "<cutTube name='ct'>: the low normal [0.0, 0.0, 0.5] must point down along z",
+            11,
+        ),
+        (
+            bad_solid(r#"  <cutTube name="ct" rmax="1" z="1" lowZ="-1" highX="1"/>"#),
+            "the high normal [1.0, 0.0, 0.0] must point up along z",
             11,
         ),
         (

@@ -87,6 +87,18 @@ pub enum Shape {
         startphi: f64,
         deltaphi: f64,
     },
+    /// A tube cut by two planes through (0, 0, ∓z/2) with outward normals `low` and
+    /// `high`, unitless and as written, not normalised (low z < 0, high z > 0). `z` is the
+    /// full length.
+    CutTube {
+        rmin: f64,
+        rmax: f64,
+        z: f64,
+        startphi: f64,
+        deltaphi: f64,
+        low: Vec3,
+        high: Vec3,
+    },
     Sphere {
         rmin: f64,
         rmax: f64,

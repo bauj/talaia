@@ -594,6 +594,15 @@ impl Reader {
                 startphi: self.num_or(el, "startphi", 0.0, a)?,
                 deltaphi: self.full_turn_default(el, a, full)?,
             },
+            "cutTube" => Shape::CutTube {
+                rmin: self.num_or(el, "rmin", 0.0, l)?,
+                rmax: self.req(el, "rmax", l)?,
+                z: self.req(el, "z", l)?,
+                startphi: self.num_or(el, "startphi", 0.0, a)?,
+                deltaphi: self.full_turn_default(el, a, full)?,
+                low: self.cut_normal(el, "low", -1.0)?,
+                high: self.cut_normal(el, "high", 1.0)?,
+            },
             // ROOT reads a sphere or a torus with no deltaphi (or deltatheta) as invalid or
             // empty, but a tube or cone as a full turn: these two must say it.
             "sphere" => Shape::Sphere {
@@ -737,6 +746,37 @@ impl Reader {
             }
         }
         Ok(planes)
+    }
+
+    /// A cut tube's `lowX/Y/Z` or `highX/Y/Z` normal, unitless as in Geant4 (ROOT multiplies
+    /// it by lunit, which keeps its direction). Missing components are 0, and a zero normal
+    /// is the z axis (`side` = ∓1), as in Geant4; it must point out of the end it cuts.
+    fn cut_normal(&mut self, el: &Element, end: &str, side: f64) -> Result<Vec3, E> {
+        let mut n = [0.0; 3];
+        for (v, c) in n.iter_mut().zip(["X", "Y", "Z"]) {
+            *v = self.num_or(el, &format!("{end}{c}"), 0.0, 1.0)?;
+        }
+        if n == [0.0; 3] {
+            self.notice(
+                el,
+                format!(
+                    "{} has no {end} normal: taken as (0, 0, {side}), as Geant4 does",
+                    label(el)
+                ),
+            );
+            n[2] = side;
+        }
+        if n[2] * side <= 0.0 {
+            return err(
+                el.span.start,
+                format!(
+                    "{}: the {end} normal {n:?} must point {} along z",
+                    label(el),
+                    if side < 0.0 { "down" } else { "up" }
+                ),
+            );
+        }
+        Ok(n)
     }
 
     /// `deltaphi` of a tube or cone: a full turn when absent, as ROOT reads it.
