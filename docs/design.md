@@ -851,8 +851,8 @@ As in llevant (decision 0010):
 - Volumes whose content is unchanged keep their programs, boxes, BVHs and grids.
 - **The contract is byte identity:** a rebuilt geometry saves the same bytes as a fresh
   build of the edited input.
-- An on-disk cache keyed by the input's hash (llevant's decision 0004) comes later, for big
-  ROOT geometries.
+- A miss in the geometry cache (section 8.7) rebuilds against the last entry of the same
+  path, as llevant does, so only what changed is rebuilt.
 
 ### 8.5 Breaking overlaps
 
@@ -904,6 +904,64 @@ As in llevant (decision 0010):
 
 **Undo and redo** work on the same edit list, for both formats.
 
+### 8.7 Saved geometries and the cache
+
+Taken from llevant (decision 0004; its `docs/internals/engine.md`, "Compiled model").
+The first open of a file reads and builds it; later opens of the same file read the
+built geometry back from disk instead.
+
+**Why:**
+- the built geometry is read-only, so it can be written out as it is;
+- llevant's reference model builds in about 24 s and reads back in about 1.5 s;
+- ATLAS (`geomAtlas.gdml`: 9,459 volumes, 29·10⁶ instances, 12 levels) is the kind of
+  input this is for, in GDML as much as in ROOT.
+
+**The engine** saves and reads geometries as bytes (`Geometry::save`, `Geometry::read`,
+`Geometry::from_bytes`):
+- a header: a magic number, `FORMAT_VERSION`, and `ENGINE_HASH`, a digest of the engine's
+  source, version and `Cargo.lock` made by `build.rs`;
+- then sections, each a `u64` length and bitcode: the geometry without its octrees, then
+  each octree's arrays in pieces;
+- sections are encoded one at a time as they are written, so saving needs no second copy
+  of the geometry;
+- reading decodes from a memory map of the file (`memmap2`), never copied to the heap;
+- only the build that saved a geometry reads it. Anything else (another build, a file
+  cut short, bytes after the end) is refused, and the input is built again.
+
+**The cache policy belongs to the frontends** (`csgr-scene`), not to the engine:
+- an entry's key is a BLAKE3 hash of the input's bytes, the build options and
+  `ENGINE_HASH`. A ROOT input's key is its `.csgr.json` or `.csgr.cbor` file;
+- entries are written to a temporary file and renamed, never changed in place, which is
+  what makes the memory map sound;
+- the most recently used entries are kept within 8 GB (`CSGR_CACHE_GB`), in
+  `CSGR_CACHE_DIR` or the user's cache directory;
+- `CSGR_CACHE=off` turns the cache off, and an unreadable cache is ignored;
+- no migration code: any engine change gives new keys, and old entries age out;
+- `last/` keeps the last entry of each path, so a changed input is rebuilt against it
+  (section 8.4).
+
+**Opening a file, start to finish:**
+1. Hash the input. On a hit, map the entry: the views can start.
+2. On a miss, read and build, show the geometry once its BVHs exist, and build the
+   octrees in the background (section 7): an entry is written only once they are done.
+3. The reader's document, with its source spans, is not cached. Editing needs it to
+   write changes back (section 8.6), so the file is read again when the first edit
+   starts. Reading is fast next to building (to measure on ATLAS).
+4. The instance numbering and per-view state (visibility skips, looks) are rebuilt on
+   first use, in milliseconds. They are not cached.
+
+**Reopening later:**
+- the viewer's start screen lists the files opened last, as llevant's does;
+- a view file (`--state`, section 8.1) reopens a file at a saved camera, cuts, hidden
+  volumes and looks;
+- both open through the cache.
+
+**Tests:** a geometry read back answers exactly as the one built (`tests/saved.rs`); a
+truncated or foreign entry is refused.
+
+**When:** after the build exists (milestone 3), once a build of ATLAS has been timed.
+llevant measured first too; it kept bitcode after trying bincode and postcard.
+
 ## 9. What is taken from llevant
 
 The port keeps each module's tests (unit tests and property tests against brute force).
@@ -917,6 +975,7 @@ The port keeps each module's tests (unit tests and property tests against brute 
 | `bvh.rs` | as is | |
 | `intern.rs`, `progress.rs`, `work.rs` (work counters), `error.rs` | as is | |
 | `trace.rs` | adapted | crossings cache (`slot[]`), midpoint runs, snapping and sweep, per-thread tracers, label interning. Rewritten: the per-level descent (mother by default, assemblies, MANY rules, placements instead of fills, no lattices) |
+| `saved.rs` (sections, bitcode, memory map, `ENGINE_HASH` from `build.rs`) | adapted | section 8.7; the geometry instead of the MCNP model |
 | `classify.rs`, `reference.rs` (`traces_agree`) | adapted | same hierarchy change |
 | `hit.rs`, `view.rs` (`Camera`, `Slice`, `Hits`, `Visibility`) | adapted | identity by index, shown by name and path |
 | `instance.rs` | adapted | instance numbering over placements |
@@ -935,7 +994,7 @@ The port keeps each module's tests (unit tests and property tests against brute 
 | viewer: `view3d` (`backend`, `reproject` (0006), `passes` and its shaders, `budget`), `slice` (`tracer`, `grid`, `labels`), `camera`, `navigation`, `pick`, `cuts`, `theme`, `tasks`/`jobs` | adapted | the UI-thread rule (decision 0008) and the tracing-latency design (0013) kept |
 | `llevant-gpu` `patch.rs` | adapted | in-place GPU patches during drafts, with the slack area |
 | `llevant-cli`: `info`, `bbox`, `locate`, `trace`, `slice`, `render`, `check`, `materials`, `view`; `common`/`args` (formats, exit status, `--threads`, stdin) | adapted | section 7.3: names and paths for numbers, `--volume` for `--universe`, `check` with two passes; `--field`, `--tally` dropped |
-| `llevant-scene`: `query.rs`, `hiding.rs`, `index.rs`, `store.rs` | adapted | rules by name instead of number; the cache later |
+| `llevant-scene`: `query.rs`, `hiding.rs`, `index.rs`, `store.rs` | adapted | rules by name instead of number; the cache (section 8.7) |
 | viewer: `gizmo.rs`, `app/drag.rs`, `app/editing.rs`, the inspector panels, `selection.rs`, `ruler.rs`, `marks.rs`, undo history, view file | adapted | edit placements and solid parameters instead of card text |
 | viewer: MCNP card text, `input_edits`, FMESH `mesh/`, `Source`; `llevant-scene` `source/`, `labels.rs` | no | MCNP |
 
@@ -977,7 +1036,7 @@ csgr-gdml     GDML reader (XML + expressions + units) → csgr::Geometry, with s
 csgr-root     reader of the exporter's versioned format (serde) → csgr::Geometry
 csgr-render   colours, shading, PNG
 csgr-gpu      wgpu first hits
-csgr-scene    rules, hiding, looks, edit list and undo history, cache
+csgr-scene    rules, hiding, looks, edit list and undo history, the geometry cache (8.7)
 csgr-viewer   egui viewer and widgets, drafts and editing tools
 csgr-cli      `csgr` command (section 7.3): info, bbox, locate, trace, slice, render,
               check, materials, view; text, CSV or JSON output
@@ -1049,6 +1108,7 @@ The crate prefix `csgr` is a proposal.
      MANY);
    - the ROOT and Geant4 oracles on points. The GDML transform convention is pinned here.
 3. **CPU tracing:** fast `locate` and `trace`, `traces_agree`, slices to PNG, the CLI.
+   Time a build of ATLAS; then saved geometries and the cache (section 8.7).
 4. **Checks:** overlaps and protrusions along lines; the proof-by-boxes pass; the two
    thresholds; comparison with TGeoChecker and Geant4 on planted faults. This comes before
    3D because it is the tool's strongest claim.
