@@ -7,7 +7,8 @@ fn main() {
             Ok(doc) => {
                 let placements: usize = doc.volumes.iter().map(|v| v.physvols.len()).sum();
                 println!(
-                    "{path}: ok, {} solids, {} volumes, {placements} placements, world '{}', {} notices",
+                    "{path}: ok, {} materials, {} solids, {} volumes, {placements} placements, world '{}', {} notices",
+                    doc.materials.len(),
                     doc.solids.len(),
                     doc.volumes.len(),
                     doc.volumes[doc.world].name,

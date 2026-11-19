@@ -2,7 +2,9 @@
 
 use std::f64::consts::PI;
 
-use csgr_gdml::{BoolOp, Document, Shape, VolumeKind, read_str};
+use csgr_gdml::{
+    BoolOp, Component, Composition, Document, ElementKind, Shape, State, VolumeKind, read_str,
+};
 
 /// A document around `defines`, `solids` and the world's `physvols`, plus extra volumes.
 fn gdml(defines: &str, solids: &str, volumes: &str, physvols: &str) -> String {
@@ -266,11 +268,10 @@ fn notices_for_what_is_not_taken_as_is() {
         "",
     ));
     let notes: Vec<_> = doc.notices.iter().map(|n| n.message.as_str()).collect();
-    assert_eq!(notes.len(), 4, "{notes:?}");
+    assert_eq!(notes.len(), 3, "{notes:?}");
     assert!(notes[0].contains("<matrix name='m'> is read and ignored"));
-    assert!(notes[1].contains("<materials> is not read yet"));
-    assert!(notes[2].contains("<tube name='t'> has no deltaphi: taken as a full turn"));
-    assert!(notes[3].contains("<auxiliary> in <volume name='v'>"));
+    assert!(notes[1].contains("<tube name='t'> has no deltaphi: taken as a full turn"));
+    assert!(notes[2].contains("<auxiliary> in <volume name='v'>"));
     assert!(matches!(shape(&doc, "t"), Shape::Tube { deltaphi, .. } if close(*deltaphi, 2.0 * PI)));
 }
 
@@ -400,5 +401,200 @@ fn errors_say_what_and_where() {
             "{message:?} should contain {want:?}"
         );
         assert_eq!(got_line, line, "{message}");
+    }
+}
+
+/// The `Vac` material line in [`gdml`], to put more materials before it.
+const VAC: &str = r#"  <material name="Vac" Z="1">"#;
+
+/// A document with `materials` before `Vac`, `defines` and extra `volumes`.
+fn with_materials(defines: &str, materials: &str, volumes: &str) -> String {
+    gdml(defines, "", volumes, "").replace(VAC, &format!("{materials}\n{VAC}"))
+}
+
+#[test]
+fn materials_with_units_refs_and_compositions() {
+    let defines = r#"  <quantity name="rho" type="density" value="1.5" unit="kg/m3"/>"#;
+    let materials = r#"
+  <isotope name="U235" Z="92" N="235"><atom type="A" value="235.01"/></isotope>
+  <isotope name="U238" Z="92" N="238"><atom value="238.03" unit="g/mole"/></isotope>
+  <element name="enriched" formula="U"><fraction ref="U235" n="0.9"/><fraction ref="U238" n="0.1"/></element>
+  <element name="H" formula="H" Z="1"><atom value="1.008"/></element>
+  <element name="O" formula="O" Z="8"><atom value="16"/></element>
+  <material name="Water" formula="H2O" state="liquid">
+   <T value="293.15"/><P value="1" unit="atmosphere"/><MEE value="78" unit="eV"/>
+   <D value="1000" unit="kg/m3"/><composite ref="H" n="2"/><composite ref="O" n="1"/></material>
+  <material name="Fe" Z="26"><D value="7.874"/><atom value="55.845"/></material>
+  <material name="Mix" state="gas"><Dref ref="rho"/><property name="RINDEX" ref="r"/>
+   <fraction ref="Water" n="0.25"/><fraction ref="O" n="0.75"/></material>
+  <material name="Bare"><D value="2"/></material>"#;
+    let volumes = r#"  <volume name="v1"><materialref ref="Mix"/><solidref ref="WorldBox"/></volume>
+  <volume name="v2"><materialref ref="G4_AIR"/><solidref ref="WorldBox"/></volume>"#;
+    let doc = read(&with_materials(defines, materials, volumes));
+
+    assert_eq!(doc.isotopes.len(), 2);
+    assert_eq!(
+        (doc.isotopes[1].z, doc.isotopes[1].n, doc.isotopes[1].a),
+        (92.0, 238.0, 238.03)
+    );
+    assert_eq!(
+        doc.elements[0].kind,
+        ElementKind::Isotopes(vec![(0, 0.9), (1, 0.1)])
+    );
+    assert_eq!(doc.elements[0].z, None);
+    assert_eq!(doc.elements[2].kind, ElementKind::Simple { a: 16.0 });
+
+    let m: Vec<&str> = doc.materials.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(m, ["Water", "Fe", "Mix", "Bare", "Vac"]);
+    let water = &doc.materials[0];
+    assert!(close(water.density, 1.0));
+    assert_eq!(
+        (water.state, water.formula.as_deref()),
+        (State::Liquid, Some("H2O"))
+    );
+    assert!(close(water.temperature.unwrap(), 293.15));
+    assert!(close(water.pressure.unwrap(), 101325.0));
+    assert!(close(water.mee.unwrap(), 78.0));
+    assert_eq!(water.composition, Composition::Atoms(vec![(1, 2), (2, 1)]));
+    assert_eq!(
+        doc.materials[1].composition,
+        Composition::Simple { z: 26.0, a: 55.845 }
+    );
+    let mix = &doc.materials[2];
+    assert!(close(mix.density, 1.5e-3), "{}", mix.density);
+    assert_eq!(mix.state, State::Gas);
+    assert_eq!(
+        mix.composition,
+        Composition::Fractions(vec![
+            (Component::Material(0), 0.25),
+            (Component::Element(2), 0.75)
+        ])
+    );
+    assert_eq!(doc.materials[3].composition, Composition::Unknown);
+    assert!(close(doc.materials[4].density, 1e-20));
+
+    let material = |v: usize| match &doc.volumes[v].kind {
+        VolumeKind::Volume { material, .. } => material.as_str(),
+        VolumeKind::Assembly => panic!(),
+    };
+    assert_eq!((material(0), material(1)), ("Mix", "G4_AIR"));
+
+    let notes: Vec<_> = doc.notices.iter().map(|n| n.message.as_str()).collect();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert!(
+        notes[0].contains("<property name='RINDEX'> in <material name='Mix'> is read and ignored")
+    );
+    assert!(notes[1].contains("<material name='Bare'> has no Z, <fraction> or <composite>"));
+    assert!(
+        notes[2].contains("<materialref ref='G4_AIR'> in <volume name='v2'> names no <material>")
+    );
+}
+
+#[test]
+fn materials_defined_twice() {
+    // An element and a material may share a name: a fraction names the element, as in
+    // Geant4. A material defined again gets a unique name, and a reference names the
+    // latest definition before it.
+    let materials = r#"
+  <element name="Al" Z="13"><atom value="26.98"/></element>
+  <material name="Al" Z="13"><D value="2.7"/><atom value="26.98"/></material>
+  <material name="Alloy"><D value="2.8"/><fraction ref="Al" n="1"/></material>
+  <material name="Alloy"><D value="2.9"/><fraction ref="Alloy" n="1"/></material>"#;
+    let volumes =
+        r#"  <volume name="v"><materialref ref="Alloy"/><solidref ref="WorldBox"/></volume>"#;
+    let doc = read(&with_materials("", materials, volumes));
+    let names: Vec<&str> = doc.materials.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Al", "Alloy", "Alloy_2", "Vac"]);
+    assert_eq!(
+        doc.materials[1].composition,
+        Composition::Fractions(vec![(Component::Element(0), 1.0)])
+    );
+    assert_eq!(
+        doc.materials[2].composition,
+        Composition::Fractions(vec![(Component::Material(1), 1.0)])
+    );
+    assert!(
+        matches!(&doc.volumes[0].kind, VolumeKind::Volume { material, .. } if material == "Alloy_2")
+    );
+    assert_eq!(doc.notices.len(), 1);
+    assert!(
+        doc.notices[0]
+            .message
+            .contains("material 'Alloy' is defined 2 times")
+    );
+}
+
+#[test]
+fn material_errors() {
+    let cases = [
+        (
+            r#"  <material name="m"><fraction ref="e" n="1"/><D value="1"/></material>
+  <element name="e" Z="1"><atom value="1"/></element>"#,
+            "<fraction ref='e'> in <material name='m'> names no earlier <element> or <material>",
+        ),
+        (
+            r#"  <material name="m" Z="1"><atom value="1"/></material>"#,
+            "<material name='m'> has no <D> (density)",
+        ),
+        (
+            r#"  <material name="m" Z="1"><D value="1"/></material>"#,
+            "has Z but no <atom>",
+        ),
+        (
+            r#"  <material name="m"><D value="1"/><atom value="1"/></material>"#,
+            "has <atom> but no Z",
+        ),
+        (
+            r#"  <element name="e" Z="1"><atom value="1"/></element>
+  <material name="m" Z="1"><D value="1"/><atom value="1"/><fraction ref="e" n="1"/></material>"#,
+            "mixes ways of giving its composition",
+        ),
+        (
+            r#"  <element name="e" Z="1"><atom value="1"/></element>
+  <material name="m"><D value="1"/><composite ref="e" n="1.5"/></material>"#,
+            "n = 1.5 is not a positive whole number",
+        ),
+        (
+            r#"  <material name="m" state="plasma"><D value="1"/></material>"#,
+            "state 'plasma'",
+        ),
+        (
+            r#"  <material name="m"><D value="1" unit="g/cc"/></material>"#,
+            "unknown name 'cc'",
+        ),
+        (
+            r#"  <material name="m"><Dref ref="nope"/></material>"#,
+            "<Dref ref='nope'> names nothing in <define>",
+        ),
+        (
+            r#"  <element name="e"><atom value="1"/></element>"#,
+            "has <atom> but no Z",
+        ),
+        (
+            r#"  <element name="e" Z="1"/>"#,
+            "has neither <atom> nor <fraction>",
+        ),
+        (
+            r#"  <isotope name="i" Z="1" N="1"><atom type="Z" value="1"/></isotope>"#,
+            "only type 'A'",
+        ),
+        (
+            r#"  <mixture name="x"/>"#,
+            "unsupported <materials> element <mixture name='x'>",
+        ),
+        (
+            r#"  <material name="w" Z="1"><D value="1"/><atom value="1"/></material>
+  <material name="m"><D value="1"/><composite ref="w" n="2"/></material>"#,
+            "<composite ref='w'> in <material name='m'> names a material",
+        ),
+    ];
+    for (materials, want) in cases {
+        let (message, line) = error(&with_materials("", materials, ""));
+        assert!(
+            message.contains(want),
+            "{message:?} should contain {want:?}"
+        );
+        // The materials start on line 7 of `gdml`.
+        assert!((7..=8).contains(&line), "{message}: line {line}");
     }
 }

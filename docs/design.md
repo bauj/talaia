@@ -236,6 +236,10 @@ Material   { name, density (g/cm3), composition: Vec<(element or isotope, mass f
              state, temperature }
 ```
 
+- **Material composition** *(decided 2026-11-19)*: readers keep it as the file gives it
+  (atom counts, mass fractions of elements or of other materials), so that write-back
+  leaves unchanged materials as they were. The engine flattens it into the mass fractions
+  of elements above when it builds its material table.
 - **Shapes are built once per solid, in the solid's own frame.** A logical volume placed
   10 000 times is compiled once (instancing). Placement transforms are applied to the ray
   at trace time, as llevant does for fills.

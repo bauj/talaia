@@ -14,7 +14,7 @@ pub mod reader;
 pub mod xml;
 
 pub use model::{
-    BoolOp, Boolean, Document, Notice, Physvol, Placement, Shape, Solid, Span, Src, Volume,
-    VolumeKind,
+    BoolOp, Boolean, Component, Composition, Document, Element, ElementKind, Isotope, Material,
+    Notice, Physvol, Placement, Shape, Solid, Span, Src, State, Volume, VolumeKind,
 };
 pub use reader::{ReadError, read_file, read_str};

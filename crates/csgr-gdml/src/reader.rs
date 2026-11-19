@@ -20,7 +20,9 @@ use csgr::Vec3;
 
 use crate::eval::{Dim, Scope, unit};
 use crate::model::{
-    BoolOp, Boolean, Document, Notice, Physvol, Placement, Shape, Solid, Src, Volume, VolumeKind,
+    BoolOp, Boolean, Component, Composition, Document, Element as GdmlElement, ElementKind,
+    Isotope, Material, Notice, Physvol, Placement, Shape, Solid, Span, Src, State, Volume,
+    VolumeKind,
 };
 use crate::xml::{self, Element};
 
@@ -147,6 +149,17 @@ impl Names {
             .map(|d| d.1)
     }
 
+    /// The latest definition ending before `at`, only: materials are read in order, as
+    /// Geant4 and ROOT read them.
+    fn resolve_before(&self, file_name: &str, at: usize) -> Option<usize> {
+        self.defs
+            .get(file_name)?
+            .iter()
+            .rev()
+            .find(|d| d.0 < at)
+            .map(|d| d.1)
+    }
+
     /// Names defined more than once, with their indices.
     fn repeated(&self) -> Vec<(&str, Vec<usize>)> {
         let mut out: Vec<_> = self
@@ -175,8 +188,16 @@ struct Reader {
     scales: HashMap<String, (Vec3, Src)>,
     solid_names: Names,
     volume_names: Names,
+    isotope_names: Names,
+    element_names: Names,
+    material_names: Names,
+    /// Unique material names from pass 1, for `materialref`s read before `<materials>`.
+    material_unique: Vec<String>,
     solids: Vec<Solid>,
     volumes: Vec<Volume>,
+    isotopes: Vec<Isotope>,
+    elements: Vec<GdmlElement>,
+    materials: Vec<Material>,
     notices: Vec<Notice>,
 }
 
@@ -194,8 +215,15 @@ fn read_root(root: &Element) -> Result<Document, E> {
         scales: HashMap::new(),
         solid_names: Names::default(),
         volume_names: Names::default(),
+        isotope_names: Names::default(),
+        element_names: Names::default(),
+        material_names: Names::default(),
+        material_unique: Vec::new(),
         solids: Vec::new(),
         volumes: Vec::new(),
+        isotopes: Vec::new(),
+        elements: Vec::new(),
+        materials: Vec::new(),
         notices: Vec::new(),
     };
 
@@ -204,8 +232,23 @@ fn read_root(root: &Element) -> Result<Document, E> {
     let (mut ns, mut nv) = (0, 0);
     let mut solid_unique = Vec::new();
     let mut volume_unique = Vec::new();
+    let mut isotope_unique = Vec::new();
+    let mut element_unique = Vec::new();
     for top in &root.children {
         match top.name.as_str() {
+            "materials" => {
+                for el in &top.children {
+                    let (names, unique) = match el.name.as_str() {
+                        "isotope" => (&mut r.isotope_names, &mut isotope_unique),
+                        "element" => (&mut r.element_names, &mut element_unique),
+                        "material" => (&mut r.material_names, &mut r.material_unique),
+                        _ => continue,
+                    };
+                    let name = required_name(el)?;
+                    let index = unique.len();
+                    unique.push(names.declare(name, el.span.end, index));
+                }
+            }
             "solids" => {
                 for el in top.children.iter().filter(|c| !ignored_in_solids(&c.name)) {
                     let name = required_name(el)?;
@@ -231,10 +274,33 @@ fn read_root(root: &Element) -> Result<Document, E> {
     for top in &root.children {
         match top.name.as_str() {
             "define" => r.defines(top)?,
-            "materials" => r.notice(
-                top,
-                "<materials> is not read yet: volumes keep the material names only",
-            ),
+            "materials" => {
+                for el in &top.children {
+                    match el.name.as_str() {
+                        "isotope" => {
+                            let mut i = r.isotope(el)?;
+                            i.name = isotope_unique[r.isotopes.len()].clone();
+                            r.isotopes.push(i);
+                        }
+                        "element" => {
+                            let mut e = r.element(el)?;
+                            e.name = element_unique[r.elements.len()].clone();
+                            r.elements.push(e);
+                        }
+                        "material" => {
+                            let mut m = r.material(el)?;
+                            m.name = r.material_unique[r.materials.len()].clone();
+                            r.materials.push(m);
+                        }
+                        _ => {
+                            return err(
+                                el.span.start,
+                                format!("unsupported <materials> element {}", label(el)),
+                            );
+                        }
+                    }
+                }
+            }
             "solids" => {
                 for el in &top.children {
                     if ignored_in_solids(&el.name) {
@@ -314,6 +380,9 @@ fn read_root(root: &Element) -> Result<Document, E> {
     Ok(Document {
         solids: r.solids,
         volumes: r.volumes,
+        isotopes: r.isotopes,
+        elements: r.elements,
+        materials: r.materials,
         world,
         notices: r.notices,
     })
@@ -689,6 +758,256 @@ impl Reader {
         Ok(())
     }
 
+    // -- materials ---------------------------------------------------------------------
+
+    /// A `value`/`unit` element (`D`, `atom`, `T`…) or its `…ref` naming a `<define>`
+    /// quantity, in units of `out` (an expression such as `g/cm3`).
+    fn measure(&self, el: &Element, default_unit: &str, out: &str) -> Result<f64, E> {
+        let out = self.scope.eval(out).expect("a built-in unit");
+        if el.name.ends_with("ref") {
+            let name = attr_ref(el)?;
+            return match self.scope.get(name) {
+                Some(v) => Ok(v / out),
+                None => err(
+                    el.span.start,
+                    format!("<{} ref='{name}'> names nothing in <define>", el.name),
+                ),
+            };
+        }
+        let u = match el.attr("unit") {
+            Some(a) => self.scope.eval(&a.value).map_err(|e| E {
+                message: format!("{} unit: {e}", label(el)),
+                at: a.span.start,
+            })?,
+            None => self.scope.eval(default_unit).expect("a built-in unit"),
+        };
+        // The ratio first, so that a value already in `out` is read back exactly.
+        self.req(el, "value", u / out)
+    }
+
+    /// The molar mass of an `<atom>`, in g/mole.
+    fn molar_mass(&self, el: &Element) -> Result<f64, E> {
+        if let Some(t) = el.value("type")
+            && t != "A"
+        {
+            return err(
+                el.span.start,
+                format!("<atom type='{t}'>: only type 'A' (a molar mass) is known"),
+            );
+        }
+        self.measure(el, "g/mole", "g/mole")
+    }
+
+    fn isotope(&self, el: &Element) -> Result<Isotope, E> {
+        let atom = el.child("atom").ok_or_else(|| E {
+            message: format!("{} has no <atom>", label(el)),
+            at: el.span.start,
+        })?;
+        Ok(Isotope {
+            name: String::new(), // set by the caller, from pass 1
+            file_name: required_name(el)?.to_string(),
+            z: self.req(el, "Z", 1.0)?,
+            n: self.req(el, "N", 1.0)?,
+            a: self.molar_mass(atom)?,
+            src: src_of(el),
+        })
+    }
+
+    fn element(&self, el: &Element) -> Result<GdmlElement, E> {
+        let mut a = None;
+        let mut isotopes = Vec::new();
+        for c in &el.children {
+            match c.name.as_str() {
+                "atom" => a = Some(self.molar_mass(c)?),
+                "fraction" => {
+                    let name = attr_ref(c)?;
+                    let i = self
+                        .isotope_names
+                        .resolve_before(name, c.span.start)
+                        .ok_or_else(|| E {
+                            message: format!(
+                                "<fraction ref='{name}'> in {} names no earlier <isotope>",
+                                label(el)
+                            ),
+                            at: c.span.start,
+                        })?;
+                    isotopes.push((i, self.req(c, "n", 1.0)?));
+                }
+                _ => {
+                    return err(
+                        c.span.start,
+                        format!("unsupported {} in {}", label(c), label(el)),
+                    );
+                }
+            }
+        }
+        let kind = match (a, isotopes.is_empty()) {
+            (Some(a), true) => ElementKind::Simple { a },
+            (None, false) => ElementKind::Isotopes(isotopes),
+            (None, true) => {
+                return err(
+                    el.span.start,
+                    format!("{} has neither <atom> nor <fraction>", label(el)),
+                );
+            }
+            (Some(_), false) => {
+                return err(
+                    el.span.start,
+                    format!("{} has both <atom> and <fraction>", label(el)),
+                );
+            }
+        };
+        if matches!(kind, ElementKind::Simple { .. }) && el.attr("Z").is_none() {
+            return err(el.span.start, format!("{} has <atom> but no Z", label(el)));
+        }
+        Ok(GdmlElement {
+            name: String::new(), // set by the caller, from pass 1
+            file_name: required_name(el)?.to_string(),
+            formula: el.value("formula").map(str::to_string),
+            z: self.num(el, "Z", 1.0)?,
+            n: self.num(el, "N", 1.0)?,
+            kind,
+            src: src_of(el),
+        })
+    }
+
+    fn material(&mut self, el: &Element) -> Result<Material, E> {
+        let (mut density, mut temperature, mut pressure, mut mee, mut a) =
+            (None, None, None, None, None);
+        let mut fractions = Vec::new();
+        let mut atoms = Vec::new();
+        for c in &el.children {
+            match c.name.as_str() {
+                "D" | "Dref" => density = Some(self.measure(c, "g/cm3", "g/cm3")?),
+                "T" | "Tref" => temperature = Some(self.measure(c, "K", "K")?),
+                "P" | "Pref" => pressure = Some(self.measure(c, "pascal", "pascal")?),
+                "MEE" | "MEEref" => mee = Some(self.measure(c, "eV", "eV")?),
+                "atom" => a = Some(self.molar_mass(c)?),
+                "fraction" => {
+                    let component = self.component(c, el)?;
+                    fractions.push((component, self.req(c, "n", 1.0)?));
+                }
+                "composite" => {
+                    let Component::Element(e) = self.component(c, el)? else {
+                        return err(
+                            c.span.start,
+                            format!(
+                                "<composite ref='{}'> in {} names a material, not an <element>",
+                                c.value("ref").unwrap_or_default(),
+                                label(el)
+                            ),
+                        );
+                    };
+                    let n = self.req(c, "n", 1.0)?;
+                    if n.fract() != 0.0 || !(1.0..=u32::MAX as f64).contains(&n) {
+                        return err(
+                            c.span.start,
+                            format!(
+                                "{} in {}: n = {n} is not a positive whole number of atoms",
+                                label(c),
+                                label(el)
+                            ),
+                        );
+                    }
+                    atoms.push((e, n as u32));
+                }
+                "property" => self.notice(
+                    c,
+                    format!("{} in {} is read and ignored", label(c), label(el)),
+                ),
+                _ => {
+                    return err(
+                        c.span.start,
+                        format!("unsupported {} in {}", label(c), label(el)),
+                    );
+                }
+            }
+        }
+        let density = density.ok_or_else(|| E {
+            message: format!("{} has no <D> (density)", label(el)),
+            at: el.span.start,
+        })?;
+        let z = self.num(el, "Z", 1.0)?;
+        let composition = match (z, a, fractions.is_empty(), atoms.is_empty()) {
+            (Some(z), Some(a), true, true) => Composition::Simple { z, a },
+            (Some(_), None, true, true) => {
+                return err(el.span.start, format!("{} has Z but no <atom>", label(el)));
+            }
+            (None, Some(_), true, true) => {
+                return err(el.span.start, format!("{} has <atom> but no Z", label(el)));
+            }
+            (None, None, false, true) => Composition::Fractions(fractions),
+            (None, None, true, false) => Composition::Atoms(atoms),
+            (None, None, true, true) => {
+                self.notice(
+                    el,
+                    format!(
+                        "{} has no Z, <fraction> or <composite>: only its density is known",
+                        label(el)
+                    ),
+                );
+                Composition::Unknown
+            }
+            _ => {
+                return err(
+                    el.span.start,
+                    format!(
+                        "{} mixes ways of giving its composition: use Z with <atom>, \
+                         or <fraction>s, or <composite>s",
+                        label(el)
+                    ),
+                );
+            }
+        };
+        let state = match el.value("state") {
+            None | Some("undefined") => State::Undefined,
+            Some("solid") => State::Solid,
+            Some("liquid") => State::Liquid,
+            Some("gas") => State::Gas,
+            Some(s) => {
+                return err(
+                    el.attr("state").unwrap().span.start,
+                    format!(
+                        "{} state '{s}': expected solid, liquid, gas or undefined",
+                        label(el)
+                    ),
+                );
+            }
+        };
+        Ok(Material {
+            name: String::new(), // set by the caller, from pass 1
+            file_name: required_name(el)?.to_string(),
+            formula: el.value("formula").map(str::to_string),
+            density,
+            state,
+            temperature,
+            pressure,
+            mee,
+            composition,
+            src: src_of(el),
+        })
+    }
+
+    /// What a `<fraction>` or `<composite>` of `material` names: an earlier element, else
+    /// an earlier material, in Geant4's order.
+    fn component(&self, c: &Element, material: &Element) -> Result<Component, E> {
+        let name = attr_ref(c)?;
+        if let Some(e) = self.element_names.resolve_before(name, c.span.start) {
+            return Ok(Component::Element(e));
+        }
+        if let Some(m) = self.material_names.resolve_before(name, c.span.start) {
+            return Ok(Component::Material(m));
+        }
+        err(
+            c.span.start,
+            format!(
+                "<{} ref='{name}'> in {} names no earlier <element> or <material>",
+                c.name,
+                label(material)
+            ),
+        )
+    }
+
     // -- structure ---------------------------------------------------------------------
 
     fn volume(&mut self, el: &Element) -> Result<Volume, E> {
@@ -707,7 +1026,23 @@ impl Reader {
                         },
                     )?);
                 }
-                "materialref" if !assembly => material = Some(attr_ref(c)?.to_string()),
+                "materialref" if !assembly => {
+                    let name = attr_ref(c)?;
+                    material = Some(match self.material_names.resolve(name, c.span.start) {
+                        Some(i) => self.material_unique[i].clone(),
+                        None => {
+                            self.notice(
+                                c,
+                                format!(
+                                    "<materialref ref='{name}'> in {} names no <material>: \
+                                     the name is kept as it is",
+                                    label(el)
+                                ),
+                            );
+                            name.to_string()
+                        }
+                    });
+                }
                 "auxiliary" => self.notice(
                     c,
                     format!("<auxiliary> in {} is read and ignored", label(el)),
@@ -867,6 +1202,35 @@ impl Reader {
                     idx.len()
                 ),
             ));
+        }
+        let kinds: [(&Names, &str, Vec<Span>); 3] = [
+            (
+                &self.isotope_names,
+                "isotope",
+                self.isotopes.iter().map(|x| x.src.span.clone()).collect(),
+            ),
+            (
+                &self.element_names,
+                "element",
+                self.elements.iter().map(|x| x.src.span.clone()).collect(),
+            ),
+            (
+                &self.material_names,
+                "material",
+                self.materials.iter().map(|x| x.src.span.clone()).collect(),
+            ),
+        ];
+        for (names, what, spans) in kinds {
+            for (name, idx) in names.repeated() {
+                notes.push((
+                    spans[idx[1]].clone(),
+                    format!(
+                        "{what} '{name}' is defined {} times: each reference uses the latest \
+                         definition before it",
+                        idx.len()
+                    ),
+                ));
+            }
         }
         for (span, message) in notes {
             self.notices.push(Notice { message, span });

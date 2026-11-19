@@ -35,6 +35,10 @@ pub struct Document {
     pub solids: Vec<Solid>,
     /// `volume`s and `assembly`s, in file order.
     pub volumes: Vec<Volume>,
+    /// `<materials>`, each kind in file order. A component refers to an earlier entry.
+    pub isotopes: Vec<Isotope>,
+    pub elements: Vec<Element>,
+    pub materials: Vec<Material>,
     /// Index in `volumes` of the volume `<setup><world>` names.
     pub world: usize,
     /// What the reader did not take as it is: elements read and ignored, defaults it
@@ -216,8 +220,90 @@ pub struct Volume {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Isotope {
+    /// Unique in the document, as [`Solid::name`].
+    pub name: String,
+    pub file_name: String,
+    pub z: f64,
+    /// Number of nucleons.
+    pub n: f64,
+    /// Molar mass, g/mole.
+    pub a: f64,
+    pub src: Src,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Element {
+    pub name: String,
+    pub file_name: String,
+    pub formula: Option<String>,
+    pub z: Option<f64>,
+    pub n: Option<f64>,
+    pub kind: ElementKind,
+    pub src: Src,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ElementKind {
+    /// `<atom>`: molar mass in g/mole.
+    Simple { a: f64 },
+    /// `<fraction>`s: (index in [`Document::isotopes`], abundance) as the file gives them.
+    Isotopes(Vec<(usize, f64)>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material {
+    pub name: String,
+    pub file_name: String,
+    pub formula: Option<String>,
+    /// g/cm3.
+    pub density: f64,
+    pub state: State,
+    /// K, when given.
+    pub temperature: Option<f64>,
+    /// Pa, when given.
+    pub pressure: Option<f64>,
+    /// Mean excitation energy, eV, when given.
+    pub mee: Option<f64>,
+    pub composition: Composition,
+    pub src: Src,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum State {
+    #[default]
+    Undefined,
+    Solid,
+    Liquid,
+    Gas,
+}
+
+/// What a material is made of, as the file gives it: nothing is normalised.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Composition {
+    /// `Z` and `<atom>` on the material itself; molar mass in g/mole.
+    Simple { z: f64, a: f64 },
+    /// `<fraction>`s: (component, mass fraction).
+    Fractions(Vec<(Component, f64)>),
+    /// `<composite>`s: (index in [`Document::elements`], number of atoms per molecule).
+    Atoms(Vec<(usize, u32)>),
+    /// Only a density (ROOT writes these for a TGeoMaterial with no element).
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Component {
+    /// Index in [`Document::elements`].
+    Element(usize),
+    /// Index in [`Document::materials`], an earlier one.
+    Material(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum VolumeKind {
-    /// A `volume`: a solid (index in [`Document::solids`]) and a material name.
+    /// A `volume`: a solid (index in [`Document::solids`]) and a material name: the unique
+    /// name of the material `<materialref>` names, or the name as written when
+    /// `<materials>` defines none (a Geant4 NIST name such as `G4_AIR`).
     Volume { solid: usize, material: String },
     /// An `assembly`: no solid, no material.
     Assembly,
