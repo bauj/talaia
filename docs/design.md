@@ -1,0 +1,839 @@
+# CSGRenderer: design note
+
+Status: draft, 2026-11-19 (third version: after a review focused on ROOT support, then
+refocused on interactivity and editing, with no tie to any particular CAD tool). Nothing is
+built yet. This note fixes the scope, the data model, the tracing contract, the interactive
+editing and what is taken from llevant, before any code.
+
+Statements marked *(to verify)* come from the review without having been checked in source.
+
+## 1. What it is
+
+A fast, exact geometry engine and renderer for **CSG geometries from GDML and ROOT**, written
+in Rust:
+
+- 2D slices with exact boundaries, and 3D views (CPU and GPU), in a desktop viewer and as PNG;
+- which volume is at a point, and what a line crosses, with full placement paths;
+- **geometry checks**: daughters that overlap each other, and daughters that stick out of
+  their mother. Two methods:
+  - exact along lines;
+  - a conservative box pass that proves a region empty or locates it (section 7);
+- **an interactive viewer with editing**, with llevant's interactivity:
+  - 3D and an exact slice side by side;
+  - selection rules, hiding, ghosts, cutaways, ruler, inspector, problems list;
+  - **live edits**: drag a placement or a boolean operand, scrub a solid's parameters,
+    move a surface. Views, and the overlap check of what moved, follow in milliseconds, so
+    overlaps can be broken by hand while watching them (section 8);
+  - edits written back to the input.
+
+Inputs:
+
+- **GDML**, from any producer: Geant4 applications, CAD→CSG converters, hand-written files,
+  ROOT's GDML export as a fallback;
+- **ROOT geometries**, through a small PyROOT exporter to CSGRenderer's own versioned file
+  format (section 3.2), not through ROOT's GDML export. Section 3.3 explains why.
+
+**Inspiration and code source: llevant** (the MCNP geometry engine, `/storage/Projects/llevant`).
+Its licence allows the reuse and its developers agreed. CSGRenderer is a new project, not a
+fork: llevant's data model is MCNP's (half-space cells, universes, fills, lattices), while
+this one is GDML/ROOT's (bounded solids, logical and physical volumes, mother material by
+default). What is ported is listed in section 9.
+
+### Prior art, and the niche
+
+- **ROOT:**
+  - TGeoPainter has a CPU raytracer. TGeoChecker finds overlaps by sampling points.
+  - JSROOT draws meshes, with booleans approximated by three.js CSG *(to verify)*.
+- **Geant4:**
+  - `G4PVPlacement::CheckOverlaps` samples points on daughter surfaces.
+  - Before 10.0, a line and grid test existed (`/geometry/test/grid_test`) *(to verify)*. So
+    "lines instead of points" alone is not new.
+- **VecGeom:** solid-based navigation on CPU and CUDA. Its newer surface model covered few
+  solids in 2023. It has a TGeo converter (`RootGeoManager`) whose shape mappings are worth
+  reading.
+- **Celeritas / ORANGE, the closest prior art:**
+  - `g4org` converts Geant4 geometry to surface-based CSG "units", with a background volume
+    (mother by default) or an explicit interior.
+  - It inlines childless and singleton logical volumes into their parent.
+  - It runs on CPU, NVIDIA and AMD GPUs, and has a raytracer.
+
+**CSGRenderer's niche:**
+- exact 2D slices;
+- a deterministic checker, exact along lines and able to prove regions empty with boxes;
+- **interactive repair**: none of the tools above lets you move a volume and watch its
+  overlaps appear or vanish live, then write the fix back to the GDML or ROOT input;
+- GDML and ROOT in one tool, with a Python module;
+- wgpu (Vulkan, Metal, D3D12; no CUDA).
+
+### Out of scope (deliberately)
+
+- **Tessellated solids** (`tessellated`, `tet`, `TGeoTessellated`). The tool is for CSG
+  geometry (CAD converted to CSG, for example with GEOUNED, is CSG too). They are reported as
+  unsupported, never dropped.
+- **Geant4's twisted solids** (`twistedbox`, `twistedtrd`, `twistedtrap`, `twistedtubs`). They
+  twist by an angle linear in z, which is not a quadric. They get an "unsupported" status.
+  ROOT's TGeoGtra is *not* in this group: it is an arb8 (section 5).
+- Transport, and building geometry from scratch (it is not a modeller). CSGRenderer reads,
+  shows, checks and **edits** existing geometry: changes to parameters, transforms and
+  placements, written back to the input (section 8). Adding and deleting volumes are
+  later possibilities.
+- **Reading `.root` files natively in Rust.**
+  - The Rust ROOT readers (oxyroot, root-io) target TTrees.
+  - Decoding TGeo objects from streamers means reimplementing TStreamerInfo decoding,
+    compression, references and schema evolution for about 40 classes: months of work.
+  - The PyROOT exporter costs about 1–2 weeks.
+  - Revisit only if users cannot run Python with ROOT.
+
+## 2. Language and stack
+
+Rust (decided 2026-11-19). The reasons:
+
+- the code worth porting is Rust (section 9);
+- wgpu runs one WGSL shader on Vulkan, Metal and D3D12;
+- egui is the viewer UI;
+- rayon threads share one read-only model;
+- PyO3 gives abi3 Python wheels for scripting and notebooks.
+
+ROOT and Geant4 are used only from Python: the ROOT exporter and the oracles (section 11).
+Neither is linked.
+
+## 3. Supported input
+
+### 3.1 GDML
+
+The first version takes the common CSG solids below, then the rest of the list after the
+table.
+
+| GDML solid | Parameters | Lowered to (section 5) |
+|---|---|---|
+| `box` | x, y, z (full lengths) | 6 planes |
+| `tube` | rmin, rmax, z, startphi, deltaphi | cylinders, 2 z-planes, φ wedge |
+| `cone` | rmin1, rmax1, rmin2, rmax2, z, startphi, deltaphi | cones (or cylinders), 2 z-planes, φ wedge |
+| `sphere` | rmin, rmax, startphi, deltaphi, starttheta, deltatheta | spheres, θ cones (one nappe; θ = 90° → plane), φ wedge |
+| `torus` | rmin, rmax, rtor, startphi, deltaphi | tori, φ wedge |
+| `eltube` | dx, dy, dz | elliptic cylinder quadric, 2 planes |
+| `ellipsoid` | ax, by, cz, zcut1, zcut2 | ellipsoid quadric, 2 planes |
+| `trd` | x1, x2, y1, y2, z | 6 planes |
+| `para` | x, y, z, alpha, theta, phi | 6 planes |
+| `trap` | z, theta, phi, y1, x1, x2, alpha1, y2, x3, x4, alpha2 | 6 planes |
+| `arb8` | 8 (x, y) vertices, dz | 2 z-planes plus 4 lateral faces: planes, or quadrics when twisted (section 5) |
+| `union`, `subtraction`, `intersection` | first, second, position/rotation (and first position/rotation) | OR / AND-NOT / AND of programs |
+
+Structure:
+
+- `define`: constants, variables, positions, rotations, quantities, expressions;
+- `materials` (isotopes, elements, materials by fraction or by atom count, density);
+- `solids`, `structure` (`volume` with `materialref`, `solidref`, `physvol` with
+  `volumeref`, `position`/`rotation` or their refs, `copynumber`);
+- `setup` (world volume).
+
+Then, sharing their lowering with ROOT (section 3.2):
+
+- `cutTube`, `hype`, `paraboloid`, `elcone`, `orb`;
+- `polycone`, `genericPolycone`, `polyhedra`, `xtru`;
+- `scaledSolid`, `reflectedSolid`;
+- `assembly`;
+- `divisionvol` and `replicavol`, expanded;
+- `physvol` with `scale`.
+
+Read and ignored: `<matrix>`, optical surfaces, auxiliary data. Later: `<file>` (modular
+GDML), `<loop>`, `paramvol`, `multiUnion`. Every element that is not read is reported, never
+silently dropped.
+
+**Expressions and units:**
+- GDML attribute values are CLHEP expressions: arithmetic, `pi`, `sin`/`cos`/`tan`/`sqrt`/`pow`,
+  references to `define` names, unit names (`mm`, `cm`, `m`, `deg`, `rad`, `g/cm3`, …).
+- Default units are `lunit="mm"` and `aunit="rad"`.
+- A small hand-written evaluator handles them.
+- **Internal units are mm.** Every reader converts once, at read time.
+
+### 3.2 ROOT: PyROOT exporter → `.csgr.json` (or CBOR)
+
+`tools/root-export/export.py` opens a `.root` file (or runs a macro), takes `gGeoManager`
+and walks it through ROOT's **public API**. It writes one versioned file
+(`{"format": "csgr-root", "version": 1, "units": "cm", ...}`), which Rust reads with serde.
+
+**What it writes:**
+- **Shapes:** the class name and its parameters through the getters (`GetRmin`, `GetDz`,
+  `GetVertices`, `GetZ`, …), not private members.
+- **Composite shapes:** the boolean tree, with each operand's matrix.
+- **Matrices:** raw 3×3 matrix plus translation (`GetRotationMatrix`, `GetTranslation`), plus
+  `IsReflection` and the scale. Never Euler angles.
+- **Volumes:** name, shape, medium/material, `IsAssembly`.
+- **Nodes:** name, copy number, volume, matrix, `IsOverlapping` (MANY), and their order in the
+  mother, which matters for MANY priorities.
+- **Divisions:** expanded into explicit nodes, each with its own shape when the slices
+  differ (TGeoVolumeMulti). The finder type is kept as information.
+- **Materials:** name, density, elements and fractions.
+- **Unsupported shapes:** listed loudly, and the export fails unless `--allow-unsupported`.
+  They are never replaced by a box.
+
+pyg4ometry's `io/ROOTTGeo.py` is a checklist of TGeo classes and their getters, not a
+dependency. It replaces unknown shapes with their bounding box, has a TODO on boolean units,
+and can skip overlap nodes.
+
+The exporter runs with the same ROOT installation as the ROOT oracle, so paths match
+`FindNode` exactly.
+
+**ROOT shapes in version 1:**
+
+| TGeo class | Lowered to |
+|---|---|
+| TGeoBBox, TGeoTube(Seg), TGeoCone(Seg), TGeoSphere, TGeoTorus, TGeoPara, TGeoTrd1/2, TGeoTrap | as their GDML counterparts |
+| TGeoArb8, **TGeoGtra** | arb8: ruled faces, quadrics (section 5). TGeoArb8 interpolates its vertices linearly in z; TGeoGtra is a TGeoArb8 subclass |
+| TGeoCtub | tube with two arbitrary cut planes |
+| TGeoEltu | elliptic cylinder quadric |
+| TGeoParaboloid, TGeoHype | quadrics plus planes |
+| TGeoHalfSpace | one plane; only as a boolean operand (it is unbounded) |
+| TGeoCompositeShape | boolean tree |
+| TGeoPcon, TGeoPgon | union of cone or prism pieces, one per z section (section 5) |
+| TGeoXtru | lateral faces are planar; non-convex polygon split into convex pieces |
+| TGeoScaledShape | general affine map (section 4); tori under non-uniform scale unsupported |
+| TGeoVolumeAssembly | assembly volume (section 4) |
+
+### 3.3 Why not ROOT's GDML export
+
+Checked in ROOT's `geom/gdml/src/TGDMLWrite.cxx` (master, 2026-11-19):
+
+- **Unsupported shape → the volume and its subtree vanish.** `ChooseObject` logs with `Info`
+  that the solid "is NOT supported" (line 2292), and `ExtractVolumes` skips the volume
+  (line 637). The region then reads as mother material, which is wrong for a checker.
+- **MANY flags are lost.** Legal overlaps come back as errors.
+- **TGeoGtra becomes `<twistedtrap>`,** a different surface (Geant4's linear twist).
+- **Divisions:** with the Geant4-compatibility option the width is rounded down to 1e-4
+  (`width = floor(width*1E4)*1E-4`, line 2205), an error far above any tolerance.
+- **Reflections:** before the current master, reflections other than diagonal ones were
+  exported through Euler angles of an improper matrix, which is wrong *(fix seen in master,
+  older branches to verify)*.
+- **Placement names are mangled** (`…in<volume>`), so paths no longer match ROOT's.
+- **Matrices go through Euler angles in degrees,** which adds rounding noise. That noise
+  creates sub-tolerance "overlaps" between touching daughters.
+
+GDML files exported from ROOT can still be read, as a convenience, with a warning that they
+may have lost volumes.
+
+## 4. Data model
+
+```
+Geometry
+  shapes:     Vec<Shape>          Plane | Quadric | Cone (one nappe) | Torus (any frame)
+  code:       Vec<u32>            solid programs (llevant's encoding, section 5)
+  solids:     Vec<Solid>          name, program span, local bbox, unsupported reason
+  volumes:    Vec<Volume>         logical volumes
+  placements: Vec<Placement>      physical volumes (nodes)
+  materials:  Vec<Material>
+  world:      VolumeId
+  tolerance:  f64                 navigation tolerance (mm)
+
+Volume     { name, kind: Solid { solid, material } | Assembly,
+             placements: span (in definition order), bvh over placement boxes,
+             depth (max levels below) }
+Placement  { name, copy_number, volume, transform: Affine (mother ← daughter),
+             many: bool, bbox in the mother frame }
+Affine     { linear: 3×3, translation, kind: Rigid | Reflection | General }
+Material   { name, density (g/cm3), composition: Vec<(element or isotope, mass fraction)>,
+             state, temperature }
+```
+
+- **Shapes are built once per solid, in the solid's own frame.** A logical volume placed
+  10 000 times is compiled once (instancing). Placement transforms are applied to the ray
+  at trace time, as llevant does for fills.
+- **Assemblies** have no solid and no material. They are a level of the path, as in ROOT,
+  but transparent: their region is the union of their daughters. A point in none of the
+  daughters belongs to the nearest non-assembly ancestor. Overlaps are checked across the
+  assembly's daughters *and* the siblings of the assembly.
+  - Geant4 instead imprints GDML assemblies into the parent and renames the placements, so
+    paths differ between the two oracles *(to verify)*.
+- **Transforms:**
+  - Rigid and reflection transforms keep llevant's fast inverse (the transpose).
+  - General transforms (scaled shapes) store their inverse, and the ray parameter t is
+    mapped between frames.
+  - Quadrics and planes are closed under any affine map. A torus is closed only under
+    rigid maps and reflections.
+- **Divisions and replicas** are expanded into explicit placements at import. A
+  lattice-like implicit form (llevant's `lattice.rs`) is a later optimisation, if memory
+  calls for it.
+- **Identity:**
+  - **Internally by index.** Placement and volume indices, and dense instance numbers
+    (llevant's `instance.rs` scheme).
+  - **Displayed by name.** Paths are written ROOT-style (`/world_1/cave_1/ITS_1`) for ROOT
+    inputs and as `pv_name#copy` for GDML.
+  - Names are not assumed unique: GDML allows duplicates, and Geant4 renames on reflection
+    (`_refl`).
+- **The model is read-only after building,** as in llevant. View state (visibility,
+  colours, cameras) belongs to the frontends. An edit makes a new model, rebuilt against
+  the old one; while an edit is dragged, a draft previews it (section 8).
+- **Readers keep where things come from:** for GDML, the byte span of each element and
+  attribute; for ROOT, the node path. This lets edits be written back (section 8.6). It is
+  kept beside the model, not in it, as llevant keeps its `Source` apart from its `Model`.
+- **Level collapsing** (from ORANGE): a placement of a childless volume with a rigid
+  transform can be inlined as a leaf. Its shapes stay shared; only the descent is avoided.
+  This cuts the depth the GPU must handle. Paths still show the real level.
+
+## 5. Solids → programs
+
+A solid is lowered to a **program**: the same encoding as llevant.
+
+- `u32` words in prefix order: leaves are (shape index, side); nodes are AND/OR with a skip
+  length and a box word.
+- Evaluation uses three-valued (Kleene) logic and short-circuits.
+- NOT is pushed down to the leaves at compile time (De Morgan).
+
+Lowering rules:
+
+- **Primitives** are an AND of half-spaces. For example, a tube is
+  `-cyl(rmax) & +cyl(rmin) & +z(-dz) & -z(+dz) & wedge`.
+- **φ wedges**, from startphi to startphi + deltaphi:
+  - deltaphi ≥ 360° adds nothing;
+  - deltaphi ≤ 180° is the AND of two half-planes through the axis;
+  - deltaphi > 180° is their OR.
+
+  The same rule applies to tori, spheres, polycones and polyhedra.
+- **θ ranges** of a sphere use one-nappe cones about z at starttheta and starttheta +
+  deltatheta. θ = 90° is the plane z = 0, and θ = 0 or 180° adds nothing.
+- **`rmin` = 0** leaves the inner surface out. The rmin of a torus is a second torus with the
+  same major radius.
+- **`arb8` / TGeoArb8 / TGeoGtra, lateral faces.** Each face is ruled between an edge at −dz
+  and the matching edge at +dz, its vertices interpolated linearly in z. Its implicit equation
+  `(x − xa(z))(yb(z) − ya(z)) − (y − ya(z))(xb(z) − xa(z)) = 0` has only x·z, y·z, z² and
+  linear terms, so it is a quadric (a plane when the face is planar).
+  - Inside is the AND of the faces **only if every z cross-section in [−dz, dz] is convex**.
+    Ends that are convex are not enough: the cross product of consecutive edges is
+    quadratic in z, so solve it for sign changes over the whole range.
+  - Non-convex sections are unsupported at first; split into two pieces later.
+  - A **degenerate edge** (equal vertices at both ends, as when an arb8 degenerates to a
+    wedge or a tetrahedron) makes the face equation vanish identically: drop that face.
+  - Repeated vertices also reduce the number of faces.
+- **Polycone / polyhedra (TGeoPcon, TGeoPgon):**
+  - one piece per z section: a cone or cylinder frustum (polycone), or a prism of n
+    planar sides (polyhedra), with inner surfaces when rmin > 0;
+  - the pieces' union, ANDed with the φ wedge.
+
+  Internal seams between pieces are harmless, because segments are labelled at midpoints.
+  `genericPolycone` (r, z) contours need a decomposition (later). Read ORANGE's
+  `SolidConverter` before writing these.
+- **xtru:** planar lateral faces; the polygon is split into convex pieces (ear clipping or
+  Hertel–Mehlhorn), and each piece is an AND. The solid is their OR.
+- **Booleans:**
+  - `union(A, B)` = `A | B'`;
+  - `intersection(A, B)` = `A & B'`;
+  - `subtraction(A, B)` = `A & !B'`.
+
+  B' is B's shapes moved into A's frame by the boolean's transform. Moved copies of a
+  shape are shared when the transform is bit-identical (llevant's `transform_key`).
+  TGeoHalfSpace is allowed only as an operand.
+- **Transform conventions:**
+  - **GDML:** Geant4's GDML reader builds a `physvol` placement (and a boolean's second
+    solid) with `G4Transform3D(R.inverse(), position)`, where `R` is
+    rotateX(x)·rotateY(y)·rotateZ(z) of the GDML angles. This is a classic source of bugs:
+    pin it with tests against ROOT and Geant4 (section 11), using asymmetric solids and
+    non-trivial rotations, before anything else depends on it.
+  - **ROOT exporter:** raw matrices, so there is no convention to guess. Test that a node's
+    matrix maps daughter to mother, as `TGeoMatrix::LocalToMaster` does.
+
+**Boxes** come from the solid's parameters and are exact and cheap, so llevant's LP is not
+needed at first:
+
+- a primitive's box from its own parameters;
+- a union: the union of the boxes;
+- an intersection: the intersection of the boxes;
+- a subtraction: the box of A;
+- a transformed box: the box of its 8 corners, padded outward by the tolerance.
+
+Boxes must stay **conservative** (never smaller than the solid). Tighter boxes for large
+booleans (llevant's `bbox.rs`/`lp.rs`) are kept as an option.
+
+## 6. Semantics and tracing contract
+
+Navigation follows Geant4 and ROOT, for non-overlapping (ONLY) placements:
+
+- A point in a logical volume (in its frame) is **in the daughter whose solid contains it**,
+  recursively. Assemblies are transparent (section 4).
+- Otherwise it is in the volume itself: the **mother material fills what the daughters do
+  not**. There are no gaps, and no generated "rest" cells.
+- The world volume's solid bounds the geometry. A point outside it is `Outside`.
+
+**MANY placements** (ROOT's `AddNodeOverlap`), with ROOT's rules (`TGeoVolume.cxx`, class
+documentation):
+
+1. The part of a MANY placement outside its mother is never seen. This is the same clipping
+   as for any daughter.
+2. Where an ONLY placement and a MANY placement overlap, the ONLY one wins.
+3. Where two MANY placements overlap, the one defined first wins.
+4. Overall, the deepest placement containing the point has priority.
+
+Rules 1–3 are local to one level and are applied by the tracer at every level. Rule 4 means
+descending into every overlapping MANY candidate and comparing depths.
+- **CPU:** all four rules.
+- **GPU:** rules 1–3 only.
+
+The difference shows only where MANY placements overlap. It is reported as a known GPU
+approximation, in the spirit of llevant's decision 0001.
+
+Statuses of a point (at the deepest level reached, with the full path):
+
+| Status | Meaning |
+|---|---|
+| `Inside` | in exactly one daughter at every level, or in the mother's own material, after the MANY rules |
+| `Overlap` | in two or more **ONLY** daughters of the same mother. An error in Geant4 and ROOT; reported with the daughters involved |
+| `OnSurface` | within the tolerance of a surface that decides the point |
+| `Outside` | outside the world solid |
+| `Unsupported` | a solid that would decide the point is unsupported |
+| `TooDeep` | nesting beyond the limit (cycle, absurd input) |
+
+**Descent at an overlap.** Labels report `Overlap`, but views must still draw something.
+Renders and first hits descend into the **first placement in definition order**, the same
+choice as MANY rule 3. The overlap is shown by an overlay, not by the colour of the volume
+drawn.
+
+**Protrusions**, the part of a daughter outside its mother, are not part of point
+classification: views clip each daughter to its mother, as navigation does. They are found
+by the check query (section 7).
+
+Lines:
+
+- **Segments** carry `t0`, `t1`, the label (status + path), and the surface entered and
+  left (shape index → solid → name).
+- **Crossings:** each shape is intersected once per line per level, with exact roots (the
+  torus by a quartic, as in llevant).
+- **Segment labels** are decided at **midpoints** between crossings, never by sign flips. A
+  segment through an internal surface of a solid (a union's seam, a polycone's section
+  boundary) therefore stays one cell, and tangent lines are safe.
+- **Ends** within the tolerance of each other are snapped together.
+- **Results are identical for any thread count:** written by index, labels interned and then
+  renumbered by first occurrence.
+
+Fast path versus brute force (llevant's contract, kept):
+
+- **Points:** the fast path gives exactly the labels of the brute-force reference, which
+  evaluates every daughter at every level with the same MANY rules.
+- **Lines:** they agree as `traces_agree` says. On-surface slivers up to the tolerance may
+  differ, and so may which of several surfaces within the tolerance is named at an end.
+- **Boxes:** they are conservative.
+
+**Two thresholds, never mixed:**
+
+- **Navigation tolerance:** one value for the geometry, in mm, in each solid's local frame.
+  - Default to be measured. llevant uses 1e-8 cm = 1e-7 mm, and GEOUNED output has
+    near-coincident planes about 1.35e-8 cm apart. Geant4's `kCarTolerance` is 1e-9 mm.
+  - Under a general (scaled) transform the local tolerance is scaled by the transform's
+    smallest singular value, so it stays conservative in the mother frame.
+- **Overlap report threshold:** a separate, larger value given by the user (like
+  TGeoChecker's `ovlp`).
+  - Overlaps thinner than it are counted but not reported as errors. This absorbs rounding
+    noise between touching daughters.
+  - Thickness is measured as **depth along the surface normal**, not as length along the
+    line, because grazing lines inflate length.
+
+## 7. Queries, checks and views
+
+- `locate(points)` → labels (numpy columns in Python).
+- `trace(lines, depth)` → segments. `depth` is either all levels or level n (like ROOT's
+  `SetVisLevel` and MCNP's `LEVEL n`).
+- `first_hits(camera, visibility)`, for 3D views: the first visible volume along each ray.
+  - Visibility: hide or ghost volumes, placements or materials by name pattern; level limit;
+    cutaways (clip planes and boxes); air and vacuum hidden by default (by material).
+  - llevant's growing windows from the ray origin are kept.
+- `slice(plane, extent, resolution, depth)`: exact 2D boundaries, coloured by material,
+  volume or instance.
+- **`check`**, in two complementary passes, compared on planted faults with TGeoChecker and
+  Geant4's `CheckOverlaps`:
+  1. **Exact along lines**, over a set of lines or a grid of lines. Reports every overlap
+     (ONLY–ONLY) and protrusion (daughter ∧ ¬mother, the daughter traced over the whole
+     line) with location, length, depth along the normal, and the placements involved.
+     Lines still sample in 2D, so this pass alone proves nothing between the lines.
+  2. **Proof by boxes.** For each pair of sibling daughters whose boxes intersect, and for
+     each daughter against its mother:
+     - evaluate the program `A ∧ B'` (or `D ∧ ¬M`) on boxes with three-valued logic
+       (llevant's `eval_box`), subdividing like an octree;
+     - each pair ends **proved empty**, **found** (a box where the program is true, with a
+       point in it), or **undecided** at the resolution limit (reported, with the boxes
+       left).
+
+     This goes beyond point sampling in TGeoChecker and Geant4, and is the checker's
+     strongest claim.
+- Later: volumes per volume or material (llevant's line-based estimator with an honest
+  sigma), and fingerprints to diff two versions of a geometry.
+
+**Search structures:**
+
+- One BVH per logical volume over its placements' boxes, in the volume's frame. Assemblies
+  are flattened into their nearest non-assembly ancestor's BVH, with their level kept in
+  paths.
+- **Mothers with many daughters** (calorimeters: 10⁴ cells in one mother) also get a uniform
+  grid or llevant's octree. Each BVH leaf hit costs a full root solve of that daughter's
+  program.
+- **Large programs.** Detector GDML gives small programs. GEOUNED output can give large
+  unions of convex pieces. llevant's residual programs (its decision 0002) stay an option:
+  measure on GEOUNED outputs first.
+
+## 8. Interactivity and editing
+
+The viewer is meant to be as interactive as llevant's, and to go further on editing: the
+goal is to **find an overlap, move or reshape what causes it while watching it shrink, and
+write the fix back to the input**.
+
+### 8.1 The viewer
+
+Taken from llevant's viewer, adapted to volumes and placements:
+
+- **Views:** 3D and an exact 2D slice side by side, kept in step.
+  - Level shown, cutaways (planes and boxes), ghosts.
+  - Realistic shading.
+  - Reprojection while the camera moves.
+  - Screenshots.
+- **Picking:** a click selects the volume there, exactly (CPU). Box selection. With Alt, the
+  surface there instead (which solid face).
+- **Selection rules**, as text (llevant's `query.rs` language, by name instead of number):
+
+  | Rule | Selects |
+  |---|---|
+  | `pv "ECAL*"` | placements by name pattern |
+  | `lv "Absorber*"` | volumes by name pattern |
+  | `solid …` | volumes by solid name pattern |
+  | `mat G4_AIR` | volumes by material |
+  | `path /world/cave/ITS` | placements by path, `*` allowed |
+  | `in <q>` | `<q>` and everything inside it |
+  | `overlapping`, `protruding` | volumes with a problem from the last check |
+  | `shown` | what the view shows |
+  | `and`, `or`, `not`, `( )` | combinations |
+
+  Hide, isolate and ghost by rule.
+- **Inspector**, for the selection:
+  - path, placement transform, volume, material;
+  - solid parameters and boolean tree;
+  - how many times the volume is placed;
+  - its surfaces.
+- **Ruler:** between two points, or "through the layers" along a face's normal, with every
+  volume crossed and its length.
+- **Problems panel:** overlaps and protrusions from the check, sorted by depth. A click
+  frames the camera on the problem, highlights both volumes, and draws the overlap region
+  (the segments of the line pass, the boxes of the proof pass) in both views.
+- **Saved views and a view file:** camera, rules, cuts, looks (llevant's view file).
+- **Undo and redo** of every edit.
+- **Rules kept from llevant:**
+  - the UI thread does no model-sized work (decision 0008);
+  - tracing aims for low latency, and stale work is given up (decision 0013).
+
+### 8.2 What can be edited
+
+| Edit | Through | Affects |
+|---|---|---|
+| **Placement transform**: translate, rotate | gizmo in 3D, drag in the slice, numeric fields | that one placement (a `physvol`, a ROOT node) and everything inside it |
+| **Solid parameters** (rmax, dz, angles, vertices…) | scrub fields in the inspector | every placement of every volume using that solid (the inspector shows how many before the edit) |
+| **Boolean operand transform** | gizmo on the operand, fields | that solid, so the same as above |
+| **One face of a solid** (a box face, a tube end, a cone radius) | Alt-drag the surface, as in llevant | turned into a parameter change plus a compensating translation of the placement, so the opposite face stays put |
+| **Make unique** | inspector | clones a shared volume (and its solid) for one placement, so that it can be edited alone; "along this path" also clones the parent volumes, so that an edit deep in a repeated structure applies to one instance only |
+| Material of a volume (later) | inspector | that volume |
+| Add, delete or duplicate a placement; change a solid's type (later) | inspector | structure |
+
+**Shared definitions.** In GDML and ROOT a volume and its solid are defined once and placed
+many times, so most edits apply to more copies than the one clicked:
+- editing a solid changes every placement of every volume using it;
+- moving a placement (one `physvol`, one ROOT node) inside a volume that is itself placed
+  N times moves it in all N copies. Moving crystal #12 inside `Module`, with `Module`
+  placed 100 times, moves it in 100 modules.
+
+Before an edit, the inspector shows **how many placed instances it affects**, and offers
+**make unique along this path** to limit it to the instance selected. That clones the
+chain of volumes from the edited one up to the first one placed once, with new names
+(`Module_u1`, `Crystal_u1`).
+
+Face drags on a shared volume first offer "make unique", because the compensating
+translation applies to one placement while the parameter change applies to them all.
+
+**Priority:** editing placements (move and rotate, by gizmo, slice drag and numeric fields)
+comes first. Solid parameters, faces and booleans follow.
+
+### 8.3 Drafts: the live preview
+
+Live preview follows llevant's drafts (decision 0011): a draft is a copy of the geometry,
+sharing everything that does not change, which answers every query **exactly** while an
+edit is dragged, and is never saved.
+
+**Moving a placement:**
+1. New transform.
+2. New box in the mother frame.
+3. Refit the mother's BVH.
+4. GPU patch: one placement record plus the BVH nodes changed.
+
+No shape changes: thanks to instancing, this is the cheapest edit, whatever the size of
+what moves.
+
+**Changing a solid's parameters:**
+1. Rebuild that solid's shapes and box.
+2. Update the boxes of its placements in every mother that holds one.
+3. Refit those mothers' BVHs.
+4. GPU patch of the shapes and boxes.
+
+Most parameter changes keep the program's structure: same shapes, same words. Some change
+it: rmin going to or from 0, deltaphi crossing 180° or reaching 360°, a θ cut at 90°. Those
+are handled by writing the new program into a slack area reserved at the end of the GPU
+pool, as llevant does for moved cells.
+
+**During a draft:**
+- the grids and octrees of the mothers touched are switched off (BVH only), so the draft
+  stays exact;
+- a worker thread owns the draft and runs only the latest step asked for;
+- the GPU trace thread writes the latest patch between jobs, so no job mixes two
+  geometries;
+- the slice view gets a snapshot when no newer step waits.
+
+On release, the edit is written to the input (8.6) and the geometry rebuilt (8.4). The
+preview stays until the rebuilt geometry lands. Esc or a failed write reverts.
+
+### 8.4 Rebuilds
+
+As in llevant (decision 0010):
+- An edit makes a new geometry, rebuilt against the one shown.
+- Volumes whose content is unchanged keep their programs, boxes, BVHs and grids.
+- **The contract is byte identity:** a rebuilt geometry saves the same bytes as a fresh
+  build of the edited input.
+- An on-disk cache keyed by the input's hash (llevant's decision 0004) comes later, for big
+  ROOT geometries.
+
+### 8.5 Breaking overlaps
+
+1. **Check** (section 7, both passes) fills the problems panel.
+2. **Pick a problem:** the camera frames it, both volumes are highlighted, and the overlap
+   region is drawn. The panel shows its depth along the normal and an estimate of its
+   volume.
+3. **Edit while watching.** During a draft, a **local live check** runs on what moved,
+   against its siblings and its mother (and its daughters against it):
+   - lines through the boxes where the pair meets;
+   - the box proof, given a time budget per step.
+
+   The overlay and numbers update live, and the problem turns to "proved clear" when the box
+   proof says the region is empty.
+4. **Suggestions**, each previewed as a draft and applied with one click:
+   - the smallest translation, along the overlap's normal or a chosen axis, that clears it
+     (from the depth measured along normals, plus the report threshold);
+   - the smallest parameter change (for example rmax reduced by the depth);
+   - for a protrusion, shrinking the daughter or growing the mother.
+
+   Suggestions are checked by the same local check before they are offered: a move that
+   clears one overlap but creates another is shown as such.
+5. **Release:** the edit is written back, and a full check of the mothers concerned runs in
+   the background.
+
+### 8.6 Writing edits back
+
+**GDML: lossless edits of the source text.**
+- The reader keeps the byte span of every element and attribute. quick-xml gives positions.
+- An edit replaces only the attribute values concerned (a `position`'s x, y, z; a solid's
+  parameter), keeping formatting, comments, `define`s and everything else byte for byte.
+  This is llevant's approach with migjorn's lossless tree and `Source::edit`.
+- If the value is a `define` reference or an expression, the user chooses:
+  - edit the `define` (the inspector shows everything else that uses it);
+  - or replace the expression with a number.
+- New elements (a `position` for a `physvol` that had none, a cloned volume for "make
+  unique") are inserted with the surrounding indentation.
+- Values are written in the element's own `lunit`/`aunit`, with the shortest
+  representation that round-trips (at least 15 significant digits).
+
+**ROOT** (decided 2026-11-19: PyROOT to start with):
+- Geometry in a `.root` file cannot be edited from Rust.
+- Edits are kept as an **edit list**: JSON entries of node path, kind, old value and new
+  value, saved next to the input.
+- `tools/root-export/apply.py` applies the list with PyROOT (node matrices, shape
+  dimensions), checks that every old value matches, and writes a new `.root` file.
+- The edited geometry can also be written as GDML, by CSGRenderer's own writer, with its
+  losses documented.
+
+**Undo and redo** work on the same edit list, for both formats.
+
+## 9. What is taken from llevant
+
+The port keeps each module's tests (unit tests and property tests against brute force).
+
+| llevant | CSGRenderer | Notes |
+|---|---|---|
+| `vec3.rs` | as is | |
+| `transform.rs` (`Affine`) | extended | rigid, reflection and general kinds (section 4); drop `from_mcnp` |
+| `surface.rs` (`Shape`, `Quadric`, `Cone`, `Torus`: sides, ray roots, quartic) | as is | drop MCNP mnemonics, macrobodies, the skew check; quadrics under general maps |
+| `expr.rs` (encoding, `eval`, `eval_box`, `Tri`, `negate`, `leaves`, `specialize`) | as is | new lowering from solid trees; `eval_box` also drives the proof-by-boxes check |
+| `bvh.rs` | as is | |
+| `intern.rs`, `progress.rs`, `work.rs` (work counters), `error.rs` | as is | |
+| `trace.rs` | adapted | crossings cache (`slot[]`), midpoint runs, snapping and sweep, per-thread tracers, label interning. Rewritten: the per-level descent (mother by default, assemblies, MANY rules, placements instead of fills, no lattices) |
+| `classify.rs`, `reference.rs` (`traces_agree`) | adapted | same hierarchy change |
+| `hit.rs`, `view.rs` (`Camera`, `Slice`, `Hits`, `Visibility`) | adapted | identity by index, shown by name and path |
+| `instance.rs` | adapted | instance numbering over placements |
+| `grid.rs`, `skip.rs` (octree, residual programs) | kept as an option | many-daughter mothers and large GEOUNED booleans (section 7); octree subdivision for the box proof |
+| `bbox.rs`, `lp.rs` | kept as an option | tighter boxes for large booleans |
+| `lattice.rs` | later, maybe | implicit divisions if expansion costs too much memory |
+| `draft.rs` | adapted | the draft and patch protocol (decision 0011), for placements and solids instead of surface cards |
+| `recompile.rs` | adapted | reuse per volume, with the byte-identity contract (decision 0010) |
+| `model.rs` compiler, `submodel.rs` | no | MCNP-specific |
+| `volume/`, `fingerprint.rs` | later | |
+| `llevant-gpu`: `device.rs`, `job.rs` (sliced dispatches, decision 0005), `hits.rs`, `pack.rs`, `visibility.rs`, `check.rs` | adapted | export format redone |
+| shaders: `prelude`, `camera`, `surfaces` (roots), `cells` (program evaluation), `slices`, `visibility` | adapted | |
+| shader `tracking.wgsl`, incl. `exit_bound` (decision 0014), per-level state sized by depth (0015) | rewritten | see "GPU" below |
+| shader `lattices.wgsl` | no | |
+| `llevant-render`: `colours`, `scale`, `shading` (direct PBR, decision 0007), `png`, `legend`, `labels`, `ghost` | as is or adapted | material looks keyed by name |
+| viewer: `view3d` (`backend`, `reproject` (0006), `passes` and its shaders, `budget`), `slice` (`tracer`, `grid`, `labels`), `camera`, `navigation`, `pick`, `cuts`, `theme`, `tasks`/`jobs` | adapted | the UI-thread rule (decision 0008) and the tracing-latency design (0013) kept |
+| `llevant-gpu` `patch.rs` | adapted | in-place GPU patches during drafts, with the slack area |
+| `llevant-scene`: `query.rs`, `hiding.rs`, `index.rs`, `store.rs` | adapted | rules by name instead of number; the cache later |
+| viewer: `gizmo.rs`, `app/drag.rs`, `app/editing.rs`, the inspector panels, `selection.rs`, `ruler.rs`, `marks.rs`, undo history, view file | adapted | edit placements and solid parameters instead of card text |
+| viewer: MCNP card text, `input_edits`, FMESH `mesh/`, `Source`; `llevant-scene` `source/`, `labels.rs` | no | MCNP |
+
+**GPU:**
+
+- **Descent.** With the mother as default, the next event at a level is the nearest daughter
+  entry or the mother's exit. MANY rules 1–3 apply (section 6).
+- **Depth.** Detector hierarchies run about 10–20 levels deep *(to verify)*. Budget for
+  depth 16 and more. llevant's per-level private state was about 240 words per ray at 8
+  levels, held in local memory (decision 0015), which is too much here. So:
+  - keep per-level state minimal: placement index, transform index, and the current
+    interval, not copied matrices;
+  - use a stackless or restart BVH traversal, not one stack per level;
+  - inline childless volumes (section 4) to cut levels.
+- **Per-instance tables** (colours, visibility) stay compact: indices into per-volume or
+  per-material tables where possible. Detector geometries reach 10⁶–10⁷ placed instances
+  *(to verify)*.
+
+**Decisions carried over:**
+
+- 0001: the CPU is exact and the reference; the GPU only draws (and approximates MANY
+  rule 4).
+- 0005: sliced GPU dispatches.
+- 0006: reprojection, and tracing on the GPU alone.
+- 0007: direct shading only.
+- 0008: the UI-thread rule.
+- 0013: tracing for latency.
+- 0014: the exit bound.
+- 0015: per-level GPU state and back-to-back timing.
+
+Read each one again before porting the code it governs.
+
+## 10. Crates and tools
+
+```
+csgr          engine: geometry model, solid lowering, trace, classify, views, checks
+csgr-gdml     GDML reader (XML + expressions + units) → csgr::Geometry, with source
+              positions; lossless GDML edits and a GDML writer
+csgr-root     reader of the exporter's versioned format (serde) → csgr::Geometry
+csgr-render   colours, shading, PNG
+csgr-gpu      wgpu first hits
+csgr-scene    rules, hiding, looks, edit list and undo history, cache
+csgr-viewer   egui viewer and widgets, drafts and editing tools
+csgr-cli      `csgr` command (info, locate, trace, slice, render, check), JSON output
+csgr-py       Python module (PyO3, abi3)
+tools/root-export   PyROOT exporter (section 3.2) and edit-list apply script (section 8.6)
+tools/oracle        Python: ROOT and Geant4 references
+```
+
+Rules taken from llevant:
+
+- the engine does geometry only, with no knowledge of GDML, ROOT, images or UI; drafts are
+  an engine feature, editing text is a reader's;
+- each reader is the only crate that knows its format;
+- frontends use the public API;
+- shared frontend code goes down a layer, not sideways.
+
+The crate prefix `csgr` is a proposal.
+
+## 11. Testing
+
+- **Oracle against ROOT:** PyROOT, on the original geometry (the `.root` file or macro, not a
+  GDML export).
+  - Classify random points with `gGeoManager->FindNode` and compare full node paths, which
+    match the exporter's names.
+  - Pin a ROOT version that has the reflection fix.
+  - Exclude points in MANY overlap regions from exact comparison, or compare them only on
+    the CPU with all four rules.
+- **Oracle against Geant4:** geant4_pybind, `G4GDMLParser` +
+  `G4Navigator::LocateGlobalPointAndSetup`. This is the reference for GDML's transform
+  convention and for assemblies as Geant4 imprints them.
+- **Zoo of small models**, as GDML and as ROOT macros:
+  - every solid with its parameter edge cases (φ > 180°, θ cuts, rmin = 0, twisted and
+    degenerate arb8, arb8 non-convex only at mid-z, polycone with rmin, non-convex xtru);
+  - nested booleans; rotations about every axis; reflections; scaled shapes;
+  - assemblies; divisions; MANY nodes;
+  - planted overlaps and protrusions.
+
+  Points confirmed by the oracles become golden tables that `cargo test` replays, as
+  llevant's are.
+- **Fast versus brute force:** property tests on random geometries (random solids,
+  booleans, placements, assemblies and MANY flags).
+- **Between queries:** points along each segment classify to its label; first hits are the
+  first visible segments.
+- **GPU against CPU** ray by ray (MANY rule 4 excepted); viewer images against CLI renders.
+- **Checker:** planted faults found by both passes; the box proof never says "proved empty"
+  where an overlap was planted; comparison with TGeoChecker and Geant4 `CheckOverlaps`.
+- **Editing:**
+  - a draft answers every query exactly as the rebuilt geometry does (points against
+    brute force, lines with `traces_agree`), for every kind of edit;
+  - rebuilds are byte-identical to fresh builds (llevant's `tests/recompile.rs` approach);
+  - a GDML file with no edit writes back byte for byte, and one with edits differs only
+    in the attributes edited;
+  - the ROOT edit list, applied by PyROOT and exported again, gives the edited geometry;
+  - the viewer's editing is driven headlessly (egui_kittest, as in llevant).
+- **Real inputs:** CAD→CSG conversions (GEOUNED), ROOT geometries of real experiments, Geant4
+  example GDML files.
+
+## 12. Milestones
+
+1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
+   `expr`, `bvh` with their tests.
+2. **Readers and reference:**
+   - the GDML reader for the first-version solids (defines, units, materials, solids,
+     structure, setup), keeping source positions for write-back (section 8.6);
+   - **the PyROOT exporter and `csgr-root`** for the version 1 ROOT shapes, assemblies, MANY
+     flags and expanded divisions;
+   - the lowering of solids to programs;
+   - brute-force `locate` with the MCNP-free hierarchy rules (mother by default, assemblies,
+     MANY);
+   - the ROOT and Geant4 oracles on points. The GDML transform convention is pinned here.
+3. **CPU tracing:** fast `locate` and `trace`, `traces_agree`, slices to PNG, the CLI.
+4. **Checks:** overlaps and protrusions along lines; the proof-by-boxes pass; the two
+   thresholds; comparison with TGeoChecker and Geant4 on planted faults. This comes before
+   3D because it is the tool's strongest claim.
+5. **3D:** CPU first hits and shading, then the GPU port (compact state, stackless BVH,
+   inlining).
+6. **Viewer:** the views, picking, rules, inspector, ruler, problems panel, view file.
+7. **Editing:**
+   - **placements first:** move and rotate with drafts and GPU patches, the instance count
+     shown, make unique along a path;
+   - then solid parameters, faces and boolean operands;
+   - the local live check;
+   - GDML write-back, and the ROOT edit list with its PyROOT apply script;
+   - undo and redo;
+   - suggestions for breaking overlaps;
+   - rebuilds with byte identity.
+8. **Later:**
+   - the Python module;
+   - polycone, polyhedra and xtru if not done in milestone 2;
+   - genericPolycone, multiUnion;
+   - grids for many-daughter mothers, residual programs for GEOUNED booleans;
+   - volumes, fingerprints.
+
+## 13. Open questions
+
+- **Default navigation tolerance in mm:** measure it on CAD→CSG conversions (GEOUNED) and on
+  ROOT geometries. Also choose the default overlap report threshold.
+- **`arb8`:** how often do real inputs have twisted or non-convex cross-sections?
+- **Proof by boxes:** what is a sensible resolution limit, and how long does it take on a
+  detector with 10⁵ placements?
+- **MANY rule 4 on the GPU:** is the approximation acceptable in practice, or are MANY-heavy
+  geometries (old GEANT3-era descriptions) common among the target users?
+- ~~**Edits on shared volumes:**~~ *Decided 2026-11-19:* "make unique along this path"
+  (section 8.2). Per-instance overrides without cloning are rejected: every query would
+  have to look up overrides along its path, and neither GDML nor ROOT can store them.
+- **Structural edits** (add, delete, duplicate a placement; change a solid's type; change
+  a material): which ones are needed early?
+- **Repository:** a new git repo here, its CI (Linux and Windows, GPU tests on lavapipe as
+  llevant does, PyROOT and geant4_pybind in a CI image for the oracles), and its licence
+  (llevant's).
+
+## References
+
+- ROOT sources (master, 2026-11-19): `geom/gdml/src/TGDMLWrite.cxx` (lines 637, 2205, 2292
+  checked), `geom/geom/src/TGeoVolume.cxx` (MANY rules, class documentation),
+  `geom/geom/src/TGeoArb8.cxx` (`Contains`).
+- pyg4ometry, `src/pyg4ometry/io/ROOTTGeo.py` (PyROOT TGeo walker; checklist only).
+- Celeritas / ORANGE: geometry translation docs,
+  https://celeritas-project.github.io/celeritas/user/implementation/geometry/orange/translation.html
+- VecGeom surface model, CHEP 2023:
+  https://indico.jlab.org/event/459/contributions/11455/attachments/9539/13930/CHEP2023_VecGeom_surface_model.pdf
+- llevant: `docs/decisions/0001`, `0002`, `0005`–`0008`, `0013`–`0015`;
+  `crates/llevant/src/{surface,expr,trace,classify,transform}.rs`.
