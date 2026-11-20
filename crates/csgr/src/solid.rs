@@ -71,7 +71,7 @@ pub enum Solid {
         dy: f64,
         dz: f64,
     },
-    /// rmin may be 0.
+    /// rmin may be 0; empty when rmin ≥ rmax or dz = 0.
     Tube {
         rmin: f64,
         rmax: f64,
@@ -296,8 +296,17 @@ pub fn lower(solid: &Solid, out: &mut impl ShapeSink) -> Result<Expr, String> {
             dz,
             phi,
         } => {
-            radii(rmin, rmax)?;
-            positive(&[dz], "tube half length")?;
+            if !(rmin >= 0.0 && rmax > 0.0 && rmax.is_finite() && dz >= 0.0 && dz.is_finite()) {
+                return Err(format!(
+                    "tube needs rmin ≥ 0, rmax > 0 and a half length ≥ 0 \
+                     (rmin {rmin}, rmax {rmax}, dz {dz})"
+                ));
+            }
+            // Nothing between the radii, or no length: empty, as ROOT reads it
+            // (TGeoTube::Contains; Geant4 refuses it). The readers notice it.
+            if rmin >= rmax || dz == 0.0 {
+                return Ok(s.empty());
+            }
             let mut e = vec![s.slab(2, -dz, dz)];
             e.extend(s.radial(-dz, dz, (rmin, rmin), (rmax, rmax))?);
             e.extend(s.wedge(phi)?);
@@ -611,6 +620,15 @@ impl<S: ShapeSink> Sink<'_, S> {
     }
 
     /// `lo ≤ x_axis ≤ hi`.
+    /// A solid holding nothing: one side of the plane z = 0 and the other.
+    fn empty(&mut self) -> Expr {
+        let a = self.add(Shape::Plane {
+            n: [0.0, 0.0, 1.0],
+            d: 0.0,
+        });
+        Expr::And(vec![Expr::pos(a), Expr::neg(a)])
+    }
+
     fn slab(&mut self, axis: usize, lo: f64, hi: f64) -> Expr {
         let mut n = [0.0; 3];
         n[axis] = 1.0;

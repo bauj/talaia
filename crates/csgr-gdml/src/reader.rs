@@ -620,13 +620,26 @@ impl Reader {
                 y: self.req(el, "y", l)?,
                 z: self.req(el, "z", l)?,
             },
-            "tube" => Shape::Tube {
-                rmin: self.num_or(el, "rmin", 0.0, l)?,
-                rmax: self.req(el, "rmax", l)?,
-                z: self.req(el, "z", l)?,
-                startphi: self.num_or(el, "startphi", 0.0, a)?,
-                deltaphi: self.full_turn_default(el, a, full)?,
-            },
+            "tube" => {
+                let (rmin, rmax) = (self.num_or(el, "rmin", 0.0, l)?, self.req(el, "rmax", l)?);
+                let z = self.req(el, "z", l)?;
+                if rmin >= rmax || z == 0.0 {
+                    self.notice(
+                        el,
+                        format!(
+                            "tube rmin {rmin}, rmax {rmax}, z {z}: an empty solid, as ROOT \
+                             reads it (Geant4 refuses it)"
+                        ),
+                    );
+                }
+                Shape::Tube {
+                    rmin,
+                    rmax,
+                    z,
+                    startphi: self.num_or(el, "startphi", 0.0, a)?,
+                    deltaphi: self.full_turn_default(el, a, full)?,
+                }
+            }
             "cone" => Shape::Cone {
                 rmin1: self.num_or(el, "rmin1", 0.0, l)?,
                 rmax1: self.req(el, "rmax1", l)?,

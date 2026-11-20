@@ -62,7 +62,7 @@ fn points_locate_as_root_find_node() {
         let (mut bad, mut surface) = (Vec::new(), 0);
         for (p, root) in &golden {
             let l = locate(&g, *p);
-            match csgr_oracle::verdict(&g, &names, &l, root) {
+            match csgr_oracle::verdict(&g, &names, *p, &l, root) {
                 Verdict::OnSurface => surface += 1,
                 v if v.disagrees() || v == Verdict::Unsupported => {
                     bad.push(format!("{p:?}: {:?} {:?}", l.status, l.path))

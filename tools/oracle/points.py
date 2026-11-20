@@ -9,7 +9,7 @@ Writes `<out>/<stem>.points`, one line per point, lengths in mm:
     point x y z outside
     point x y z <level> <vol_0>/<vol_1>/.../<vol_level> <copy_1>,...,<copy_level> r00 ... r22 t0 t1 t2
 
-`vol_i` is the volume at level i of the path (0 is the top volume), `copy_i` the copy
+`vol_i` is the volume at level i of the path (0 is the top volume), percent-encoded, `copy_i` the copy
 number of the node at level i (`-` at level 0), and r, t the deepest
 node's matrix to the world (LocalToMaster: rows of the rotation, then the translation).
 Half the points are uniform in the top volume's box; the other half are uniform in the
@@ -25,6 +25,7 @@ import os
 import pathlib
 import random
 import sys
+from urllib.parse import quote
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "root-export"))
 from export import load  # noqa: E402
@@ -137,7 +138,8 @@ def main():
                 continue
             level = nav.GetLevel()
             nodes = [nav.GetMother(level - i) for i in range(level + 1)]
-            vols = [n.GetVolume().GetName() for n in nodes]
+            # Percent-encoded: names may hold spaces or slashes (alice2.root).
+            vols = [quote(n.GetVolume().GetName(), safe="") for n in nodes]
             copies = ",".join(str(n.GetNumber()) for n in nodes[1:]) or "-"
             m = nav.GetCurrentMatrix()
             r = m.GetRotationMatrix()

@@ -9,6 +9,8 @@
 //! point x y z <level> <vol_0>/.../<vol_level> <copy_1>,...,<copy_level> r00 ... r22 t0 t1 t2
 //! ```
 //!
+//! Volume names are percent-encoded (`End%20Beams`).
+//!
 //! A point agrees when ROOT's path has our depth, the same volume at every level (names
 //! without ROOT's `0x…` suffixes), and the same deepest node: the same matrix to the
 //! world, or the same copy numbers (ROOT numbers GDML division copies from 1, the GDML
@@ -80,12 +82,33 @@ fn parse_line(line: &str) -> Option<RootPoint> {
     Some((
         p,
         Some(Hit {
-            vols: w[5].split('/').map(|s| short(s).to_string()).collect(),
+            vols: w[5]
+                .split('/')
+                .map(|s| decode(s).map(|n| short(&n).to_string()))
+                .collect::<Option<_>>()?,
             copies,
             rot: n[..9].try_into().ok()?,
             disp: [n[9], n[10], n[11]],
         }),
     ))
+}
+
+/// A percent-encoded name (`%20` for a space, `%2F` for a slash…), decoded.
+fn decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(h, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Volume names from the world along `path`, and the deepest node's local → world map.
@@ -119,6 +142,62 @@ pub fn same_node(g: &Geometry, names: &[String], path: &[u32], h: &Hit) -> bool 
     matrix || copies
 }
 
+/// ROOT's path in our geometry, found by volume names and copy numbers (and the deepest
+/// node's matrix among equal ones), with the point in each placement's frame; `None`
+/// when no such path holds the point.
+fn root_path(g: &Geometry, names: &[String], p: Vec3, h: &Hit) -> Option<Vec<u32>> {
+    fn walk(
+        g: &Geometry,
+        names: &[String],
+        h: &Hit,
+        v: u32,
+        q: Vec3,
+        level: usize,
+        path: &mut Vec<u32>,
+    ) -> bool {
+        if level + 1 == h.vols.len() {
+            return true;
+        }
+        let first = g.first_placement(v);
+        for (k, pl) in g.placements_of(v).iter().enumerate() {
+            let n = pl.copy_number;
+            let c = h.copies[level];
+            if names[pl.volume as usize] != h.vols[level + 1] || !(n == c || n + 1 == c) {
+                continue;
+            }
+            let ql = pl.transform.apply(q);
+            let holds = match g.volumes[pl.volume as usize].kind {
+                csgr::geometry::VolumeKind::Solid { solid, .. } => {
+                    g.contains(solid, ql) == csgr::geometry::Contains::Inside
+                }
+                csgr::geometry::VolumeKind::Assembly => true,
+            };
+            if !holds {
+                continue;
+            }
+            path.push(first + k as u32);
+            if walk(g, names, h, pl.volume, ql, level + 1, path) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    if h.vols.first() != Some(&names[g.world as usize]) || h.copies.len() + 1 != h.vols.len() {
+        return None;
+    }
+    let mut path = Vec::new();
+    walk(g, names, h, g.world, p, 0, &mut path).then_some(path)
+}
+
+fn many_choice(g: &Geometry, names: &[String], p: Vec3, l: &Label, h: &Hit) -> bool {
+    let Some(rp) = root_path(g, names, p, h) else {
+        return false;
+    };
+    let many = |path: &[u32]| path.iter().any(|&i| g.placements[i as usize].many);
+    many(&rp) && many(&l.path)
+}
+
 /// How a label compares with ROOT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Verdict {
@@ -129,6 +208,9 @@ pub enum Verdict {
     MatchCopies,
     /// We find an overlap and ROOT's node is one of the daughters involved, or below.
     OverlapRootInOne,
+    /// Inside a MANY placement for both, but another one: ROOT's path holds the point in
+    /// our geometry too, so only the choice between overlapping MANY nodes differs.
+    ManyChoice,
     OverlapRootElsewhere,
     OnSurface,
     Unsupported,
@@ -142,6 +224,7 @@ impl Verdict {
             Verdict::MatchOutside => "match (outside)",
             Verdict::MatchCopies => "match (same copies, other matrix)",
             Verdict::OverlapRootInOne => "overlap (ROOT in one of them)",
+            Verdict::ManyChoice => "MANY choice (ROOT's node holds it too)",
             Verdict::OverlapRootElsewhere => "overlap (ROOT elsewhere)",
             Verdict::OnSurface => "on surface",
             Verdict::Unsupported => "unsupported",
@@ -156,13 +239,18 @@ impl Verdict {
     }
 }
 
-pub fn verdict(g: &Geometry, names: &[String], l: &Label, root: &Option<Hit>) -> Verdict {
+/// How `l`, our label for the point `p` (world frame), compares with ROOT's `root`.
+pub fn verdict(g: &Geometry, names: &[String], p: Vec3, l: &Label, root: &Option<Hit>) -> Verdict {
     match (l.status, root) {
         (Status::Outside, None) => Verdict::MatchOutside,
         (Status::Inside, Some(h)) => {
             let (vols, rot, disp) = along(g, names, &l.path);
             if vols != h.vols {
-                Verdict::Mismatch
+                if many_choice(g, names, p, l, h) {
+                    Verdict::ManyChoice
+                } else {
+                    Verdict::Mismatch
+                }
             } else if rot.iter().zip(&h.rot).all(|(a, b)| (a - b).abs() < 1e-6)
                 && disp
                     .iter()
@@ -172,6 +260,8 @@ pub fn verdict(g: &Geometry, names: &[String], l: &Label, root: &Option<Hit>) ->
                 Verdict::Match
             } else if same_node(g, names, &l.path, h) {
                 Verdict::MatchCopies
+            } else if many_choice(g, names, p, l, h) {
+                Verdict::ManyChoice
             } else {
                 Verdict::Mismatch
             }
@@ -215,7 +305,7 @@ pub fn compare_and_print(what: &str, g: &Geometry, names: &[String], pts: &[Root
     let mut tally: BTreeMap<Verdict, usize> = BTreeMap::new();
     let mut shown = 0;
     for ((p, root), l) in pts.iter().zip(&labels) {
-        let v = verdict(g, names, l, root);
+        let v = verdict(g, names, *p, l, root);
         *tally.entry(v).or_default() += 1;
         if v.name().starts_with(show.as_str()) && shown < 10 {
             shown += 1;
@@ -296,6 +386,84 @@ mod tests {
         assert_eq!(h.copies, [4]);
         assert_eq!(h.disp, [10.0, 20.0, 30.0]);
         assert!(parse("point 1 2 3 1 TOP/A 4 1 2").is_err());
+        let enc = parse("point 0 0 0 1 TOP/End%20Beams%2Fb 4 1 0 0 0 1 0 0 0 1 0 0 0").unwrap();
+        assert_eq!(enc[0].1.as_ref().unwrap().vols, ["TOP", "End Beams/b"]);
+        assert!(parse("point 0 0 0 1 TOP/A%2 4 1 0 0 0 1 0 0 0 1 0 0 0").is_err());
+    }
+
+    /// A world with two overlapping MANY boxes, `a` at x = 0 and `b` at x = 1 (half
+    /// size 1). In 0 < x < 1 we choose `a`, the first defined.
+    fn two_many() -> (Geometry, Vec<String>) {
+        use csgr::geometry::{Builder, Placement, Volume, VolumeKind};
+        use csgr::solid::Solid;
+        let mut b = Builder::new();
+        let m = b.add_material("m");
+        let cube = |b: &mut Builder, h: f64| {
+            b.add_solid(
+                "c",
+                &Solid::Box {
+                    dx: h,
+                    dy: h,
+                    dz: h,
+                },
+            )
+        };
+        let (s1, s10) = (cube(&mut b, 1.0), cube(&mut b, 10.0));
+        let solid = |solid| VolumeKind::Solid { solid, material: m };
+        let va = b.add_volume(Volume {
+            name: "a".into(),
+            kind: solid(s1),
+            placements: 0..0,
+        });
+        let vb = b.add_volume(Volume {
+            name: "b".into(),
+            kind: solid(s1),
+            placements: 0..0,
+        });
+        let at = |volume, x: f64| Placement {
+            name: String::new(),
+            copy_number: 1,
+            volume,
+            transform: csgr::Affine::translation([-x, 0.0, 0.0]),
+            many: true,
+        };
+        let r = b.add_placements([at(va, 0.0), at(vb, 1.0)]);
+        let w = b.add_volume(Volume {
+            name: "w".into(),
+            kind: solid(s10),
+            placements: r,
+        });
+        let g = b.build(w).unwrap();
+        let names = g.volumes.iter().map(|v| v.name.clone()).collect();
+        (g, names)
+    }
+
+    fn hit(vol: &str, x: f64) -> Option<Hit> {
+        Some(Hit {
+            vols: vec!["w".into(), vol.into()],
+            copies: vec![1],
+            rot: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            disp: [x, 0.0, 0.0],
+        })
+    }
+
+    #[test]
+    fn another_many_node_holding_the_point_is_a_many_choice() {
+        let (g, names) = two_many();
+        let p = [0.5, 0.0, 0.0];
+        let l = reference::locate(&g, p);
+        assert_eq!(verdict(&g, &names, p, &l, &hit("a", 0.0)), Verdict::Match);
+        assert_eq!(
+            verdict(&g, &names, p, &l, &hit("b", 1.0)),
+            Verdict::ManyChoice
+        );
+        // Where only `a` holds the point, ROOT in `b` is a mismatch.
+        let p = [-0.5, 0.0, 0.0];
+        let l = reference::locate(&g, p);
+        assert_eq!(
+            verdict(&g, &names, p, &l, &hit("b", 1.0)),
+            Verdict::Mismatch
+        );
     }
 
     #[test]

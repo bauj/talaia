@@ -111,7 +111,10 @@ fn a_torus_with_rmin_above_rmax_is_empty_with_a_notice() {
     );
     let (g, notices) = csgr_root::build(&csgr_root::read_str(&text).unwrap()).unwrap();
     assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(notices[0].message.contains("empty, as ROOT reads it"));
+    assert!(
+        notices[0].message.contains("empty, as ROOT reads it"),
+        "{notices:?}"
+    );
     // On the torus's circle and between its radii: the world, as in ROOT.
     for p in [[200.0, 0.0, 0.0], [225.0, 0.0, 0.0], [0.0, 175.0, 0.0]] {
         let l = locate(&g, p);

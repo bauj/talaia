@@ -35,7 +35,7 @@ fn exported_geometries_locate_as_root_find_node() {
         let (mut bad, mut aside) = (Vec::new(), 0);
         for (p, root) in &golden {
             let l = locate(&g, *p);
-            match csgr_oracle::verdict(&g, &names, &l, root) {
+            match csgr_oracle::verdict(&g, &names, *p, &l, root) {
                 Verdict::OnSurface | Verdict::Unsupported => aside += 1,
                 v if v.disagrees() => bad.push(format!("{p:?}: {v:?} {:?} {:?}", l.status, l.path)),
                 _ => {}

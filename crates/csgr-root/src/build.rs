@@ -334,16 +334,17 @@ pub fn build(doc: &Document) -> Result<(Geometry, Vec<BuildNotice>), String> {
                 },
             );
         }
-        if let ShapeKind::Torus { rmin, rmax, .. } = s.kind
-            && rmin >= rmax
-        {
+        let empty = match s.kind {
+            ShapeKind::Torus { rmin, rmax, .. } => rmin >= rmax,
+            ShapeKind::Tube { rmin, rmax, dz, .. } => rmin >= rmax || dz == 0.0,
+            _ => false,
+        };
+        if empty && !s.runtime {
             notices.push(BuildNotice {
                 message: format!(
-                    "shape {} (TGeoTorus): rmin {} ≥ rmax {}: empty, as ROOT reads it \
-                     (Geant4 refuses it)",
-                    s.name,
-                    rmin * CM,
-                    rmax * CM
+                    "shape {} ({}): no room between its radii or no length: empty, as ROOT \
+                     reads it (Geant4 refuses it)",
+                    s.name, s.root_class
                 ),
             });
         }

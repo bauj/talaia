@@ -376,9 +376,11 @@ Lowering rules:
   deltatheta. θ = 90° is the plane z = 0, and θ = 0 or 180° adds nothing.
 - **`rmin` = 0** leaves the inner surface out. The rmin of a torus is a second torus with the
   same major radius.
-- **A torus with rmin ≥ rmax** is empty, as ROOT reads it (`TGeoTorus::Contains`; Geant4
-  refuses it): the same AND of the two tori holds nothing. Both readers give a notice.
-  station1 has 13 such tori; with them empty, all its points agree with ROOT (2026-11-20).
+- **A torus with rmin ≥ rmax, or a tube with rmin ≥ rmax or a zero length,** is empty, as
+  ROOT reads it (`TGeoTorus::Contains`, `TGeoTube::Contains`; Geant4 refuses them). Both
+  readers give a notice. station1 has 13 such tori, atlas.root 17 tubes of zero length and
+  d0.root one tube with rmin > rmax; with them empty, all their points agree with ROOT
+  (2026-11-20).
 - **`cutTube` / TGeoCtub:** a tube whose end planes are replaced by the cut planes through
   (0, 0, ∓dz), normals normalised by the engine. The reader keeps the normals as written and
   unitless; ROOT's GDML reader multiplies them by lunit, which keeps their direction.
@@ -519,6 +521,18 @@ first defined, on a fresh navigator, and in tp1 after any point found in tp1. RO
 compares depth as "virtual" depth first (levels minus those sharing the mother's
 medium). We keep rule 3 as written, which is ROOT's answer without history, and the oracle
 resets the navigator before each point (section 11).
+
+**ROOT's choice is not rule 4 either** (read in `FindInCluster` and `GetVirtualLevel`,
+measured on atlas.root, 2026-11-20). ROOT searches the overlapping MANY candidates in the
+order of its voxel check list and their precomputed overlap lists; the first one whose
+descent enters an ONLY placement holding the point wins outright, and only the others are
+compared, by virtual depth, then depth, then order. On 20,000 points of atlas.root, the
+deepest-wins rule picks another node than ROOT for 227 points (1.1 %), and in every one
+ROOT's node holds the point in our geometry too: the geometry agrees, only the choice
+differs. An emulation of ROOT's rule in definition order did worse (306 such points and
+one real mismatch), because ROOT's order is its voxel grid's, not the geometry's. Decided
+2026-11-20 (user): **rules 1–4 stay as written**; the oracle counts these points as a
+"MANY choice", checked as above (section 11).
 - **CPU:** all four rules.
 - **GPU:** rules 1–3 only.
 
@@ -1190,8 +1204,13 @@ The crate prefix `csgr` is a proposal.
   - **`CdTop()` before each `FindNode`.** ROOT searches from the navigator's current
     node, so from inside a daughter it finds the daughter's part outside its mother
     (seen on tank, Alice's HALL, ATLAS's CRYO).
+  - Volume names are percent-encoded in the points file (alice2.root has names with
+    spaces).
   - `csgr-oracle` compares them with the brute-force `locate`, for both readers
-    (`examples/points` in `csgr-gdml` and in `csgr-root`). A point matches when
+    (`examples/points` in `csgr-gdml` and in `csgr-root`). Where we and ROOT end in
+    different MANY placements, the point is a "MANY choice" when ROOT's path, looked up
+    by names and copy numbers, holds the point in our geometry too (section 6); otherwise
+    it is a mismatch. A point matches when
     the depth and the volume names agree (ROOT's `0x…` suffixes stripped), and the node
     matrices or the copy numbers agree (ROOT numbers division copies from 1). A point in
     an overlap matches when ROOT's node is one of the daughters involved.
@@ -1339,8 +1358,21 @@ Visualising it is one of the project's goals.
   - the Geant4 oracle (not installed);
   - lowering genericPolycone;
   - checking ellipsoid cuts against ROOT (no test file has one; we follow `G4Ellipsoid`);
-  - the original atlas.root, d0.root and alice2.root, which the tutorial macros download
-    from root.cern: they hold the MANY flags the GDML exports lost.
+- Results on the original atlas.root, d0.root and alice2.root (downloaded 2026-11-20 from
+  root.cern, as the tutorial macros do, into `~/SHAPER_tests/CSG/root_originals`), 20,000
+  points each, no mismatch:
+
+  | | export | read + build | volumes, nodes | match | outside | overlaps | MANY choice | aside |
+  |---|---|---|---|---|---|---|---|---|
+  | atlas.root | 11.0 s, 17 MB | 0.08 + 0.04 s | 9,275, 97,238 | 15,384 (+17 by copies) | 3,832 | 534 | 227 | 6 on surface |
+  | d0.root | 3.6 s, 13 MB | 0.06 + 0.04 s | 19,744, 52,794 | 18,363 | 1,409 | 52 | 0 | 176 unsupported |
+  | alice2.root | 3.0 s, 7.5 MB | 0.04 + 0.03 s | 10,883, 33,728 | 13,102 | 6,897 | 0 | 0 | 1 unsupported |
+
+  - **ATLAS's overlaps were mostly lost MANY flags:** 8,046 overlap points through its
+    GDML export, 534 through the original. The rest are real overlaps of ONLY nodes.
+  - d0.root holds ELA3, the polycone whose z turns back that stops its GDML export: ROOT
+    keeps it in the `.root` file; we keep it unsupported, as undefined geometry (its 176
+    points). alice2.root's one point is in a self-crossing xtru.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.
