@@ -1642,7 +1642,9 @@ Visualising it is one of the project's goals.
   - Each instance's box is its volume's box (the solid's, or the daughters' for an
     assembly) carried to the world frame. It is conservative, and larger than the
     instance under a rotation. llevant bounds a cell again where each instance is
-    placed; that is left for later.
+    placed (`placed_boxes`, from its surfaces carried to the global frame). **Porting
+    that is the next step** (decided 2026-11-20), before the rest of milestone 4,
+    whose proof-by-boxes pass needs tight boxes of placed instances.
   - Pruned walks select exactly what full walks do, on every rule combination of the
     tests.
 - **Density and instance ids in labels** (2026-11-20):
@@ -1671,7 +1673,8 @@ Visualising it is one of the project's goals.
    - the ROOT and Geant4 oracles on points. The GDML transform convention is pinned here.
 3. **CPU tracing:** fast `locate` and `trace`, `traces_agree`, slices to PNG, the CLI.
    Time a build of ATLAS; then saved geometries and the cache (section 8.7).
-4. **Checks:** overlaps and protrusions along lines; the proof-by-boxes pass; the two
+4. **Checks:** first, tight boxes of placed instances (llevant's `placed_boxes`); then
+   overlaps and protrusions along lines; the proof-by-boxes pass; the two
    thresholds; comparison with TGeoChecker and Geant4 on planted faults. This comes before
    3D because it is the tool's strongest claim.
 5. **3D:** CPU first hits and shading, then the GPU port (compact state, stackless BVH,
