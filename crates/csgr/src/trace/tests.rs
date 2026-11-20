@@ -267,6 +267,100 @@ fn a_line_through_nested_boxes() {
     );
 }
 
+/// Segment ends name the primitive solid whose surface they are on, through booleans:
+/// a box with a tube cut out of it, the tube moved by the boolean.
+#[test]
+fn surfaces_name_their_primitive_solid_and_face() {
+    use crate::solid::{BoolOp, Phi};
+    let mut b = Builder::new();
+    b.add_material("m");
+    let world_s = b.add_solid(
+        "world_box",
+        &Solid::Box {
+            dx: 10.0,
+            dy: 10.0,
+            dz: 10.0,
+        },
+    );
+    let outer = b.add_solid(
+        "outer",
+        &Solid::Box {
+            dx: 5.0,
+            dy: 5.0,
+            dz: 5.0,
+        },
+    );
+    let hole = b.add_solid(
+        "hole",
+        &Solid::Tube {
+            rmin: 0.0,
+            rmax: 2.0,
+            dz: 6.0,
+            phi: Phi::FULL,
+        },
+    );
+    let cut = b.add_solid(
+        "cut",
+        &Solid::Boolean {
+            op: BoolOp::Subtraction,
+            a: outer,
+            b: hole,
+            ta: Affine::IDENTITY,
+            tb: Affine::translation([-1.0, 0.0, 0.0]),
+        },
+    );
+    let v = b.add_volume(Volume {
+        name: "v".into(),
+        kind: VolumeKind::Solid {
+            solid: cut,
+            material: 0,
+        },
+        placements: 0..0,
+    });
+    let pl = b.add_placements([Placement {
+        name: "pv".into(),
+        copy_number: 0,
+        volume: v,
+        transform: Affine::IDENTITY,
+        many: false,
+    }]);
+    let world = b.add_volume(Volume {
+        name: "world".into(),
+        kind: VolumeKind::Solid {
+            solid: world_s,
+            material: 0,
+        },
+        placements: pl,
+    });
+    let g = b.build(world).unwrap();
+    assert_eq!(g.faces.len(), g.shapes.len());
+    let segs = g
+        .trace_line(&Line::new([-20.0, 0.1, 0.2], [1.0, 0.0, 0.0], 0.0, 40.0))
+        .unwrap();
+    let name = |s: Option<u32>| {
+        s.map(|s| {
+            let f = g.faces[s as usize];
+            (g.solids[f.solid as usize].name.as_str(), f.face)
+        })
+    };
+    let got: Vec<_> = segs
+        .iter()
+        .map(|s| (name(s.surface_in), name(s.surface_out)))
+        .collect();
+    // Boxes are lowered as x, y, z slabs (faces −x, +x, −y, …); a tube as its z slab,
+    // then its outer radius (face 2).
+    let want = [
+        (None, Some(("world_box", 0))),
+        (Some(("world_box", 0)), Some(("outer", 0))),
+        (Some(("outer", 0)), Some(("hole", 2))),
+        (Some(("hole", 2)), Some(("hole", 2))),
+        (Some(("hole", 2)), Some(("outer", 1))),
+        (Some(("outer", 1)), Some(("world_box", 1))),
+        (Some(("world_box", 1)), None),
+    ];
+    assert_eq!(got, want, "{}", show(&segs));
+}
+
 /// Daughters touching along faces that coincide up to rounding: a ring of 360 φ slices
 /// placed by rotation (ATLAS's STAC) and a stack of 50 boxes placed by translation. Run
 /// ends within the tolerance are snapped, so no sliver of mother or overlap shows

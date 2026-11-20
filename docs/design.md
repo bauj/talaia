@@ -577,6 +577,15 @@ Lines:
 
 - **Segments** carry `t0`, `t1`, the label (status + path), and the surface entered and
   left (shape index → solid → name).
+  - A surface is named by the **primitive solid** whose lowering made it and its
+    **face**: the number of that surface among the ones the lowering made, in the order
+    of this section (built 2026-11-20, `Geometry::faces`).
+    - A box gives −x, +x, −y, +y, −z, +z (faces 0 to 5).
+    - A tube gives −z, +z, then rmax, rmin, then the wedge's planes.
+  - A shape moved into a boolean, a scaled or a reflected solid keeps its origin. So
+    the surface of a subtraction's hole names the hole's solid, not the boolean. Moved
+    copies are shared by transform, and every copy comes from one primitive surface, so
+    each shape has exactly one name.
 - **Crossings:** each shape is intersected once per line per level, with exact roots (the
   torus by a quartic, as in llevant).
 - **Segment labels** are decided at **midpoints** between crossings, never by sign flips. A
@@ -888,7 +897,7 @@ ROOT exporter's reader. A `.root` file is refused with the command that exports 
 **Built so far** (milestone 3): `info`, `locate`, `trace` and `slice`, with `--threads`,
 `--format`, `--points`/`--lines` from files or stdin, the exit statuses and the JSON
 label above. Until materials carry densities and instances are numbered, `density` and
-`instance` are `null`; `trace` gives no surfaces yet; `slice` takes `--colour
+`instance` are `null`; `trace` names the surfaces entered and left (section 6); `slice` takes `--colour
 volume|material|depth`.
 
 Not taken from llevant: lattices. Fields and tallies (`--field`, `--tally`) are not taken
@@ -1553,10 +1562,11 @@ Visualising it is one of the project's goals.
   | alice2.root y = 1 | 6,364 | 88 | 51 |
 
   For scale, llevant's reference model takes 800 ms for 1,000 rows on one thread.
+- **Surfaces in `trace`** (2026-11-20): each segment end names a primitive solid and its
+  face (section 6), in text (`SOLID:FACE`), CSV and JSON.
 - **Not done yet in milestone 3:** `bbox`, `--level` (tracing down to a level),
-  `--volume`, surfaces in `trace` output (the engine's shapes are shared between solids
-  by transform, so a segment end does not name its solid and face yet), density and
-  instance numbers in labels (`null` in JSON), saved geometries and the cache.
+  `--volume`, density and instance numbers in labels (`null` in JSON), saved geometries
+  and the cache.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.

@@ -38,6 +38,18 @@ pub(crate) fn label(g: &Geometry, l: &Label) -> Value {
     })
 }
 
+/// A surface as `{"solid", "face"}`: the primitive solid it bounds and the face's
+/// number in that solid's lowering (design.md, section 5); `null` at a line's ends.
+pub(crate) fn surface(g: &Geometry, shape: Option<u32>) -> Value {
+    match shape {
+        None => Value::Null,
+        Some(s) => {
+            let f = g.faces[s as usize];
+            json!({"solid": g.solids[f.solid as usize].name, "face": f.face})
+        }
+    }
+}
+
 /// A box as `{"lo": [x, y, z], "hi": [x, y, z]}` in mm; `null` if empty.
 pub(crate) fn bbox(b: &Aabb) -> Value {
     if b.is_empty() {

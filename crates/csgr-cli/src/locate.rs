@@ -179,31 +179,40 @@ fn trace(g: &Geometry, ends: &[[[f64; 3]; 2]], format: Format) -> Result<(), Str
                     }
                     println!("# line {i}: {a:?} .. {b:?}");
                 }
-                println!("{:>14} {:>14} {:>14}  label", "t0", "t1", "length");
+                println!(
+                    "{:>14} {:>14} {:>14} {:>16} {:>16}  label",
+                    "t0", "t1", "length", "in", "out"
+                );
                 for k in tr.segments(i) {
+                    let s = tr.segment(k);
                     println!(
-                        "{:>14.6} {:>14.6} {:>14.6}  {}",
-                        tr.t0[k],
-                        tr.t1[k],
-                        tr.t1[k] - tr.t0[k],
-                        describe(g, &tr.labels[tr.ids[k] as usize])
+                        "{:>14.6} {:>14.6} {:>14.6} {:>16} {:>16}  {}",
+                        s.t0,
+                        s.t1,
+                        s.t1 - s.t0,
+                        surface_name(g, s.surface_in),
+                        surface_name(g, s.surface_out),
+                        describe(g, &s.label)
                     );
                 }
             }
         }
         Format::Csv => {
-            println!("line,t0,t1,length,status,volume,label");
+            println!("line,t0,t1,length,surface_in,surface_out,status,volume,label");
             for i in 0..ends.len() {
                 for k in tr.segments(i) {
                     let l = &tr.labels[tr.ids[k] as usize];
                     let volume = l
                         .volume(g)
                         .map_or(String::new(), |v| g.volumes[v as usize].name.clone());
+                    let s = tr.segment(k);
                     println!(
-                        "{i},{},{},{},{},{},{}",
+                        "{i},{},{},{},{},{},{},{},{}",
                         tr.t0[k],
                         tr.t1[k],
                         tr.t1[k] - tr.t0[k],
+                        csv_field(&surface_name(g, s.surface_in)),
+                        csv_field(&surface_name(g, s.surface_out)),
                         l.status.name(),
                         csv_field(&volume),
                         csv_field(&describe(g, l))
@@ -225,6 +234,8 @@ fn trace(g: &Geometry, ends: &[[[f64; 3]; 2]], format: Format) -> Result<(), Str
                                 "t0": tr.t0[k],
                                 "t1": tr.t1[k],
                                 "length": tr.t1[k] - tr.t0[k],
+                                "surface_in": json::surface(g, tr.segment(k).surface_in),
+                                "surface_out": json::surface(g, tr.segment(k).surface_out),
                                 "label": labels[tr.ids[k] as usize],
                             })
                         })
@@ -236,4 +247,15 @@ fn trace(g: &Geometry, ends: &[[[f64; 3]; 2]], format: Format) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+/// A surface as text: `SOLID:FACE`, or `-` at a line's ends.
+fn surface_name(g: &Geometry, shape: Option<u32>) -> String {
+    match shape {
+        None => "-".into(),
+        Some(s) => {
+            let f = g.faces[s as usize];
+            format!("{}:{}", g.solids[f.solid as usize].name, f.face)
+        }
+    }
 }

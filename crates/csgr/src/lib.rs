@@ -25,7 +25,7 @@ pub mod vec3;
 pub mod view;
 
 pub use bbox::Aabb;
-pub use geometry::{Builder, Geometry};
+pub use geometry::{Builder, Face, Geometry};
 pub use locate::{GridMode, Locations};
 pub use trace::{Line, Segment, Tracing};
 pub use transform::{Affine, Kind, TransformError};

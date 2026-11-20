@@ -61,6 +61,15 @@ pub struct Placement {
     pub many: bool,
 }
 
+/// Where a shape comes from: the `face`-th surface the lowering of solid `solid` made
+/// (design.md, section 5). A shape moved into a boolean or a transformed solid keeps
+/// its origin, so a surface names the primitive solid it bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Face {
+    pub solid: u32,
+    pub face: u32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
     pub name: String,
@@ -69,6 +78,8 @@ pub struct Material {
 #[derive(Clone, Debug)]
 pub struct Geometry {
     pub shapes: Vec<Shape>,
+    /// The origin of each shape, by shape index.
+    pub faces: Vec<Face>,
     pub code: Vec<u32>,
     pub solids: Vec<SolidInfo>,
     pub volumes: Vec<Volume>,
@@ -147,6 +158,7 @@ impl Geometry {
 #[derive(Default)]
 pub struct Builder {
     shapes: Vec<Shape>,
+    faces: Vec<Face>,
     code: Vec<u32>,
     solids: Vec<SolidInfo>,
     /// Each solid's expression in its own frame, `None` when unsupported.
@@ -178,7 +190,17 @@ impl Builder {
     /// before. Returns its index. A solid that cannot be lowered is kept, with the
     /// reason ([`SolidInfo::unsupported`]).
     pub fn add_solid(&mut self, name: impl Into<String>, s: &Solid) -> u32 {
-        let (expr, bbox) = match self.lower(s) {
+        let id = self.solids.len() as u32;
+        let lowered = self.lower(s);
+        // Shapes the lowering made (moved copies already have their origin).
+        let first = self.faces.len() as u32;
+        for i in first..self.shapes.len() as u32 {
+            self.faces.push(Face {
+                solid: id,
+                face: i - first,
+            });
+        }
+        let (expr, bbox) = match lowered {
             Ok(v) => v,
             Err(e) => {
                 let bbox = self.bbox(s);
@@ -295,6 +317,7 @@ impl Builder {
                             .to_parent(t)
                             .ok_or("a torus under a scaling transform")?;
                         self.shapes.push(sh);
+                        self.faces.push(self.faces[*shape as usize]);
                         let s = (self.shapes.len() - 1) as u32;
                         self.moved.insert((*shape, *k), s);
                         s
@@ -384,6 +407,7 @@ impl Builder {
         }
         let mut g = Geometry {
             shapes: self.shapes,
+            faces: self.faces,
             code: self.code,
             solids: self.solids,
             volumes: self.volumes,

@@ -136,8 +136,14 @@ fn trace_covers_each_line() {
         let segs = line["segments"].as_array().unwrap();
         assert_eq!(segs.first().unwrap()["t0"], 0.0);
         assert_eq!(segs.last().unwrap()["t1"], 1200.0);
+        assert!(segs.first().unwrap()["surface_in"].is_null());
+        assert!(segs.last().unwrap()["surface_out"].is_null());
         for w in segs.windows(2) {
             assert_eq!(w[0]["t1"], w[1]["t0"]);
+            // Inner ends are on a surface, named by its solid and face.
+            assert_eq!(w[0]["surface_out"], w[1]["surface_in"]);
+            assert!(w[1]["surface_in"]["solid"].is_string(), "{}", w[1]);
+            assert!(w[1]["surface_in"]["face"].is_u64(), "{}", w[1]);
         }
         for s in segs {
             if let Some(n) = s["label"]["volume"].as_str() {
