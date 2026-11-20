@@ -912,7 +912,8 @@ ROOT exporter's reader. A `.root` file is refused with the command that exports 
 
 **Built so far** (milestone 3): `info`, `locate`, `trace` and `slice`, with `--threads`,
 `--format`, `--points`/`--lines` from files or stdin, the exit statuses and the JSON
-label above, `--level` and `--volume`. Until materials carry densities and instances are numbered, `density` and
+label above, `--level`, `--volume`, and `bbox --select RULE` (`--all` lists every
+instance). Until materials carry densities and instances are numbered, `density` and
 `instance` are `null`; `trace` names the surfaces entered and left (section 6); `slice` takes `--colour
 volume|material|depth`.
 
@@ -952,6 +953,21 @@ Taken from llevant's viewer, adapted to volumes and placements:
   | `and`, `or`, `not`, `( )` | combinations |
 
   Hide, isolate and ghost by rule.
+  - **Built 2026-11-20** (`csgr-scene::rule`, used by `csgr bbox --select`):
+    - A rule selects **instances**, the nodes of the placement tree. The world is one
+      and assemblies count, as in ROOT's physical nodes.
+    - `pv`, `lv`, `solid` and `mat` take one or more name patterns (`*`, `?`). A
+      pattern matches a name as written or without ROOT's `0x…` suffix, and is quoted
+      when it holds spaces, operators or a keyword.
+    - `path /World/A/B*` has the world volume's name, then one placement per level,
+      each `NAME` or `NAME[copy]`.
+    - `all` selects everything.
+    - A name that matches nothing is an error, since it is most often a typo.
+    - `shown`, `overlapping` and `protruding` are read, and are errors until a view
+      or a check exists.
+    - Walks skip subtrees where nothing can match: each name term knows the volumes
+      with a match below them. On atlas.root, `lv INNE` takes under 10 ms, `in pv
+      INNE_1` (5.7 M instances) 0.5 s, and `all` (29 M) 2.4 s.
 - **Inspector**, for the selection:
   - path, placement transform, volume, material;
   - solid parameters and boolean tree;
@@ -1589,7 +1605,14 @@ Visualising it is one of the project's goals.
 - **`--volume`** (2026-11-20): on random scenes opened at every volume, fast locate and
   trace still give brute force's labels. `--volume INNE` on atlas.root opens the
   inner detector: 5,730,050 instances, 11 levels.
-- **Not done yet in milestone 3:** `bbox`, density and instance numbers in labels (`null` in JSON), saved geometries
+- **`bbox`** (2026-11-20): the rules of section 8.1 in the new crate `csgr-scene`.
+  - Each instance's box is its volume's box (the solid's, or the daughters' for an
+    assembly) carried to the world frame. It is conservative, and larger than the
+    instance under a rotation. llevant bounds a cell again where each instance is
+    placed; that is left for later.
+  - Pruned walks select exactly what full walks do, on every rule combination of the
+    tests.
+- **Not done yet in milestone 3:** density and instance numbers in labels (`null` in JSON), saved geometries
   and the cache.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,

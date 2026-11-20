@@ -243,7 +243,11 @@ impl Geometry {
     }
 
     /// Box of volume `v` in its own frame: its solid's, or its daughters' for an
-    /// assembly.
+    /// assembly. Conservative.
+    pub fn volume_box(&self, v: u32) -> Aabb {
+        self.volume_bounds(v, 0)
+    }
+
     fn volume_bounds(&self, v: u32, depth: usize) -> Aabb {
         match self.volumes[v as usize].kind {
             VolumeKind::Solid { solid, .. } => self.solids[solid as usize].bbox,

@@ -1,0 +1,13 @@
+[package]
+name = "csgr-scene"
+description = "Frontend layer over csgr geometries: selection rules and where they are"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+csgr = { path = "../csgr" }
+
+[lints]
+workspace = true

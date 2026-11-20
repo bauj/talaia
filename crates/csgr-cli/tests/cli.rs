@@ -313,3 +313,52 @@ fn volume_opens_one_volume_as_the_geometry() {
             .contains("no volume named NOPE")
     );
 }
+
+#[test]
+fn bbox_frames_what_a_rule_selects() {
+    let o = csgr(&[
+        "bbox",
+        &gdml(),
+        "--select",
+        "lv v_none | lv v_lo",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = json(&o);
+    assert_eq!(v["instances"].as_array().unwrap().len(), 2);
+    assert_eq!(v["instances"][0]["path"], "/World/pv_none[0]");
+    // v_none at x = −540, v_lo at −420: the box spans both.
+    let lo = v["box"]["lo"][0].as_f64().unwrap();
+    let hi = v["box"]["hi"][0].as_f64().unwrap();
+    assert!(lo < -540.0 && hi > -420.0 && hi < -300.0, "{v}");
+    // Text gives a --region ready to paste.
+    let o = csgr(&["bbox", &gdml(), "--select", "pv pv_none"]);
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(text.contains("--region=-570.000,"), "{text}");
+    // Nothing selected: status 1. A bad rule or name: 2.
+    let o = csgr(&["bbox", &gdml(), "--select", "lv v_none & not all"]);
+    assert_eq!(o.status.code(), Some(1));
+    let o = csgr(&[
+        "bbox",
+        &gdml(),
+        "--select",
+        "lv nothing",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        json(&o)["error"]
+            .as_str()
+            .unwrap()
+            .contains("no volume named")
+    );
+    let o = csgr(&["bbox", &gdml(), "--select", "lv ("]);
+    assert_eq!(o.status.code(), Some(2));
+}

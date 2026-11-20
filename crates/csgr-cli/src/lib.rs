@@ -6,6 +6,7 @@
 //! output shares (a label, a box).
 
 mod args;
+mod bbox;
 mod common;
 mod info;
 mod json;
@@ -38,6 +39,8 @@ struct Cli {
 enum Cmd {
     /// Geometry summary: sizes, depth, extent, unsupported solids, the readers' notices.
     Info(info::InfoArgs),
+    /// Boxes of the instances a rule selects, and the box around them all.
+    Bbox(bbox::BboxArgs),
     /// Where points are: the path of placements, volume and material.
     Locate(locate::LocateArgs),
     /// Segments of lines: where each is in each volume.
@@ -92,6 +95,7 @@ impl Cmd {
     fn json(&self) -> bool {
         let f = match self {
             Cmd::Info(a) => a.format,
+            Cmd::Bbox(a) => a.format,
             Cmd::Locate(a) => a.format,
             Cmd::Trace(a) => a.format,
             Cmd::Slice(_) => return false,
@@ -103,6 +107,7 @@ impl Cmd {
 fn run(cmd: Cmd, open: &common::Open) -> Result<u8, String> {
     match cmd {
         Cmd::Info(a) => a.run(open),
+        Cmd::Bbox(a) => a.run(open),
         Cmd::Locate(a) => a.run(open),
         Cmd::Trace(a) => a.run(open),
         Cmd::Slice(a) => a.run(open),
