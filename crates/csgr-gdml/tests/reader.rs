@@ -717,6 +717,7 @@ fn the_other_solids_as_geant4_reads_them() {
   <hype name="h" rmin="1" rmax="4" inst="10" outst="20" z="6" aunit="deg" lunit="cm"/>
   <paraboloid name="pa" rlo="5" rhi="1" dz="7"/>
   <elcone name="ec" dx="0.5" dy="0.25" zmax="2" zcut="3" lunit="cm"/>
+  <ellipsoid name="e00" ax="1" by="2" cz="3" zcut1="0" zcut2="0"/>
   <genericPolycone name="gp" deltaphi="360" aunit="deg">
    <rzpoint r="1" z="0"/><rzpoint r="2" z="0"/><rzpoint r="1" z="5"/>
   </genericPolycone>
@@ -789,6 +790,7 @@ fn the_other_solids_as_geant4_reads_them() {
     for want in [
         "rlo 5 > rhi 1, read as ROOT does",
         "zcut 30 > zmax 20: kept as written",
+        "<ellipsoid name='e00'>: zcut1 and zcut2 both 0: no cut",
     ] {
         assert!(
             notices.iter().any(|m| m.contains(want)),

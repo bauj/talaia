@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gdml xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+ <define/>
+ <materials>
+  <material name="Vac" Z="1"><D value="1e-20"/><atom value="1.008"/></material>
+ </materials>
+ <solids>
+  <box name="WorldBox" x="1200" y="200" z="200" lunit="mm"/>
+  <ellipsoid name="E_none" ax="30" by="20" cz="40"  lunit="mm"/>
+  <ellipsoid name="E_lo" ax="30" by="20" cz="40" zcut1="-20" lunit="mm"/>
+  <ellipsoid name="E_hi" ax="30" by="20" cz="40" zcut2="20" lunit="mm"/>
+  <ellipsoid name="E_both" ax="30" by="20" cz="40" zcut1="-20" zcut2="15" lunit="mm"/>
+  <ellipsoid name="E_lo0" ax="30" by="20" cz="40" zcut1="0" lunit="mm"/>
+  <ellipsoid name="E_hi0" ax="30" by="20" cz="40" zcut2="0" lunit="mm"/>
+  <ellipsoid name="E_wide" ax="30" by="20" cz="40" zcut1="-60" zcut2="60" lunit="mm"/>
+  <ellipsoid name="E_lo_hi0" ax="30" by="20" cz="40" zcut1="-20" zcut2="0" lunit="mm"/>
+  <ellipsoid name="E_pos" ax="30" by="20" cz="40" zcut1="10" zcut2="30" lunit="mm"/>
+ </solids>
+ <structure>
+  <volume name="v_none"><materialref ref="Vac"/><solidref ref="E_none"/></volume>
+  <volume name="v_lo"><materialref ref="Vac"/><solidref ref="E_lo"/></volume>
+  <volume name="v_hi"><materialref ref="Vac"/><solidref ref="E_hi"/></volume>
+  <volume name="v_both"><materialref ref="Vac"/><solidref ref="E_both"/></volume>
+  <volume name="v_lo0"><materialref ref="Vac"/><solidref ref="E_lo0"/></volume>
+  <volume name="v_hi0"><materialref ref="Vac"/><solidref ref="E_hi0"/></volume>
+  <volume name="v_wide"><materialref ref="Vac"/><solidref ref="E_wide"/></volume>
+  <volume name="v_lo_hi0"><materialref ref="Vac"/><solidref ref="E_lo_hi0"/></volume>
+  <volume name="v_pos"><materialref ref="Vac"/><solidref ref="E_pos"/></volume>
+  <volume name="World"><materialref ref="Vac"/><solidref ref="WorldBox"/>
+   <physvol name="pv_none"><volumeref ref="v_none"/><position name="p_none" x="-540" y="0" z="0" unit="mm"/></physvol>
+   <physvol name="pv_lo"><volumeref ref="v_lo"/><position name="p_lo" x="-420" y="0" z="0" unit="mm"/></physvol>
+   <physvol name="pv_hi"><volumeref ref="v_hi"/><position name="p_hi" x="-300" y="0" z="0" unit="mm"/></physvol>
+   <physvol name="pv_both"><volumeref ref="v_both"/><position name="p_both" x="-180" y="0" z="0" unit="mm"/></physvol>
+   <physvol name="pv_lo0"><volumeref ref="v_lo0"/><position name="p_lo0" x="60" y="0" z="0" unit="mm"/></physvol>
+   <physvol name="pv_hi0"><volumeref ref="v_hi0"/><position name="p_hi0" x="180" y="0" z="0" unit="mm"/></physvol>
+   <physvol name="pv_wide"><volumeref ref="v_wide"/><position name="p_wide" x="300" y="0" z="0" unit="mm"/></physvol>
+   <physvol name="pv_lo_hi0"><volumeref ref="v_lo_hi0"/><position name="p_lo_hi0" x="420" y="0" z="0" unit="mm"/></physvol>
+   <physvol name="pv_pos"><volumeref ref="v_pos"/><position name="p_pos" x="540" y="0" z="0" unit="mm"/></physvol>
+  </volume>
+ </structure>
+ <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>

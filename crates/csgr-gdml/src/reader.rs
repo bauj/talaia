@@ -692,13 +692,26 @@ impl Reader {
                 dy: self.req(el, "dy", l)?,
                 dz: self.req(el, "dz", l)?,
             },
-            "ellipsoid" => Shape::Ellipsoid {
-                ax: self.req(el, "ax", l)?,
-                by: self.req(el, "by", l)?,
-                cz: self.req(el, "cz", l)?,
-                zcut1: self.num(el, "zcut1", l)?,
-                zcut2: self.num(el, "zcut2", l)?,
-            },
+            "ellipsoid" => {
+                let (zcut1, zcut2) = (self.num(el, "zcut1", l)?, self.num(el, "zcut2", l)?);
+                if zcut1 == Some(0.0) && zcut2 == Some(0.0) {
+                    self.notice(
+                        el,
+                        format!(
+                            "{}: zcut1 and zcut2 both 0: no cut, as Geant4 reads it (ROOT \
+                             reads an empty solid)",
+                            label(el)
+                        ),
+                    );
+                }
+                Shape::Ellipsoid {
+                    ax: self.req(el, "ax", l)?,
+                    by: self.req(el, "by", l)?,
+                    cz: self.req(el, "cz", l)?,
+                    zcut1,
+                    zcut2,
+                }
+            }
             "trd" => Shape::Trd {
                 x1: self.req(el, "x1", l)?,
                 x2: self.req(el, "x2", l)?,

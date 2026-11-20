@@ -3,7 +3,9 @@
 //! `tests/data/points/<stem>.points` are written by `tools/oracle/points.py` (2000 points
 //! each) on GDML files kept outside the repository: they are looked for in
 //! `CSGR_TEST_GDML` (a directory), by default `~/SHAPER_tests/CSG/root_tests`. A file
-//! that is not found is skipped, with a message. The comparison rules are csgr-oracle's;
+//! that is not found is skipped, with a message. Small GDML files of our own (such as
+//! `ellipsoids.gdml`, one ellipsoid per z-cut case) sit next to their points and are
+//! always checked. The comparison rules are csgr-oracle's;
 //! a few points may be on a surface.
 
 use std::collections::HashMap;
@@ -30,14 +32,19 @@ fn points_locate_as_root_find_node() {
         .collect();
     files.sort();
     assert!(
-        files.len() >= 7,
+        files.len() >= 8,
         "golden files missing in {}",
         data.display()
     );
     let mut checked = 0;
     for points in files {
         let stem = points.file_stem().unwrap().to_str().unwrap();
-        let gdml = gdml_dir().join(format!("{stem}.gdml"));
+        let own = data.join(format!("{stem}.gdml"));
+        let gdml = if own.exists() {
+            own
+        } else {
+            gdml_dir().join(format!("{stem}.gdml"))
+        };
         if !gdml.exists() {
             eprintln!(
                 "skipped {stem}: {} not found (set CSGR_TEST_GDML)",

@@ -452,10 +452,11 @@ pub fn lower(solid: &Solid, out: &mut impl ShapeSink) -> Result<Expr, String> {
             if let Some(z) = zhi.filter(|&z| z < cz) {
                 e.push(Expr::neg(s.add(Shape::plane([0.0, 0.0, 1.0], z))));
             }
-            if let (Some(a), Some(b)) = (zlo, zhi)
-                && !(a < b && a < cz && b > -cz)
-            {
-                return Err("ellipsoid cuts leave nothing".into());
+            // As G4Ellipsoid: a bottom cut at or above the top, a top cut at or below the
+            // bottom, or crossed cuts leave nothing.
+            let (lo, hi) = (zlo.unwrap_or(-cz), zhi.unwrap_or(cz));
+            if !(lo < cz && hi > -cz && lo < hi) {
+                return Err(format!("ellipsoid cuts leave nothing (zlo {lo}, zhi {hi})"));
             }
             Ok(Expr::And(e))
         }

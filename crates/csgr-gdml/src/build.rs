@@ -260,15 +260,16 @@ pub fn convert(s: &Shape) -> Result<ESolid, String> {
             zcut1,
             zcut2,
         } => {
-            // Geant4: an absent cut is 0, and both 0 mean no cut (G4Ellipsoid).
-            let (lo, hi) = (zcut1.unwrap_or(0.0), zcut2.unwrap_or(0.0));
-            let none = lo == 0.0 && hi == 0.0;
+            // An absent cut is no cut: the schema's defaults (∓1e6), which ROOT and a
+            // validating Geant4 both use. Both written as 0 is no cut, as G4Ellipsoid
+            // reads it (ROOT: empty; the reader notices it).
+            let none = zcut1 == Some(0.0) && zcut2 == Some(0.0);
             ESolid::Ellipsoid {
                 ax,
                 by,
                 cz,
-                zlo: (!none).then_some(lo),
-                zhi: (!none).then_some(hi),
+                zlo: zcut1.filter(|_| !none),
+                zhi: zcut2.filter(|_| !none),
             }
         }
         Shape::Trd { x1, x2, y1, y2, z } => {

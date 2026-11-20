@@ -214,7 +214,8 @@ pub enum Shape {
     },
     /// Half-axes and half length.
     Eltube { dx: f64, dy: f64, dz: f64 },
-    /// Semi-axes; a cut is `None` when the file has no such attribute.
+    /// Semi-axes; a cut is `None` when the file has no such attribute (no cut, the
+    /// schema's default).
     Ellipsoid {
         ax: f64,
         by: f64,

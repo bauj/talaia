@@ -129,6 +129,13 @@ table.
 | `arb8` | 8 (x, y) vertices, dz | 2 z-planes plus 4 lateral faces: planes, or quadrics when twisted (section 5) |
 | `union`, `subtraction`, `intersection` | first, second, position/rotation (and first position/rotation) | OR / AND-NOT / AND of programs |
 
+An ellipsoid's missing `zcut1` or `zcut2` is no cut: the schema's defaults (∓1e6), which
+ROOT uses and Geant4 gets when it validates against the schema (its reader alone starts
+both at 0). A cut written as 0 is a plane at z = 0, in both. Both written as 0 is no cut,
+as `G4Ellipsoid` reads it, with a notice: ROOT reads only the plane z = 0, an empty
+solid (decided 2026-11-20, after measuring ROOT on the ten cases of
+`crates/csgr-gdml/tests/data/points/ellipsoids.gdml`; the both-0 case is left out of it).
+
 Structure:
 
 - `define`: constants, variables, positions, rotations, quantities, expressions;
@@ -1363,9 +1370,10 @@ Visualising it is one of the project's goals.
     `--allow-unsupported`.
 - genericPolycone is lowered (z slabs, section 5) and checked against its definition at
   random points; ROOT cannot read it, so it waits for the Geant4 oracle.
-- Remaining:
-  - the Geant4 oracle (Geant4 not installed; postponed by the user);
-  - checking ellipsoid cuts against ROOT (no test file has one; we follow `G4Ellipsoid`);
+- Ellipsoid cuts checked against ROOT (2026-11-20) on `ellipsoids.gdml`, nine cut cases
+  (none, one, both, written 0, beyond ±cz, both above 0): 20,000 points, no mismatch, after
+  taking a missing cut as no cut (section 3.1). The 2,000-point copy is a golden file.
+- Remaining: the Geant4 oracle (Geant4 not installed; postponed by the user).
 - Results on the original atlas.root, d0.root and alice2.root (downloaded 2026-11-20 from
   root.cern, as the tutorial macros do, into `~/SHAPER_tests/CSG/root_originals`), 20,000
   points each, no mismatch:
