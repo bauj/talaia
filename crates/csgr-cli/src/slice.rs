@@ -8,7 +8,7 @@ use csgr_render::colours::{self, Paint};
 use csgr_render::png::write_png;
 
 use crate::args::{Colour, OutlineBy};
-use crate::common::{csv_field, load, region};
+use crate::common::{csv_field, depth, load, region};
 
 #[derive(clap::Args)]
 pub(crate) struct SliceArgs {
@@ -39,6 +39,10 @@ pub(crate) struct SliceArgs {
         conflicts_with = "no_outline"
     )]
     outline_by: OutlineBy,
+    /// Stop at this level of the hierarchy (0: the world's daughters), as ROOT's
+    /// SetVisLevel: what lies below a volume at that level is not shown.
+    #[arg(long)]
+    level: Option<u32>,
     /// Also write the label of every pixel as CSV.
     #[arg(long)]
     labels: Option<PathBuf>,
@@ -57,7 +61,7 @@ impl SliceArgs {
         let g = &l.geometry;
         let s = Slice::axis(axis, at, &region(g, &self.region)?, self.px);
         let t = Instant::now();
-        let tr = g.slice(&s)?;
+        let tr = g.slice_to(&s, depth(self.level))?;
         let ids = s.pixels(&tr);
         eprintln!(
             "sliced {}×{} in {:.0} ms",

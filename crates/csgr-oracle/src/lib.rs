@@ -494,6 +494,87 @@ pub fn check_tracing(what: &str, g: &Geometry, n: usize, seed: u64) -> usize {
     bad + wrong
 }
 
+/// `--level`: at every level of `g`, fast `locate_to` and `trace_to` on `n` random
+/// points and chords (seeded) against the full labels and segments cut there
+/// ([`Label::at_level`]). Prints the time per level and returns the number of points
+/// and lines that differ.
+pub fn check_levels(what: &str, g: &Geometry, n: usize, seed: u64) -> usize {
+    use csgr::Depth;
+    use csgr::trace::{Line, Segment};
+    let bb = world_box(g);
+    let mut r = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+    let mut f = || {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        (r >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut pick = || [0, 1, 2].map(|i| bb.lo[i] + f() * (bb.hi[i] - bb.lo[i]));
+    let pts: Vec<Vec3> = (0..n).map(|_| pick()).collect();
+    let lines: Vec<Line> = (0..n / 10).map(|_| Line::between(pick(), pick())).collect();
+    let t0 = Instant::now();
+    let full = g.locate(&pts);
+    let t_full = t0.elapsed().as_secs_f64();
+    let t0 = Instant::now();
+    let full_tr = g.trace(&lines).unwrap();
+    let tt_full = t0.elapsed().as_secs_f64();
+    let cut = |segs: &[Segment], k: u32| {
+        let mut out: Vec<Segment> = Vec::new();
+        for s in segs {
+            let label = s.label.at_level(g, k);
+            match out.last_mut() {
+                Some(p) if p.label == label && p.t1 == s.t0 => {
+                    p.t1 = s.t1;
+                    p.surface_out = s.surface_out;
+                }
+                _ => out.push(Segment { label, ..s.clone() }),
+            }
+        }
+        out
+    };
+    let mut bad = 0;
+    let mut times = Vec::new();
+    for k in 0..g.depth() as u32 {
+        let t0 = Instant::now();
+        let loc = g.locate_to(&pts, Depth::Level(k));
+        let t_loc = t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        let tr = g.trace_to(&lines, Depth::Level(k)).unwrap();
+        let t_tr = t0.elapsed().as_secs_f64();
+        times.push(format!("{k}: {:.0}/{:.0}", 1e3 * t_loc, 1e3 * t_tr));
+        for i in 0..pts.len() {
+            let want = full.label(i).at_level(g, k);
+            if loc.label(i) != &want {
+                bad += 1;
+                if bad <= 3 {
+                    println!(
+                        "  level {k}, point {:?}: {:?}, want {want:?}",
+                        pts[i],
+                        loc.label(i)
+                    );
+                }
+            }
+        }
+        for (i, l) in lines.iter().enumerate() {
+            let (got, want) = (tr.line(i), cut(&full_tr.line(i), k));
+            if got != want && !reference::traces_agree(g, l, &got, &want) {
+                bad += 1;
+                if bad <= 3 {
+                    println!("  level {k}, line {i} {l:?} differs from the full one cut");
+                }
+            }
+        }
+    }
+    println!(
+        "{what}: levels on {n} points and {} lines, {bad} differ; ms locate/trace: all {:.0}/{:.0}, {}",
+        lines.len(),
+        1e3 * t_full,
+        1e3 * tt_full,
+        times.join(", ")
+    );
+    bad
+}
+
 /// The world solid's box, or for an assembly world its daughters' boxes.
 fn world_box(g: &Geometry) -> csgr::Aabb {
     use csgr::geometry::VolumeKind;

@@ -230,3 +230,47 @@ fn errors_exit_with_2() {
     let o = csgr(&["trace", &gdml(), "--from", "0,0,0", "--to", "0,0,0"]);
     assert_eq!(o.status.code(), Some(2));
 }
+
+#[test]
+fn level_stops_at_a_level_of_the_hierarchy() {
+    // rootgeom's diagonal reaches /TOP/REPLICA_1[1]/ROOT_3[3] (level 1).
+    let input = root();
+    let run = |level: &str| {
+        let mut args = vec![
+            "trace",
+            &input,
+            "--from",
+            "-1000,-1000,-1000",
+            "--to",
+            "1000,1000,1000",
+            "--format",
+            "json",
+        ];
+        if !level.is_empty() {
+            args.extend(["--level", level]);
+        }
+        let o = csgr(&args);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        json(&o)[0]["segments"].as_array().unwrap().clone()
+    };
+    let (full, top) = (run(""), run("0"));
+    let deepest = |segs: &[Value]| {
+        segs.iter()
+            .map(|s| s["label"]["path"].as_array().unwrap().len())
+            .max()
+            .unwrap()
+    };
+    assert_eq!(deepest(&full), 2);
+    assert_eq!(deepest(&top), 1);
+    assert!(top.len() < full.len());
+    let o = csgr(&[
+        "locate", &input, "-800", "-800", "-800", "--level", "0", "--format", "json",
+    ]);
+    let v = json(&o);
+    assert_eq!(v[0]["text"], "inside /TOP/REPLICA_1[1]", "{v}");
+}

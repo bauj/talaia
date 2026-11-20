@@ -45,6 +45,60 @@ fn fast_locate_is_brute_force() {
     }
 }
 
+/// `--level`: at each level, fast and brute force give the full label cut there.
+#[test]
+fn levels_cut_full_labels() {
+    let mut cut = 0;
+    for seed in 0..60 {
+        let mut g = scene(seed);
+        let pts = points(&g, seed + 500, 1500);
+        let full: Vec<Label> = pts.iter().map(|&p| reference::locate(&g, p)).collect();
+        let deepest = full.iter().map(|l| l.path.len()).max().unwrap_or(0) as u32;
+        for n in 0..=deepest {
+            let depth = Depth::Level(n);
+            let want: Vec<Label> = full.iter().map(|l| l.at_level(&g, n)).collect();
+            cut += want.iter().zip(&full).filter(|(w, f)| w != f).count();
+            for (i, &p) in pts.iter().enumerate() {
+                assert_eq!(
+                    reference::locate_to(&g, p, depth),
+                    want[i],
+                    "brute force, seed {seed}, level {n}, point {i} {p:?}"
+                );
+            }
+            for mode in MODES {
+                g.set_grid_mode(mode);
+                let loc = g.locate_to(&pts, depth);
+                for i in 0..pts.len() {
+                    assert_eq!(loc.label(i), &want[i], "{mode:?}, seed {seed}, level {n}");
+                }
+            }
+        }
+    }
+    assert!(cut > 3000, "{cut} labels cut");
+}
+
+/// A cut never ends in an assembly, and keeps short paths as they are.
+#[test]
+fn cuts_pass_through_assemblies() {
+    for seed in 0..60 {
+        let g = scene(seed);
+        for p in points(&g, seed, 500) {
+            let full = reference::locate(&g, p);
+            for n in 0..6 {
+                let l = full.at_level(&g, n);
+                if full.path.len() <= n as usize {
+                    assert_eq!(l, full);
+                    continue;
+                }
+                assert_eq!(l.status, Status::Inside);
+                assert!(l.path.len() > n as usize && full.path.starts_with(&l.path));
+                let v = g.placements[*l.path.last().unwrap() as usize].volume;
+                assert_ne!(g.volumes[v as usize].kind, VolumeKind::Assembly);
+            }
+        }
+    }
+}
+
 #[test]
 fn many_placements_through_the_fast_path() {
     // The MANY scene of the reference's tests: first defined on a tie, deepest wins.

@@ -158,3 +158,8 @@ pub(crate) fn read_rows<const N: usize>(f: &Path) -> Result<Vec<(usize, [f64; N]
         })
         .collect()
 }
+
+/// `--level`: how deep queries go.
+pub(crate) fn depth(level: Option<u32>) -> csgr::Depth {
+    level.map_or(csgr::Depth::All, csgr::Depth::Level)
+}

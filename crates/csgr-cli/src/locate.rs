@@ -2,11 +2,11 @@
 
 use std::path::PathBuf;
 
-use csgr::{Geometry, Line, describe};
+use csgr::{Depth, Geometry, Line, describe};
 use serde_json::{Value, json};
 
 use crate::args::Format;
-use crate::common::{csv_field, load, read_rows, vec3};
+use crate::common::{csv_field, depth, load, read_rows, vec3};
 use crate::json;
 
 #[derive(clap::Args)]
@@ -20,6 +20,10 @@ pub(crate) struct LocateArgs {
     /// blank lines and `#` comments are skipped.
     #[arg(long, conflicts_with = "coords")]
     points: Option<PathBuf>,
+    /// Stop at this level of the hierarchy (0: the world's daughters), as ROOT's
+    /// SetVisLevel: a point below it is inside the volume at that level.
+    #[arg(long)]
+    level: Option<u32>,
     /// Output: a text table, CSV, or JSON (design.md, section 7.3).
     #[arg(long, value_enum, default_value = "text")]
     pub(crate) format: Format,
@@ -40,7 +44,7 @@ impl LocateArgs {
             return Err("locate: no points".into());
         }
         let l = load(&self.input)?;
-        locate(&l.geometry, &pts, self.format);
+        locate(&l.geometry, &pts, depth(self.level), self.format);
         Ok(0)
     }
 }
@@ -65,6 +69,10 @@ pub(crate) struct TraceArgs {
     /// and `#` comments are skipped.
     #[arg(long, conflicts_with = "to")]
     lines: Option<PathBuf>,
+    /// Stop at this level of the hierarchy (0: the world's daughters), as ROOT's
+    /// SetVisLevel: segments below it are inside the volume at that level.
+    #[arg(long)]
+    level: Option<u32>,
     /// Output: a text table, CSV, or JSON (design.md, section 7.3).
     #[arg(long, value_enum, default_value = "text")]
     pub(crate) format: Format,
@@ -100,13 +108,13 @@ impl TraceArgs {
             _ => return Err("trace: give --from and --to, or --lines".into()),
         };
         let l = load(&self.input)?;
-        trace(&l.geometry, &ends, self.format)?;
+        trace(&l.geometry, &ends, depth(self.level), self.format)?;
         Ok(0)
     }
 }
 
-fn locate(g: &Geometry, pts: &[[f64; 3]], format: Format) {
-    let res = g.locate(pts);
+fn locate(g: &Geometry, pts: &[[f64; 3]], depth: Depth, format: Format) {
+    let res = g.locate_to(pts, depth);
     let label = |k: usize| res.label(k);
     let names = |k: usize| {
         let l = label(k);
@@ -167,9 +175,9 @@ fn locate(g: &Geometry, pts: &[[f64; 3]], format: Format) {
 }
 
 /// Trace each line `[from, to]`, in one batch.
-fn trace(g: &Geometry, ends: &[[[f64; 3]; 2]], format: Format) -> Result<(), String> {
+fn trace(g: &Geometry, ends: &[[[f64; 3]; 2]], depth: Depth, format: Format) -> Result<(), String> {
     let lines: Vec<Line> = ends.iter().map(|&[a, b]| Line::between(a, b)).collect();
-    let tr = g.trace(&lines)?;
+    let tr = g.trace_to(&lines, depth)?;
     match format {
         Format::Text => {
             for (i, [a, b]) in ends.iter().enumerate() {

@@ -80,6 +80,55 @@ fn fast_traces_agree_with_brute_force() {
     assert!(segments > 100_000, "{segments} segments");
 }
 
+/// The full segments at level `n`: labels cut, neighbours with the same label merged.
+fn cut_segments(g: &Geometry, segs: &[Segment], n: u32) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::new();
+    for s in segs {
+        let label = s.label.at_level(g, n);
+        match out.last_mut() {
+            Some(p) if p.label == label && p.t1 == s.t0 => {
+                p.t1 = s.t1;
+                p.surface_out = s.surface_out;
+            }
+            _ => out.push(Segment { label, ..s.clone() }),
+        }
+    }
+    out
+}
+
+/// `--level` along lines: fast and brute force give the full segments cut there.
+#[test]
+fn levels_cut_full_traces() {
+    let (mut lines_cut, mut checked) = (0, 0);
+    for seed in 0..40 {
+        let mut g = scene(seed);
+        let ls = lines(&g, seed + 7, 150);
+        let full = reference::trace(&g, &ls).unwrap();
+        for n in 0..4 {
+            let depth = Depth::Level(n);
+            let brute = reference::trace_to(&g, &ls, depth).unwrap();
+            for mode in MODES {
+                g.set_grid_mode(mode);
+                let fast = g.trace_to(&ls, depth).unwrap();
+                for (i, l) in ls.iter().enumerate() {
+                    let want = cut_segments(&g, &full.line(i), n);
+                    lines_cut += usize::from(want.len() < full.line(i).len());
+                    checked += 1;
+                    for (what, got) in [("brute", brute.line(i)), ("fast", fast.line(i))] {
+                        assert!(
+                            got == want || traces_agree(&g, l, &got, &want),
+                            "{what} {mode:?}, seed {seed}, level {n}, line {i}\ngot\n{}\nwant\n{}",
+                            show(&got),
+                            show(&want)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(lines_cut > 1000, "{lines_cut} of {checked} lines cut");
+}
+
 #[test]
 fn segments_cover_each_line_exactly() {
     for seed in 0..20 {

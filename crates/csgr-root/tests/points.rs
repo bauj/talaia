@@ -36,6 +36,11 @@ fn exported_geometries_locate_as_root_find_node() {
             0,
             "{stem}: tracing"
         );
+        assert_eq!(
+            csgr_oracle::check_levels(stem, &g, 2000, 1),
+            0,
+            "{stem}: levels"
+        );
         let names = csgr_oracle::short_names(g.volumes.iter().map(|v| v.name.as_str()));
         let golden = csgr_oracle::read(&points).unwrap();
         let (mut bad, mut aside) = (Vec::new(), 0);

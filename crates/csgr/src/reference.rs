@@ -71,17 +71,74 @@ impl Label {
     }
 }
 
+/// How deep queries go (llevant's `Depth`; design.md, section 7.3, `--level`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Depth {
+    /// Every level.
+    #[default]
+    All,
+    /// Down to level `n`, 0 being the world's daughters, as ROOT's `SetVisLevel`. A
+    /// label is the full one cut there: see [`Label::at_level`].
+    Level(u32),
+}
+
+impl Depth {
+    /// The path length at which a descent stops: the first chain end at or past it.
+    pub(crate) fn cut(self) -> usize {
+        match self {
+            Depth::All => usize::MAX,
+            Depth::Level(n) => n as usize + 1,
+        }
+    }
+}
+
+/// The length of the shortest prefix of `path` at least `cut` long that does not end
+/// in an assembly (a chain end), if `path` is that long.
+pub(crate) fn cut_len(g: &Geometry, path: &[u32], cut: usize) -> Option<usize> {
+    if path.len() < cut {
+        return None;
+    }
+    (cut..=path.len()).find(|&n| {
+        let v = g.placements[path[n - 1] as usize].volume;
+        g.volumes[v as usize].kind != VolumeKind::Assembly
+    })
+}
+
+impl Label {
+    /// This label at level `n` (0 is the world's daughters): a path longer than `n`
+    /// placements is cut after `n + 1` of them (more when that would end in an
+    /// assembly, which holds nothing of its own), and the point is then inside the
+    /// volume it ends at, whatever lies below: problems below the level are not seen.
+    /// Shorter paths are kept with their status.
+    pub fn at_level(&self, g: &Geometry, n: u32) -> Label {
+        match cut_len(g, &self.path, n as usize + 1) {
+            None => self.clone(),
+            Some(k) => Label {
+                status: Status::Inside,
+                path: self.path[..k].to_vec(),
+                involved: vec![],
+            },
+        }
+    }
+}
+
 /// Locate `p`, given in the world frame.
 pub fn locate(g: &Geometry, p: Vec3) -> Label {
+    locate_to(g, p, Depth::All)
+}
+
+/// Locate `p` down to `depth`, by brute force.
+pub fn locate_to(g: &Geometry, p: Vec3, depth: Depth) -> Label {
     let mut path = Vec::new();
+    let cut = depth.cut();
     match g.volumes[g.world as usize].kind {
         VolumeKind::Solid { solid, .. } => match g.contains(solid, p) {
             Contains::Outside => label(Status::Outside, path, vec![]),
             Contains::Surface => label(Status::OnSurface, path, vec![]),
             Contains::Unsupported => label(Status::Unsupported, path, vec![]),
-            Contains::Inside => descend(g, g.world, p, 0, &mut path, true),
+            Contains::Inside => descend(g, g.world, p, 0, &mut path, true, cut),
         },
-        VolumeKind::Assembly => descend(g, g.world, p, 0, &mut path, false),
+        VolumeKind::Assembly => descend(g, g.world, p, 0, &mut path, false, cut),
     }
 }
 
@@ -163,6 +220,7 @@ fn descend(
     depth: usize,
     path: &mut Vec<u32>,
     bounded: bool,
+    cut: usize,
 ) -> Label {
     if depth > MAX_DEPTH {
         return label(Status::TooDeep, path.clone(), vec![]);
@@ -176,18 +234,22 @@ fn descend(
         return label(Status::Overlap, path.clone(), inv);
     }
     if let Some(c) = f.inside_only.pop() {
-        return enter(g, &c, depth, path);
+        return enter(g, &c, depth, path, cut);
     }
     if !f.inside_many.is_empty() {
-        // The deepest path wins, the first defined on a tie.
+        // The deepest full path wins, the first defined on a tie; then it is cut.
         let mut best: Option<Label> = None;
         for c in &f.inside_many {
-            let l = enter(g, c, depth, &mut path.clone());
+            let l = enter(g, c, depth, &mut path.clone(), usize::MAX);
             if best.as_ref().is_none_or(|b| l.path.len() > b.path.len()) {
                 best = Some(l);
             }
         }
-        return best.unwrap();
+        let best = best.unwrap();
+        return match cut_len(g, &best.path, cut) {
+            None => best,
+            Some(k) => label(Status::Inside, best.path[..k].to_vec(), vec![]),
+        };
     }
     if !f.unsupported.is_empty() {
         return label(Status::Unsupported, path.clone(), f.unsupported);
@@ -202,17 +264,29 @@ fn descend(
     }
 }
 
-fn enter(g: &Geometry, c: &Candidate, depth: usize, path: &mut Vec<u32>) -> Label {
+fn enter(g: &Geometry, c: &Candidate, depth: usize, path: &mut Vec<u32>, cut: usize) -> Label {
     path.extend_from_slice(&c.chain);
+    if path.len() >= cut {
+        return label(Status::Inside, path.clone(), vec![]);
+    }
     let last = *c.chain.last().unwrap();
     let v = g.placements[last as usize].volume;
-    descend(g, v, c.q, depth + c.chain.len(), path, true)
+    descend(g, v, c.q, depth + c.chain.len(), path, true, cut)
 }
 
 /// Trace `lines` as [`Geometry::trace`], by brute force: every daughter of each level is
 /// a candidate over the whole line.
 pub fn trace(g: &Geometry, lines: &[crate::trace::Line]) -> Result<crate::trace::Tracing, String> {
-    crate::trace::trace_brute(g, lines)
+    crate::trace::trace_brute(g, lines, Depth::All)
+}
+
+/// [`trace`] down to `depth`, as [`Geometry::trace_to`].
+pub fn trace_to(
+    g: &Geometry,
+    lines: &[crate::trace::Line],
+    depth: Depth,
+) -> Result<crate::trace::Tracing, String> {
+    crate::trace::trace_brute(g, lines, depth)
 }
 
 pub use crate::trace::traces_agree;

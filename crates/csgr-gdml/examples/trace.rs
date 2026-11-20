@@ -8,6 +8,7 @@ fn main() {
     let seed = args.get(2).map_or(1, |s| s.parse().unwrap());
     let doc = csgr_gdml::read_file(args[0].as_ref()).unwrap();
     let (g, _) = csgr_gdml::build(&doc).unwrap();
-    let bad = csgr_oracle::check_tracing(&args[0], &g, n, seed);
+    let bad = csgr_oracle::check_tracing(&args[0], &g, n, seed)
+        + csgr_oracle::check_levels(&args[0], &g, 10 * n, seed);
     std::process::exit(i32::from(bad > 0));
 }

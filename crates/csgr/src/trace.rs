@@ -33,7 +33,7 @@ use crate::expr;
 use crate::geometry::{Contains, Geometry, VolumeKind};
 use crate::intern;
 use crate::locate::{Level, STATUSES, decode};
-use crate::reference::{Label, MAX_DEPTH, Status};
+use crate::reference::{Depth, Label, MAX_DEPTH, Status, cut_len};
 use crate::surface::Side;
 use crate::transform::{Affine, Kind};
 use crate::vec3::{Vec3, add, norm, scale, sub};
@@ -261,6 +261,8 @@ struct Seg {
 struct Tracer<'g> {
     g: &'g Geometry,
     brute: bool,
+    /// The path length at which tracing stops ([`Depth::cut`]).
+    cut: usize,
     bufs: Vec<Buf>,
     /// Placements of the current path.
     path: Vec<u32>,
@@ -274,10 +276,11 @@ fn mid(a: f64, b: f64) -> f64 {
 }
 
 impl<'g> Tracer<'g> {
-    fn new(g: &'g Geometry, brute: bool) -> Self {
+    fn new(g: &'g Geometry, brute: bool, depth: Depth) -> Self {
         Tracer {
             g,
             brute,
+            cut: depth.cut(),
             bufs: Vec::new(),
             path: Vec::new(),
             keys: Vec::new(),
@@ -413,12 +416,15 @@ impl<'g> Tracer<'g> {
                     self.enter(chain(set[0]), &c, p, depth, out);
                 }
                 What::Many => {
+                    // Full depth, so the deepest full path wins; cut after.
+                    let cut = mem::replace(&mut self.cut, usize::MAX);
                     let mut parts: Vec<Vec<Seg>> = Vec::with_capacity(set.len());
                     for &ci in set {
                         let mut part = Vec::new();
                         self.enter(chain(ci), &cands[ci as usize], p, depth, &mut part);
                         parts.push(part);
                     }
+                    self.cut = cut;
                     self.deepest(&parts, out);
                 }
                 What::Mother if bounded => {
@@ -453,6 +459,11 @@ impl<'g> Tracer<'g> {
         let g = self.g;
         let n = self.path.len();
         self.path.extend_from_slice(chain);
+        if self.path.len() >= self.cut {
+            self.emit(out, p.t0, p.t1, p.s0, p.s1, Status::Inside, false);
+            self.path.truncate(n);
+            return;
+        }
         let v = g.placements[*chain.last().unwrap() as usize].volume;
         self.volume(
             v,
@@ -496,7 +507,16 @@ impl<'g> Tracer<'g> {
                 }
             }
             let s = best.expect("MANY parts cover their piece");
-            let key = self.keys[s.key.0..s.key.1].to_vec();
+            let mut key = self.keys[s.key.0..s.key.1].to_vec();
+            // The key: status, path length, path, involved.
+            let path = &key[2..2 + key[1] as usize];
+            if let Some(k) = cut_len(self.g, path, self.cut) {
+                let inside = STATUSES.iter().position(|&s| s == Status::Inside).unwrap();
+                let mut cut = vec![inside as u32, k as u32];
+                cut.extend_from_slice(&path[..k]);
+                cut.push(0);
+                key = cut;
+            }
             self.push(out, x, y, sx, sy, &key);
         }
     }
@@ -912,11 +932,11 @@ fn check_lines(lines: &[Line]) -> Result<(), String> {
 }
 
 /// Trace valid lines, by brute force when `brute`.
-pub(crate) fn trace_lines(g: &Geometry, lines: &[Line], brute: bool) -> Tracing {
+pub(crate) fn trace_lines(g: &Geometry, lines: &[Line], brute: bool, depth: Depth) -> Tracing {
     let parts: Vec<Part> = lines
         .par_chunks(chunk_len(lines.len()))
         .map_init(
-            || (Tracer::new(g, brute), Vec::new()),
+            || (Tracer::new(g, brute, depth), Vec::new()),
             |(tr, segs), chunk| {
                 let mut part = Part::default();
                 for l in chunk {
@@ -967,8 +987,15 @@ impl Geometry {
     /// Trace lines given in the world frame. Results are identical for any number of
     /// threads. Each line needs a finite, ordered range and a unit direction.
     pub fn trace(&self, lines: &[Line]) -> Result<Tracing, String> {
+        self.trace_to(lines, Depth::All)
+    }
+
+    /// [`Geometry::trace`] down to `depth`: each segment's label is the full one at that
+    /// level ([`Label::at_level`]), adjacent segments with the same label merged; levels
+    /// below are not traced.
+    pub fn trace_to(&self, lines: &[Line], depth: Depth) -> Result<Tracing, String> {
         check_lines(lines)?;
-        Ok(trace_lines(self, lines, false))
+        Ok(trace_lines(self, lines, false, depth))
     }
 
     /// Trace one line (for tests and picks).
@@ -978,9 +1005,9 @@ impl Geometry {
 }
 
 /// Brute force, for [`crate::reference::trace`].
-pub(crate) fn trace_brute(g: &Geometry, lines: &[Line]) -> Result<Tracing, String> {
+pub(crate) fn trace_brute(g: &Geometry, lines: &[Line], depth: Depth) -> Result<Tracing, String> {
     check_lines(lines)?;
-    Ok(trace_lines(g, lines, true))
+    Ok(trace_lines(g, lines, true, depth))
 }
 
 /// The point `p` (world frame) in the frame of each level of `label`'s path, then of each

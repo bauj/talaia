@@ -34,7 +34,7 @@ use crate::expr::{self, Tri};
 use crate::geometry::{Contains, Geometry, VolumeKind};
 use crate::intern;
 use crate::octree::{Octree, Params};
-use crate::reference::{Label, MAX_DEPTH, Status};
+use crate::reference::{Depth, Label, MAX_DEPTH, Status, cut_len};
 use crate::surface::Side;
 use crate::transform::Affine;
 use crate::vec3::Vec3;
@@ -384,12 +384,19 @@ impl Geometry {
     /// Locate points given in the world frame. Results are identical for any number of
     /// threads: label ids are numbered by first occurrence in point order.
     pub fn locate(&self, points: &[Vec3]) -> Locations {
+        self.locate_to(points, Depth::All)
+    }
+
+    /// [`Geometry::locate`] down to `depth`: each label is the full one at that level
+    /// ([`Label::at_level`]), levels below are not searched.
+    pub fn locate_to(&self, points: &[Vec3], depth: Depth) -> Locations {
+        let cut = depth.cut();
         let chunks: Vec<intern::Chunk> = points
             .par_chunks(CHUNK)
             .map_init(Scratch::default, |s, chunk| {
                 let mut out = intern::Chunk::default();
                 for &p in chunk {
-                    let l = self.locate_with(p, s);
+                    let l = self.locate_with(p, s, cut);
                     encode(&l, &mut s.key);
                     out.push(&s.key);
                 }
@@ -403,24 +410,25 @@ impl Geometry {
 
     /// Locate one point, on the calling thread.
     pub fn locate_point(&self, p: Vec3) -> Label {
-        self.locate_with(p, &mut Scratch::default())
+        self.locate_with(p, &mut Scratch::default(), usize::MAX)
     }
 
-    fn locate_with(&self, p: Vec3, s: &mut Scratch) -> Label {
+    fn locate_with(&self, p: Vec3, s: &mut Scratch, cut: usize) -> Label {
         let mut path = Vec::new();
         match self.volumes[self.world as usize].kind {
             VolumeKind::Solid { solid, .. } => match self.contains(solid, p) {
                 Contains::Outside => label(Status::Outside, path, vec![]),
                 Contains::Surface => label(Status::OnSurface, path, vec![]),
                 Contains::Unsupported => label(Status::Unsupported, path, vec![]),
-                Contains::Inside => self.descend(self.world, p, 0, &mut path, true, s),
+                Contains::Inside => self.descend(self.world, p, 0, &mut path, true, cut, s),
             },
-            VolumeKind::Assembly => self.descend(self.world, p, 0, &mut path, false, s),
+            VolumeKind::Assembly => self.descend(self.world, p, 0, &mut path, false, cut, s),
         }
     }
 
     /// `q` is in volume `v` (in its frame) at the end of `path`, as in
     /// [`crate::reference`].
+    #[allow(clippy::too_many_arguments)]
     fn descend(
         &self,
         v: u32,
@@ -428,6 +436,7 @@ impl Geometry {
         depth: usize,
         path: &mut Vec<u32>,
         bounded: bool,
+        cut: usize,
         s: &mut Scratch,
     ) -> Label {
         if depth > MAX_DEPTH {
@@ -486,9 +495,9 @@ impl Geometry {
                 .collect();
             label(Status::Overlap, path.clone(), inv)
         } else if let Some(&(i, ql)) = f.only.first() {
-            self.enter(lvl.chain(&lvl.entries[i as usize]), ql, depth, path, s)
+            self.enter(lvl.chain(&lvl.entries[i as usize]), ql, depth, path, cut, s)
         } else if !f.many.is_empty() {
-            // The deepest path wins, the first defined on a tie.
+            // The deepest full path wins, the first defined on a tie; then it is cut.
             let mut best: Option<Label> = None;
             for &(i, ql) in &f.many {
                 let l = self.enter(
@@ -496,13 +505,18 @@ impl Geometry {
                     ql,
                     depth,
                     &mut path.clone(),
+                    usize::MAX,
                     s,
                 );
                 if best.as_ref().is_none_or(|b| l.path.len() > b.path.len()) {
                     best = Some(l);
                 }
             }
-            best.unwrap()
+            let best = best.unwrap();
+            match cut_len(self, &best.path, cut) {
+                None => best,
+                Some(k) => label(Status::Inside, best.path[..k].to_vec(), vec![]),
+            }
         } else if !f.unsupported.is_empty() {
             label(Status::Unsupported, path.clone(), chains(&f.unsupported))
         } else if !f.surface.is_empty() {
@@ -522,11 +536,15 @@ impl Geometry {
         q: Vec3,
         depth: usize,
         path: &mut Vec<u32>,
+        cut: usize,
         s: &mut Scratch,
     ) -> Label {
         path.extend_from_slice(chain);
+        if path.len() >= cut {
+            return label(Status::Inside, path.clone(), vec![]);
+        }
         let v = self.placements[*chain.last().unwrap() as usize].volume;
-        self.descend(v, q, depth + chain.len(), path, true, s)
+        self.descend(v, q, depth + chain.len(), path, true, cut, s)
     }
 }
 

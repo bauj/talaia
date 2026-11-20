@@ -7,7 +7,7 @@
 
 use crate::bbox::Aabb;
 use crate::geometry::{Geometry, VolumeKind};
-use crate::reference::{Label, Status};
+use crate::reference::{Depth, Label, Status};
 use crate::trace::{Line, Tracing};
 use crate::vec3::{Vec3, add, cross, dot, norm, scale, sub};
 
@@ -191,13 +191,18 @@ impl Geometry {
     /// Trace the rows of a slice ([`Slice::rows`]); [`Slice::pixels`] samples the
     /// result. An error if the slice is empty or not finite.
     pub fn slice(&self, slice: &Slice) -> Result<Tracing, String> {
+        self.slice_to(slice, Depth::All)
+    }
+
+    /// [`Geometry::slice`] down to `depth` ([`Geometry::trace_to`]).
+    pub fn slice_to(&self, slice: &Slice, depth: Depth) -> Result<Tracing, String> {
         if slice.nx == 0 || !(slice.width > 0.0 && slice.height > 0.0) {
             return Err(format!(
                 "empty slice: {} px across {} × {} mm",
                 slice.nx, slice.width, slice.height
             ));
         }
-        self.trace(&slice.rows())
+        self.trace_to(&slice.rows(), depth)
     }
 
     /// The box around the geometry, in the world frame: the world solid's box, or for

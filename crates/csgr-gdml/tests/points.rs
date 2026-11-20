@@ -61,6 +61,11 @@ fn points_locate_as_root_find_node() {
             0,
             "{stem}: tracing"
         );
+        assert_eq!(
+            csgr_oracle::check_levels(stem, &g, 2000, 1),
+            0,
+            "{stem}: levels"
+        );
         assert!(notices.is_empty(), "{stem}: {notices:?}");
         let file_names: HashMap<&str, &str> = doc
             .volumes

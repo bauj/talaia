@@ -844,7 +844,14 @@ csgr locate geom.csgr.json 0 0 0             # ROOT, through the exporter (secti
 - **Rules** are the viewer's selection language (section 8.1): `--select RULE`,
   `--hide RULE` and `--ghost RULE` (shells with what they hold showing through).
 - `--level n` stops at a level of the hierarchy (0 is the world's daughters), as ROOT's
-  `SetVisLevel`; `--region x0,y0,z0,x1,y1,z1` frames a slice or render, or bounds a check.
+  `SetVisLevel` (built 2026-11-20 for `locate`, `trace` and `slice`; `Depth::Level`):
+  - a label at level n is the full label cut after n + 1 placements, and further when
+    that would end in an assembly (it holds nothing of its own). The point is then
+    inside the volume the path ends at, and problems below it are not seen;
+  - shorter paths keep their status;
+  - levels below are not searched. Where MANY daughters hold a point, though, each is
+    still followed to full depth, so that the deepest full path wins (rule 4) before
+    the cut. The result is exactly the full label cut (`Label::at_level`); `--region x0,y0,z0,x1,y1,z1` frames a slice or render, or bounds a check.
 - `--volume NAME` opens one logical volume as the geometry, in its own frame, with
   everything it holds. llevant's `--universe` does the same for a universe: much faster
   than hiding everything else.
@@ -896,7 +903,7 @@ ROOT exporter's reader. A `.root` file is refused with the command that exports 
 
 **Built so far** (milestone 3): `info`, `locate`, `trace` and `slice`, with `--threads`,
 `--format`, `--points`/`--lines` from files or stdin, the exit statuses and the JSON
-label above. Until materials carry densities and instances are numbered, `density` and
+label above, and `--level`. Until materials carry densities and instances are numbered, `density` and
 `instance` are `null`; `trace` names the surfaces entered and left (section 6); `slice` takes `--colour
 volume|material|depth`.
 
@@ -1564,8 +1571,13 @@ Visualising it is one of the project's goals.
   For scale, llevant's reference model takes 800 ms for 1,000 rows on one thread.
 - **Surfaces in `trace`** (2026-11-20): each segment end names a primitive solid and its
   face (section 6), in text (`SOLID:FACE`), CSV and JSON.
-- **Not done yet in milestone 3:** `bbox`, `--level` (tracing down to a level),
-  `--volume`, density and instance numbers in labels (`null` in JSON), saved geometries
+- **`--level`** (2026-11-20): fast and brute-force `locate_to` and `trace_to` give the
+  full labels and segments cut at the level, on random scenes and on every golden file.
+  On ATLAS's GDML, Alice's GDML and the three originals, 10,000 points and 1,000 chords
+  at every level differ in nothing (`csgr_oracle::check_levels`). An atlas.root y = 1
+  slice (1,200 px, 12 threads) takes 6 ms at level 0, 81 ms at level 2 and 92 ms in
+  full: the deep parts of ATLAS are few and small.
+- **Not done yet in milestone 3:** `bbox`, `--volume`, density and instance numbers in labels (`null` in JSON), saved geometries
   and the cache.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
