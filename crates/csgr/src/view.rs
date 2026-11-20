@@ -229,6 +229,7 @@ impl Geometry {
             return Err(format!("volume {v} does not exist"));
         }
         self.world = v;
+        self.ids = Default::default();
         if self.search.level_of(v).is_none() {
             // An assembly gets a level only as the world.
             self.search = crate::locate::Search::build(self, crate::locate::GridMode::Auto);

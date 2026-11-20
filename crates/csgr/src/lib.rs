@@ -11,6 +11,7 @@ pub mod bbox;
 pub mod bvh;
 pub mod expr;
 pub mod geometry;
+pub mod instance;
 mod intern;
 pub mod locate;
 pub mod octree;

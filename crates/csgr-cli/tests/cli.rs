@@ -83,7 +83,7 @@ fn locate_gives_labels_in_every_format() {
     assert_eq!(v[0]["point"][0], -540.0);
     assert_eq!(v[1]["volume"], "World");
     assert_eq!(v[1]["path"].as_array().unwrap().len(), 0);
-    assert!(v[1]["density"].is_null());
+    assert_eq!(v[1]["density"], 1e-20);
     let o = csgr(&["locate", &gdml(), "0", "0", "500", "--format", "csv"]);
     let text = String::from_utf8(o.stdout).unwrap();
     assert_eq!(
@@ -361,4 +361,33 @@ fn bbox_frames_what_a_rule_selects() {
     );
     let o = csgr(&["bbox", &gdml(), "--select", "lv ("]);
     assert_eq!(o.status.code(), Some(2));
+}
+
+#[test]
+fn labels_carry_density_and_instance() {
+    // Inside v_none (Vac, 1e-20 g/cm3), then the world's own material.
+    let o = csgr(&[
+        "locate",
+        &gdml(),
+        "-540",
+        "0",
+        "0",
+        "-580",
+        "0",
+        "0",
+        "--format",
+        "json",
+    ]);
+    let v = json(&o);
+    assert_eq!(v[0]["density"], 1e-20);
+    assert_eq!(v[1]["text"], "inside /World");
+    let (a, b) = (v[0]["instance"].as_u64(), v[1]["instance"].as_u64());
+    assert!(a.is_some() && b.is_some() && a != b, "{v}");
+    // Outside: both null.
+    let o = csgr(&["locate", &gdml(), "0", "0", "5000", "--format", "json"]);
+    let v = json(&o);
+    assert!(
+        v[0]["density"].is_null() && v[0]["instance"].is_null(),
+        "{v}"
+    );
 }

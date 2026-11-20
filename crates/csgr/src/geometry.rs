@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use crate::bbox::Aabb;
 use crate::expr::{self, Expr, Tri};
+use crate::instance::Instances;
 use crate::locate::{GridMode, Search};
 use crate::solid::{self, BoolOp, Solid};
 use crate::surface::{Shape, Side};
@@ -73,6 +74,8 @@ pub struct Face {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
     pub name: String,
+    /// g/cm3; `None` when the input does not give it (a NIST name GDML only refers to).
+    pub density: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +94,8 @@ pub struct Geometry {
     pub tolerance: f64,
     /// The levels fast `locate` searches ([`crate::locate`]).
     pub(crate) search: Search,
+    /// Instance ids, numbered on first use.
+    pub(crate) ids: std::sync::OnceLock<Instances>,
 }
 
 /// What a solid's program says about a point.
@@ -129,6 +134,19 @@ impl Geometry {
             Tri::False => Contains::Outside,
             Tri::Unknown => Contains::Surface,
         }
+    }
+
+    /// The instance numbering ([`crate::instance`]), made on first use (milliseconds).
+    pub fn instance_ids(&self) -> &Instances {
+        self.ids.get_or_init(|| Instances::new(self))
+    }
+
+    /// The id of the instance holding a point labelled `l`, for [`Status::Inside`].
+    ///
+    /// [`Status::Inside`]: crate::reference::Status::Inside
+    pub fn instance_of(&self, l: &crate::reference::Label) -> Option<u64> {
+        l.volume(self)?;
+        self.instance_ids().of_path(self, &l.path)
     }
 
     /// The levels fast `locate` searches.
@@ -339,8 +357,16 @@ impl Builder {
         })
     }
 
+    /// Set material `m`'s density (g/cm3).
+    pub fn set_density(&mut self, m: u32, density: Option<f64>) {
+        self.materials[m as usize].density = density;
+    }
+
     pub fn add_material(&mut self, name: impl Into<String>) -> u32 {
-        self.materials.push(Material { name: name.into() });
+        self.materials.push(Material {
+            name: name.into(),
+            density: None,
+        });
         (self.materials.len() - 1) as u32
     }
 
@@ -416,6 +442,7 @@ impl Builder {
             world,
             tolerance: TOLERANCE,
             search: Search::default(),
+            ids: Default::default(),
         };
         g.search = Search::build(&g, GridMode::Auto);
         Ok(g)

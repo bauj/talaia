@@ -912,9 +912,9 @@ ROOT exporter's reader. A `.root` file is refused with the command that exports 
 
 **Built so far** (milestone 3): `info`, `locate`, `trace` and `slice`, with `--threads`,
 `--format`, `--points`/`--lines` from files or stdin, the exit statuses and the JSON
-label above, `--level`, `--volume`, and `bbox --select RULE` (`--all` lists every
-instance). Until materials carry densities and instances are numbered, `density` and
-`instance` are `null`; `trace` names the surfaces entered and left (section 6); `slice` takes `--colour
+label above, `--level`, `--volume`, `bbox --select RULE` (`--all` lists every
+instance), and density and instance ids in labels. Until materials carry densities and instances are numbered, `density` and
+`instance` were `null` (until 2026-11-20); `trace` names the surfaces entered and left (section 6); `slice` takes `--colour
 volume|material|depth`.
 
 Not taken from llevant: lattices. Fields and tallies (`--field`, `--tally`) are not taken
@@ -1612,8 +1612,15 @@ Visualising it is one of the project's goals.
     placed; that is left for later.
   - Pruned walks select exactly what full walks do, on every rule combination of the
     tests.
-- **Not done yet in milestone 3:** density and instance numbers in labels (`null` in JSON), saved geometries
-  and the cache.
+- **Density and instance ids in labels** (2026-11-20):
+  - Materials carry their density, `None` for a name the GDML file only refers to (a
+    NIST material). Composition is not flattened yet (section 4).
+  - Instance ids follow llevant's `instance.rs` (`csgr::instance`). A volume's
+    instances are `base(v) .. base(v + 1)`, one block per site. A site is a (mother,
+    placement) pair, because division cells share their daughters.
+  - Ids are made on first use: dense, and they round-trip with paths (random scenes,
+    division cells).
+- **Not done yet in milestone 3:** saved geometries and the cache.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.

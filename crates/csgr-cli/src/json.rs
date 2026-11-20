@@ -17,8 +17,9 @@ fn step(g: &Geometry, p: u32) -> Value {
 }
 
 /// Where a point (or a segment) is: `status`, `path` (placements from the world down),
-/// `volume` and `material` holding it (inside only), `density` and `instance` (not
-/// known yet: `null`), `involved` (for overlaps, on-surface and unsupported points: the
+/// `volume` and `material` holding it (inside only), `density` (g/cm3, null when the
+/// input does not give it) and `instance` (its id, [`csgr::instance`]), all inside
+/// only (else `null`); `involved` (for overlaps, on-surface and unsupported points: the
 /// chains of placements from the end of `path` to each daughter involved), and `text`
 /// (as text output prints it).
 pub(crate) fn label(g: &Geometry, l: &Label) -> Value {
@@ -27,8 +28,8 @@ pub(crate) fn label(g: &Geometry, l: &Label) -> Value {
         "path": l.path.iter().map(|&p| step(g, p)).collect::<Vec<_>>(),
         "volume": l.volume(g).map(|v| &g.volumes[v as usize].name),
         "material": g.material_of(l).map(|m| &g.materials[m as usize].name),
-        "density": Value::Null,
-        "instance": Value::Null,
+        "density": g.material_of(l).and_then(|m| g.materials[m as usize].density),
+        "instance": g.instance_of(l),
         "involved": l
             .involved
             .iter()

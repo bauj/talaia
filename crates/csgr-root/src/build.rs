@@ -365,7 +365,11 @@ pub fn build(doc: &Document) -> Result<(Geometry, Vec<BuildNotice>), String> {
     let materials: Vec<u32> = doc
         .materials
         .iter()
-        .map(|m| b.add_material(&m.name))
+        .map(|m| {
+            let id = b.add_material(&m.name);
+            b.set_density(id, Some(m.density));
+            id
+        })
         .collect();
     for v in &doc.volumes {
         let kind = match v.shape {

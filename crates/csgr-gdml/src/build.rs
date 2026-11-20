@@ -35,11 +35,20 @@ pub fn build<'a>(doc: &'a Document) -> Result<(Geometry, Vec<BuildNotice>), Stri
             });
         }
     }
+    // Densities of the materials the file defines (a NIST name it only refers to has
+    // none).
+    let density: HashMap<&str, f64> = doc
+        .materials
+        .iter()
+        .map(|m| (m.name.as_str(), m.density))
+        .collect();
     let mut materials: HashMap<&str, u32> = HashMap::new();
     let mut material = |b: &mut Builder, name: &'a str| -> u32 {
-        *materials
-            .entry(name)
-            .or_insert_with(|| b.add_material(name))
+        *materials.entry(name).or_insert_with(|| {
+            let m = b.add_material(name);
+            b.set_density(m, density.get(name).copied());
+            m
+        })
     };
     for v in &doc.volumes {
         let kind = match &v.kind {
