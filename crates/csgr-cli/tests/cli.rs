@@ -24,6 +24,8 @@ fn root() -> String {
 fn csgr(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_csgr"))
         .args(args)
+        // A cache of the tests' own, never the user's.
+        .env("CSGR_CACHE_DIR", scratch("cache"))
         .output()
         .expect("run csgr")
 }
@@ -92,6 +94,7 @@ fn locate_gives_labels_in_every_format() {
     );
     // Points from stdin, one per line, with comments.
     let mut child = Command::new(env!("CARGO_BIN_EXE_csgr"))
+        .env("CSGR_CACHE_DIR", scratch("cache"))
         .args(["locate", &gdml(), "--points", "-"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -390,4 +393,36 @@ fn labels_carry_density_and_instance() {
         v[0]["density"].is_null() && v[0]["instance"].is_null(),
         "{v}"
     );
+}
+
+#[test]
+fn a_second_run_reads_the_geometry_back_from_the_cache() {
+    let dir = scratch("cache-hit");
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = || {
+        let o = Command::new(env!("CARGO_BIN_EXE_csgr"))
+            .args(["info", &root(), "--format", "json"])
+            .env("CSGR_CACHE_DIR", &dir)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(0));
+        json(&o)
+    };
+    let (first, second) = (run(), run());
+    assert_eq!(
+        (first["cached"].as_bool(), second["cached"].as_bool()),
+        (Some(false), Some(true))
+    );
+    // The same answers either way.
+    for k in ["instances", "depth", "placements", "box", "notices"] {
+        assert_eq!(first[k], second[k], "{k}");
+    }
+    // Off: built every time.
+    let o = Command::new(env!("CARGO_BIN_EXE_csgr"))
+        .args(["info", &root(), "--format", "json"])
+        .env("CSGR_CACHE_DIR", &dir)
+        .env("CSGR_CACHE", "off")
+        .output()
+        .unwrap();
+    assert_eq!(json(&o)["cached"], false);
 }

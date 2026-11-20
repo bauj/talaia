@@ -22,3 +22,8 @@ pub fn read_file(path: &std::path::Path) -> Result<Document, String> {
 pub fn read_str(text: &str) -> Result<Document, String> {
     serde_json::from_str(text).map_err(|e| e.to_string())
 }
+
+/// Digest of this build of the reader: its source, version and dependency versions
+/// (`build.rs`). Caches of built geometries put it in their keys, beside
+/// [`csgr::saved::ENGINE_HASH`], so that a changed reader never takes an old entry.
+pub const READER_HASH: &str = env!("CSGR_SOURCE_HASH");

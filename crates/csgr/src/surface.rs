@@ -18,7 +18,7 @@ pub enum Side {
 /// `f(p) = (p-o)ᵀ A (p-o) + b·(p-o) + c` with symmetric `A` stored as
 /// `[xx, yy, zz, xy, yz, zx]`. Keeping a local origin `o` (the centre or apex
 /// of the surface as written) avoids cancellation far from the global origin.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Quadric {
     pub origin: Vec3,
     pub a: [f64; 6],
@@ -132,7 +132,7 @@ impl Quadric {
 
 /// A one-sheet cone: the quadric's negative side, restricted to the nappe on
 /// the `axis` side of `apex`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Cone {
     pub q: Quadric,
     pub apex: Vec3,
@@ -142,7 +142,7 @@ pub struct Cone {
 
 /// `(w/b)² + ((ρ - a)/c)² - 1` in a local frame where the torus axis is
 /// coordinate `axis` and its centre is the origin.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Torus {
     pub frame: Affine,
     pub axis: u8,
@@ -167,7 +167,7 @@ impl Torus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Shape {
     /// `n·p - d` with unit `n`.
     Plane {

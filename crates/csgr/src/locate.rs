@@ -63,7 +63,7 @@ const GRID_WORDS_PER_CELL: usize = 1024;
 const GRID_MAX_WORDS: usize = 1 << 24;
 
 /// A daughter of a level: a solid reached through a chain of placements.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Entry {
     /// Its chain in [`Level::chains`].
     start: u32,
@@ -74,7 +74,7 @@ pub(crate) struct Entry {
 }
 
 /// The daughters of a volume, assemblies opened, and their search structure.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Level {
     pub(crate) entries: Vec<Entry>,
     chains: Vec<u32>,
@@ -83,6 +83,8 @@ pub struct Level {
     pub(crate) always: Vec<u32>,
     /// Each entry's box in the volume's frame.
     pub(crate) boxes: Vec<Aabb>,
+    /// Saved after the rest, in pieces ([`crate::saved`]).
+    #[serde(skip)]
     pub(crate) grid: Option<Octree>,
     /// The longest chain of assemblies below the volume; more than [`MAX_DEPTH`] for a
     /// cycle of assemblies. Brute force gives up at the same depths.
@@ -288,9 +290,9 @@ fn flatten(
 }
 
 /// The levels of a geometry.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Search {
-    levels: Vec<Level>,
+    pub(crate) levels: Vec<Level>,
     /// Index in `levels` per volume; [`NONE`] for assemblies other than the world.
     of_volume: Vec<u32>,
 }

@@ -42,6 +42,7 @@ impl InfoArgs {
                 "reader": l.reader,
                 "read_s": l.read_s,
                 "build_s": l.build_s,
+                "cached": l.cached,
                 "world": world.name,
                 "world_is_assembly": assembly_world,
                 "volumes": g.volumes.len(),
@@ -61,7 +62,14 @@ impl InfoArgs {
             return Ok(0);
         }
         println!("input       {} ({} reader)", self.input.display(), l.reader);
-        println!("read        {:.3} s, build {:.3} s", l.read_s, l.build_s);
+        if l.cached {
+            println!(
+                "read        {:.3} s, read back from the cache {:.3} s",
+                l.read_s, l.build_s
+            );
+        } else {
+            println!("read        {:.3} s, build {:.3} s", l.read_s, l.build_s);
+        }
         println!(
             "world       {}{}",
             world.name,

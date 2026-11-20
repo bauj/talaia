@@ -7,7 +7,7 @@
 use crate::transform::Affine;
 use crate::vec3::Vec3;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Aabb {
     pub lo: Vec3,
     pub hi: Vec3,

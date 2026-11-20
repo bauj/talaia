@@ -3,7 +3,7 @@
 use crate::bbox::Aabb;
 use crate::vec3::Vec3;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Node {
     pub bbox: Aabb,
     /// Leaf: first item. Inner: index of the left child (right is `+ 1`).
@@ -12,7 +12,7 @@ pub struct Node {
     pub count: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Bvh {
     pub nodes: Vec<Node>,
     /// Item ids, in leaf order.

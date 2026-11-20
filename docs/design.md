@@ -913,7 +913,8 @@ ROOT exporter's reader. A `.root` file is refused with the command that exports 
 **Built so far** (milestone 3): `info`, `locate`, `trace` and `slice`, with `--threads`,
 `--format`, `--points`/`--lines` from files or stdin, the exit statuses and the JSON
 label above, `--level`, `--volume`, `bbox --select RULE` (`--all` lists every
-instance), and density and instance ids in labels. Until materials carry densities and instances are numbered, `density` and
+instance), density and instance ids in labels, and the cache (section 8.7: `CSGR_CACHE`,
+`CSGR_CACHE_DIR`, `CSGR_CACHE_GB`). Until materials carry densities and instances are numbered, `density` and
 `instance` were `null` (until 2026-11-20); `trace` names the surfaces entered and left (section 6); `slice` takes `--colour
 volume|material|depth`.
 
@@ -1168,6 +1169,38 @@ truncated or foreign entry is refused.
 
 **When:** after the build exists (milestone 3), once a build of ATLAS has been timed.
 llevant measured first too; it kept bitcode after trying bincode and postcard.
+
+**Built 2026-11-20.** Loads were timed first: 0.2–0.7 s with no cache, so the cache saves
+far less than llevant's 24 s. The user chose to build it as designed.
+- The engine has `csgr::saved` (`Geometry::save`, `read`, `from_bytes`), with
+  `ENGINE_HASH` from `build.rs`. The cache is `csgr_scene::Store`.
+- **Reader hashes.** Here the readers are crates of their own, so a fix to one must
+  miss the cache too. `csgr-gdml` and `csgr-root` each carry a `READER_HASH`, made by
+  the same helper (`tools/build/source_hash.rs`), and the key holds the reader's name
+  and hash beside `ENGINE_HASH`.
+- **Notices.** An entry holds the reader's notices, as a section before the saved
+  geometry, so a cached load still reports them.
+- Building the octrees in the background, and rebuilding against `last/`, wait for the
+  viewer and for editing; `last/` is already kept.
+- **Checks.**
+  - Random scenes with octrees everywhere, every golden file, ATLAS's GDML and the three
+    originals answer 0 points or lines differently once read back.
+  - Saving again gives the same bytes.
+  - Cut, foreign or longer bytes are refused.
+  - Store tests cover hits, misses, garbage entries and the budget; a CLI test covers a
+    second run.
+- **Timings** (`csgr info`, wall time, first run then cached runs, peak memory):
+
+  | Input | Built | From the cache | Entry |
+  |---|---|---|---|
+  | geomAtlas.gdml | 0.89 s, 284 MB | 0.10 s, 124 MB | 37 MB |
+  | geomAlice.gdml | 0.71 s, 198 MB | 0.07 s, 95 MB | 26 MB |
+  | atlas.root export | 0.42 s, 163 MB | 0.09 s, 115 MB | 37 MB |
+  | d0.root export | 0.28 s, 151 MB | 0.07 s, 94 MB | 26 MB |
+  | alice2.root export | 0.51 s, 134 MB | 0.06 s, 87 MB | 26 MB |
+
+  Writing an entry takes 0.04–0.07 s on the first run. Decoding takes 33–43 ms; reading
+  and hashing the input, 8–22 ms.
 
 ## 9. What is taken from llevant
 
@@ -1620,7 +1653,10 @@ Visualising it is one of the project's goals.
     placement) pair, because division cells share their daughters.
   - Ids are made on first use: dense, and they round-trip with paths (random scenes,
     division cells).
-- **Not done yet in milestone 3:** saved geometries and the cache.
+- **Saved geometries and the cache** (2026-11-20): section 8.7, "Built". ATLAS's GDML
+  reopens in 0.10 s instead of 0.89 s.
+- **Milestone 3 is done.** What is left of it is for the viewer: octrees built in the
+  background, and the timings of a 3D view.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.

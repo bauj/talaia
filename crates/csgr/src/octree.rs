@@ -22,8 +22,8 @@ use crate::vec3::Vec3;
 /// `Node::len` of an inner node.
 const INNER: u32 = u32::MAX;
 
-#[derive(Clone, Copy, Debug)]
-struct Node {
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Node {
     /// Inner node: index of the first of 8 children (bit `a` of the child number set:
     /// upper half along axis `a`). Leaf: first candidate.
     first: u32,
@@ -31,11 +31,11 @@ struct Node {
     len: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Octree {
     pub root: Aabb,
-    nodes: Vec<Node>,
-    items: Vec<u32>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) items: Vec<u32>,
 }
 
 /// Limits for [`Octree::build`].

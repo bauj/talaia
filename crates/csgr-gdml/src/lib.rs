@@ -23,3 +23,8 @@ pub use model::{
     State, Vertex2, Volume, VolumeKind, ZPlane,
 };
 pub use reader::{ReadError, read_file, read_str};
+
+/// Digest of this build of the reader: its source, version and dependency versions
+/// (`build.rs`). Caches of built geometries put it in their keys, beside
+/// [`csgr::saved::ENGINE_HASH`], so that a changed reader never takes an old entry.
+pub const READER_HASH: &str = env!("CSGR_SOURCE_HASH");

@@ -2,19 +2,8 @@
 //! and how values are written out.
 
 use std::path::Path;
-use std::time::Instant;
 
 use csgr::{Aabb, Geometry};
-
-/// A geometry with what its reader and build had to say.
-pub(crate) struct Loaded {
-    pub(crate) geometry: Geometry,
-    /// `gdml` or `root`.
-    pub(crate) reader: &'static str,
-    pub(crate) notices: Vec<String>,
-    pub(crate) read_s: f64,
-    pub(crate) build_s: f64,
-}
 
 /// How to open the geometry once built: options every command shares.
 pub(crate) struct Open {
@@ -22,33 +11,59 @@ pub(crate) struct Open {
     pub(crate) volume: Option<String>,
 }
 
-/// Read and build `path`: `.gdml` through the GDML reader, `.csgr.json` (the PyROOT
-/// exporter's file) through csgr-root. A `.root` file is refused with the command that
-/// exports it.
+/// A geometry with what its reader and build had to say.
+pub(crate) struct Loaded {
+    pub(crate) geometry: Geometry,
+    /// `gdml` or `root`.
+    pub(crate) reader: &'static str,
+    pub(crate) notices: Vec<String>,
+    /// Read back from the cache of built geometries (design.md, section 8.7).
+    pub(crate) cached: bool,
+    pub(crate) read_s: f64,
+    pub(crate) build_s: f64,
+}
+
+/// Read and build `path`, or read it back from the cache (`CSGR_CACHE=off` turns it
+/// off): `.gdml` through the GDML reader, `.csgr.json` (the PyROOT exporter's file)
+/// through csgr-root. A `.root` file is refused with the command that exports it.
 pub(crate) fn load(path: &Path, open: &Open) -> Result<Loaded, String> {
     let name = path.to_string_lossy().to_ascii_lowercase();
-    let t = Instant::now();
-    let (geometry, reader, notices, read_s) = if name.ends_with(".gdml") {
-        let doc = csgr_gdml::read_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let read_s = t.elapsed().as_secs_f64();
-        let (g, built) = csgr_gdml::build(&doc).map_err(|e| format!("{}: {e}", path.display()))?;
-        let notices: Vec<String> = doc
-            .notices
-            .iter()
-            .map(|n| n.message.clone())
-            .chain(built.into_iter().map(|n| n.message))
-            .collect();
-        (g, "gdml", notices, read_s)
+    let text = |bytes: &[u8]| -> Result<String, String> {
+        String::from_utf8(bytes.to_vec()).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let store = csgr_scene::Store::from_env();
+    let (loaded, reader) = if name.ends_with(".gdml") {
+        let key = format!("gdml {}", csgr_gdml::READER_HASH);
+        let l = store.load(path, &key, |bytes| {
+            let doc = csgr_gdml::read_str(&text(bytes)?)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let (g, built) =
+                csgr_gdml::build(&doc).map_err(|e| format!("{}: {e}", path.display()))?;
+            let notices = doc
+                .notices
+                .iter()
+                .map(|n| n.message.clone())
+                .chain(built.into_iter().map(|n| n.message))
+                .collect();
+            Ok(csgr_scene::store::Built {
+                geometry: g,
+                notices,
+            })
+        })?;
+        (l, "gdml")
     } else if name.ends_with(".json") {
-        let doc = csgr_root::read_file(path)?;
-        let read_s = t.elapsed().as_secs_f64();
-        let (g, built) = csgr_root::build(&doc).map_err(|e| format!("{}: {e}", path.display()))?;
-        (
-            g,
-            "root",
-            built.into_iter().map(|n| n.message).collect(),
-            read_s,
-        )
+        let key = format!("root {}", csgr_root::READER_HASH);
+        let l = store.load(path, &key, |bytes| {
+            let doc = csgr_root::read_str(&text(bytes)?)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let (g, built) =
+                csgr_root::build(&doc).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(csgr_scene::store::Built {
+                geometry: g,
+                notices: built.into_iter().map(|n| n.message).collect(),
+            })
+        })?;
+        (l, "root")
     } else if name.ends_with(".root") {
         return Err(format!(
             "{}: export it first with ROOT: python3 tools/root-export/export.py {} \
@@ -62,6 +77,14 @@ pub(crate) fn load(path: &Path, open: &Open) -> Result<Loaded, String> {
             path.display()
         ));
     };
+    let csgr_scene::store::Loaded {
+        geometry,
+        notices,
+        cached,
+        read_s,
+        build_s,
+        store_s,
+    } = loaded;
     let mut geometry = geometry;
     if let Some(name) = &open.volume {
         let found = geometry.volumes_named(name);
@@ -77,13 +100,19 @@ pub(crate) fn load(path: &Path, open: &Open) -> Result<Loaded, String> {
         }
         geometry.open_volume(v)?;
     }
-    let build_s = t.elapsed().as_secs_f64() - read_s;
     eprintln!(
-        "loaded {} ({} volumes, {} placements) in {:.2} s",
+        "loaded {} ({} volumes, {} placements) in {:.2} s{}",
         path.display(),
         geometry.volumes.len(),
         geometry.placements.len(),
-        read_s + build_s
+        read_s + build_s,
+        if cached {
+            " from the cache".to_string()
+        } else if store_s > 0.0 {
+            format!(", then cached in {store_s:.2} s")
+        } else {
+            String::new()
+        }
     );
     if open.volume.is_some() {
         eprintln!(
@@ -103,6 +132,7 @@ pub(crate) fn load(path: &Path, open: &Open) -> Result<Loaded, String> {
         geometry,
         reader,
         notices,
+        cached,
         read_s,
         build_s,
     })

@@ -21,7 +21,7 @@ use crate::vec3::Vec3;
 pub const TOLERANCE: f64 = 1e-7;
 
 /// A lowered solid.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SolidInfo {
     pub name: String,
     /// Its program in [`Geometry::code`]; empty when unsupported.
@@ -32,7 +32,7 @@ pub struct SolidInfo {
     pub unsupported: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum VolumeKind {
     /// A solid (index in [`Geometry::solids`]) filled with a material (index in
     /// [`Geometry::materials`]).
@@ -41,7 +41,7 @@ pub enum VolumeKind {
     Assembly,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Volume {
     pub name: String,
     pub kind: VolumeKind,
@@ -50,7 +50,7 @@ pub struct Volume {
     pub placements: Range<u32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Placement {
     pub name: String,
     pub copy_number: i64,
@@ -65,20 +65,20 @@ pub struct Placement {
 /// Where a shape comes from: the `face`-th surface the lowering of solid `solid` made
 /// (design.md, section 5). A shape moved into a boolean or a transformed solid keeps
 /// its origin, so a surface names the primitive solid it bounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Face {
     pub solid: u32,
     pub face: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Material {
     pub name: String,
     /// g/cm3; `None` when the input does not give it (a NIST name GDML only refers to).
     pub density: Option<f64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Geometry {
     pub shapes: Vec<Shape>,
     /// The origin of each shape, by shape index.
@@ -94,7 +94,8 @@ pub struct Geometry {
     pub tolerance: f64,
     /// The levels fast `locate` searches ([`crate::locate`]).
     pub(crate) search: Search,
-    /// Instance ids, numbered on first use.
+    /// Instance ids, numbered on first use (not saved).
+    #[serde(skip)]
     pub(crate) ids: std::sync::OnceLock<Instances>,
 }
 

@@ -575,6 +575,40 @@ pub fn check_levels(what: &str, g: &Geometry, n: usize, seed: u64) -> usize {
     bad
 }
 
+/// Saved geometries (design.md, section 8.7): `g` saved and read back answers `n`
+/// random points and `n / 10` chords (seeded) exactly as `g`. Returns the number that
+/// differ, or panics if it does not read back.
+pub fn check_saved(what: &str, g: &Geometry, n: usize, seed: u64) -> usize {
+    use csgr::trace::Line;
+    let mut bytes = Vec::new();
+    g.save(&mut bytes).unwrap();
+    let t0 = Instant::now();
+    let back = Geometry::from_bytes(&bytes).unwrap();
+    let t_read = t0.elapsed().as_secs_f64();
+    let bb = world_box(g);
+    let mut r = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+    let mut f = || {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        (r >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut pick = || [0, 1, 2].map(|i| bb.lo[i] + f() * (bb.hi[i] - bb.lo[i]));
+    let pts: Vec<Vec3> = (0..n).map(|_| pick()).collect();
+    let lines: Vec<Line> = (0..n / 10).map(|_| Line::between(pick(), pick())).collect();
+    let (a, b) = (g.locate(&pts), back.locate(&pts));
+    let mut bad = (0..n).filter(|&i| a.label(i) != b.label(i)).count();
+    let (a, b) = (g.trace(&lines).unwrap(), back.trace(&lines).unwrap());
+    bad += (0..lines.len()).filter(|&i| a.line(i) != b.line(i)).count();
+    println!(
+        "{what}: saved {:.1} MB, read back in {:.0} ms; {bad} of {n} points and {} lines differ",
+        bytes.len() as f64 / 1e6,
+        1e3 * t_read,
+        lines.len()
+    );
+    bad
+}
+
 /// The world solid's box, or for an assembly world its daughters' boxes.
 fn world_box(g: &Geometry) -> csgr::Aabb {
     use csgr::geometry::VolumeKind;

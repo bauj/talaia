@@ -12,7 +12,7 @@ use std::fmt;
 use crate::vec3::{Vec3, cross, dot, norm, scale};
 
 /// What a map does to lengths and handedness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     /// Orthonormal, determinant +1: lengths and handedness kept.
     Rigid,
@@ -49,7 +49,7 @@ pub const ORTHO_TOL: f64 = 1e-6;
 /// The inverse of `lin` is kept beside it. For rigid maps and reflections it
 /// is the transpose, so inverting and mapping back stay exact as in llevant;
 /// for general maps it is computed once.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Affine {
     /// Rows: the local axes in parent coordinates (for rigid maps).
     lin: [Vec3; 3],
