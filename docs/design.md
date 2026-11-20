@@ -643,27 +643,41 @@ Fast path versus brute force (llevant's contract, kept):
   - llevant's growing windows from the ray origin are kept.
 - `slice(plane, extent, resolution, depth)`: exact 2D boundaries, coloured by material,
   volume or instance.
-- **`check`**, in two complementary passes, compared on planted faults with TGeoChecker and
+- **`check`**, in two passes, the boxes first and the lines only where the boxes leave
+  something (user decision 2026-11-21), compared on planted faults with TGeoChecker and
   Geant4's `CheckOverlaps`:
-  1. **Exact along lines**, over a set of lines or a grid of lines. Reports every overlap
-     (ONLY–ONLY) and protrusion (daughter ∧ ¬mother, the daughter traced over the whole
-     line) with location, length, depth along the normal, and the placements involved.
-     Lines still sample in 2D, so this pass alone proves nothing between the lines.
-  2. **Proof by boxes.** For each pair of sibling daughters whose boxes intersect, and for
-     each daughter against its mother:
+  1. **Proof by boxes.** For each pair of sibling daughters whose placed boxes intersect
+     (found with a BVH over the daughters' boxes), and for each daughter against its
+     mother:
      - evaluate the program `A ∧ B'` (or `D ∧ ¬M`) on boxes with three-valued logic
        (llevant's `eval_box`), subdividing like an octree;
      - each pair ends **proved empty**, **found** (a box where the program is true, with a
-       point in it), or **undecided** at the resolution limit (reported, with the boxes
-       left).
+       point in it), or **undecided** at the resolution limit (`--min-box`), with the
+       boxes left.
 
-     This goes beyond point sampling in TGeoChecker and Geant4, and is the checker's
-     strongest claim.
+     Proved empty is a proof: `eval_box` is conservative, so nothing is there, at any
+     line spacing. This goes beyond point sampling in TGeoChecker and Geant4, and is the
+     checker's strongest claim.
+  2. **Exact along lines, only in the boxes pass 1 leaves** (found and undecided), as
+     llevant's `volumes_within` traces only inside a list of boxes: the same lattices
+     (`--h`, `--probes`, `--seed`), clipped to the union of those boxes, so the volume
+     estimates stay unbiased and a region gives the same answer as in a whole-volume
+     trace. The lines measure what the boxes found or left (volume ± sigma, depth,
+     reach, a point) and find the problems in undecided boxes. A box found by pass 1
+     that no line meets is still reported, with its point and box, as smaller than the
+     line spacing.
+
+     **Why this order:** pass 1 alone, built first (2026-11-21), traces over every
+     daughter's whole box, 151 M lines on ATLAS at h = 30 mm in 44 s against
+     TGeoChecker's 3 s. An overlap can only be where two daughters' boxes meet, and a
+     protrusion where a daughter's box leaves its mother; boxes proved empty need no
+     lines. The time saved is to be measured on ATLAS (section 13).
   - **Each logical volume is checked once, not once per instance.** Its daughters and
     their transforms are in its own frame, so a problem found there is the same in every
     instance of it. It is reported once, with how many instances it affects. On ATLAS
     that means 9,459 volumes to check, not 29·10⁶ instances.
-  - **Built: pass 1** (2026-11-21, `csgr::check`, `csgr::lattice`; `csgr check`):
+  - **Built: the lines** (2026-11-21, `csgr::check`, `csgr::lattice`; `csgr check`), for
+    now over every daughter's whole box, before the boxes pass that will limit them:
     - Volumes sharing their daughters and their solid (division cells) are checked once
       together; an assembly's daughters are checked in the volume holding it (assemblies
       are opened, as for points); the world assembly's against each other.
@@ -832,8 +846,8 @@ Taken from llevant (its `docs/internals/engine.md`, "Batches and threads", and d
   | `trace` | chunks of lines |
   | 2D slices | chunks of rows: a row is one line; the viewer traces `4 × threads` rows at a time and stops when a newer view is asked for |
   | `first_hits` on the CPU | chunks of rays |
-  | check, pass 1 (lines) | chunks of lines |
-  | check, pass 2 (boxes) | pairs (sibling–sibling, daughter–mother), one pair per task, each pair's subdivision sequential; results sorted by pair |
+  | check, boxes | pairs (sibling–sibling, daughter–mother), one pair per task, each pair's subdivision sequential; results sorted by pair |
+  | check, lines | bands of rows of lattice lines over the boxes left, folded in order |
   | building | solids lowered in parallel; one BVH per logical volume, volumes in parallel; grids and octrees of crowded mothers |
   | readers | not parallel: one file, read in order |
 
@@ -965,16 +979,20 @@ csgr locate geom.csgr.json 0 0 0             # ROOT, through the exporter (secti
   material looks.
 
 **`check`:**
-- `--pass lines|boxes|both` (default `both`). `lines` takes `--h` (spacing in mm),
-  `--probes` and `--seed`, as llevant's lattices of lines in random directions.
-  `boxes` takes `--min-box` (the resolution limit, in mm). *Built (2026-11-21): the
-  lines pass, without `--pass` until the boxes pass exists.*
+- `--pass boxes|lines|both` (default `both`: boxes, then lines inside the boxes left).
+  `boxes` alone proves pairs empty and lists the boxes found and undecided, with no
+  measures; `lines` alone traces every daughter's whole box (the reference the combined
+  check is tested against). `--h` (spacing in mm), `--probes` and `--seed` set the lines,
+  as llevant's lattices in random directions; `--min-box` (mm) the boxes' resolution
+  limit. *Built (2026-11-21): the lines over whole boxes, without `--pass` until the
+  boxes pass exists.*
 - `--select RULE` limits the check to the volumes of the instances it selects;
   `--depth-min` (default 1e-3 mm) hides problems thinner than that; `--many` counts
   protrusions of MANY daughters as problems.
 - Each problem gives its kind (overlap or protrusion), the two placements' paths, its
-  depth along the normal, a point in it, its box, and which pass found it. Pairs the boxes
-  pass leaves undecided are listed with `--undecided`.
+  depth and reach, its volume ± sigma, a point in it, its box, and whether lines met it
+  or only a box found it. Pairs the boxes leave undecided and no line finds anything in
+  are listed with `--undecided`.
 - Exit status 1 when an overlap or protrusion is found. Undecided pairs alone do not set it.
 
 **Inputs.** `.gdml` goes to the GDML reader, and `.csgr.json` (or `.csgr.cbor`) to the
@@ -1458,7 +1476,9 @@ The crate prefix `csgr` is a proposal.
   first visible segments.
 - **GPU against CPU** ray by ray (MANY rule 4 excepted); viewer images against CLI renders.
 - **Checker:** planted faults found by both passes; the box proof never says "proved empty"
-  where an overlap was planted; comparison with TGeoChecker and Geant4 `CheckOverlaps`.
+  where an overlap was planted; the combined check (lines only in the boxes left) finds
+  the same problems with the same volumes as lines over whole boxes, on random scenes;
+  comparison with TGeoChecker and Geant4 `CheckOverlaps`.
 - **Editing:**
   - a draft answers every query exactly as the rebuilt geometry does (points against
     brute force, lines with `traces_agree`), for every kind of edit;
@@ -1864,8 +1884,9 @@ Visualising it is one of the project's goals.
    Time a build of ATLAS; then saved geometries and the cache (section 8.7).
 4. **Checks:** first, tight boxes of placed instances (llevant's `placed_boxes`; done
    2026-11-20, section 7 "Placed boxes"); then
-   overlaps and protrusions along lines; the proof-by-boxes pass; the two
-   thresholds; comparison with TGeoChecker and Geant4 on planted faults. This comes before
+   overlaps and protrusions along lines (done 2026-11-21, over whole boxes); the
+   proof-by-boxes pass, run first, with the lines then only in the boxes it leaves; the
+   two thresholds; comparison with TGeoChecker and Geant4 on planted faults. This comes before
    3D because it is the tool's strongest claim.
 5. **3D:** CPU first hits and shading, then the GPU port (compact state, stackless BVH,
    inlining).
@@ -1895,7 +1916,8 @@ Visualising it is one of the project's goals.
   ROOT geometries. ~~Also choose the default overlap report threshold.~~ *Decided
   2026-11-20: 1e-3 mm.*
 - **`arb8`:** how often do real inputs have twisted or non-convex cross-sections?
-- **Proof by boxes:** what is a sensible resolution limit, and how long does it take on a
+- **Proof by boxes:** what is a sensible resolution limit, how much of ATLAS's line
+  tracing does it remove (section 7, "Why this order"), and how long does it take on a
   detector with 10⁵ placements?
 - **MANY rule 4 on the GPU:** is the approximation acceptable in practice, or are MANY-heavy
   geometries (old GEANT3-era descriptions) common among the target users?
