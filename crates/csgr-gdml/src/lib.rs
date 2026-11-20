@@ -7,6 +7,7 @@
 //! Ported from SHAPER's GDML reader (`ExchangePlugin_GDMLReader`, LGPL-2.1-or-later),
 //! with expressions ([`eval`]) and source spans ([`xml`]) added.
 
+pub mod build;
 pub mod convention;
 pub mod division;
 pub mod eval;
@@ -14,6 +15,7 @@ pub mod model;
 pub mod reader;
 pub mod xml;
 
+pub use build::{BuildNotice, build};
 pub use division::{CellCopy, Expansion};
 pub use model::{
     Axis, BoolOp, Boolean, Component, Composition, Division, Document, Element, ElementKind,

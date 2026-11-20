@@ -314,3 +314,44 @@ fn swapped_convention_is_caught() {
         );
     }
 }
+
+/// The same golden points through the engine: the reader's document built into a
+/// geometry, its solids lowered, and the points located by brute force.
+#[test]
+fn engine_locates_as_root() {
+    use csgr::reference::{Status, locate};
+    for case in cases() {
+        let case = case.as_str();
+        let golden = read_golden(case);
+        let doc = csgr_gdml::read_file(&data_dir().join(format!("{case}.gdml"))).unwrap();
+        let (g, notices) = csgr_gdml::build(&doc).unwrap();
+        assert!(notices.is_empty(), "{case}: {notices:?}");
+        let (mut bad, mut surface) = (0, 0);
+        for (p, want) in &golden.points {
+            let l = locate(&g, *p);
+            let got = match l.status {
+                Status::Inside if l.path.is_empty() => "-".to_string(),
+                Status::Inside => l
+                    .path
+                    .iter()
+                    .map(|&i| g.placements[i as usize].name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                Status::OnSurface => {
+                    surface += 1;
+                    continue;
+                }
+                s => format!("{s:?}"),
+            };
+            if got != *want {
+                bad += 1;
+                eprintln!("{case}: {p:?}: ROOT {want}, engine {got}");
+            }
+        }
+        assert_eq!(bad, 0, "{case}: {bad} points differ from ROOT");
+        assert!(
+            surface * 100 < golden.points.len(),
+            "{case}: {surface} on surfaces"
+        );
+    }
+}

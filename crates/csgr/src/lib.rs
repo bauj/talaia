@@ -10,10 +10,14 @@
 pub mod bbox;
 pub mod bvh;
 pub mod expr;
+pub mod geometry;
+pub mod reference;
+pub mod solid;
 pub mod surface;
 pub mod transform;
 pub mod vec3;
 
 pub use bbox::Aabb;
+pub use geometry::{Builder, Geometry};
 pub use transform::{Affine, Kind, TransformError};
 pub use vec3::Vec3;

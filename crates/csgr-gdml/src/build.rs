@@ -1,0 +1,413 @@
+//! From a [`Document`] to the engine's [`Geometry`]: each solid converted to a
+//! [`csgr::solid::Solid`] and lowered, each placement given its engine transform, each
+//! division expanded into its copies (design.md, sections 3.1 and 4).
+//!
+//! Solids and volumes keep the document's indices. A division cell is a copy of the
+//! division's volume with the cell's solid; it is added after the document's volumes and
+//! shares that volume's daughters.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use csgr::Affine;
+use csgr::geometry::{self, Builder, Geometry};
+use csgr::solid::{self as es, Phi, Solid as ESolid, XSection};
+
+use crate::model::{BoolOp, Document, Shape, VolumeKind};
+
+/// What building found that does not stop it: solids that could not be lowered (each
+/// decides points as unsupported where its box holds them).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildNotice {
+    pub message: String,
+}
+
+/// Build the engine's geometry. Fails only on references the document cannot have, or a
+/// division the reader accepted but cannot expand.
+pub fn build<'a>(doc: &'a Document) -> Result<(Geometry, Vec<BuildNotice>), String> {
+    let mut b = Builder::new();
+    let mut notices = Vec::new();
+    for s in &doc.solids {
+        let id = b.add_solid(&s.name, &convert(&s.shape)?);
+        if let Some(why) = &b.solid(id).unsupported {
+            notices.push(BuildNotice {
+                message: format!("solid {}: {why}", s.name),
+            });
+        }
+    }
+    let mut materials: HashMap<&str, u32> = HashMap::new();
+    let mut material = |b: &mut Builder, name: &'a str| -> u32 {
+        *materials
+            .entry(name)
+            .or_insert_with(|| b.add_material(name))
+    };
+    for v in &doc.volumes {
+        let kind = match &v.kind {
+            VolumeKind::Volume { solid, material: m } => geometry::VolumeKind::Solid {
+                solid: *solid as u32,
+                material: material(&mut b, m),
+            },
+            VolumeKind::Assembly => geometry::VolumeKind::Assembly,
+        };
+        b.add_volume(geometry::Volume {
+            name: v.name.clone(),
+            kind,
+            placements: 0..0,
+        });
+    }
+    // Daughters placed by physvols.
+    let n = doc.volumes.len();
+    let mut ranges: Vec<Option<Range<u32>>> = vec![None; n];
+    for (i, v) in doc.volumes.iter().enumerate() {
+        if !v.divisions.is_empty() {
+            continue;
+        }
+        let mut list = Vec::with_capacity(v.physvols.len());
+        for pv in &v.physvols {
+            let transform = pv
+                .placement
+                .physvol_transform()
+                .map_err(|e| format!("physvol in {}: {e}", v.name))?;
+            list.push(geometry::Placement {
+                name: pv
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| doc.volumes[pv.volume].name.clone()),
+                copy_number: pv.copy_number,
+                volume: pv.volume as u32,
+                transform,
+                many: false,
+            });
+        }
+        ranges[i] = Some(b.add_placements(list));
+    }
+    // Divisions: one cell volume per cell shape, copying the divided volume's material
+    // and daughters (resolved below, as that volume may be divided itself).
+    let mut clones: Vec<(u32, usize)> = Vec::new();
+    for (i, v) in doc.volumes.iter().enumerate() {
+        let Some(d) = v.divisions.first() else {
+            continue;
+        };
+        let VolumeKind::Volume { solid, .. } = &v.kind else {
+            return Err(format!("{}: an assembly cannot be divided", v.name));
+        };
+        let x = d
+            .expand(&doc.solids[*solid].shape)
+            .map_err(|e| format!("division of {}: {e}", v.name))?;
+        let cell = &doc.volumes[d.volume];
+        let VolumeKind::Volume { material: m, .. } = &cell.kind else {
+            return Err(format!(
+                "{}: an assembly cannot be a division cell",
+                cell.name
+            ));
+        };
+        let mat = material(&mut b, m);
+        let mut cells = Vec::with_capacity(x.shapes.len());
+        for (k, shape) in x.shapes.iter().enumerate() {
+            let name = if x.shapes.len() == 1 {
+                format!("{}_cell", cell.name)
+            } else {
+                format!("{}_cell{k}", cell.name)
+            };
+            let sid = b.add_solid(&name, &convert(shape)?);
+            if let Some(why) = &b.solid(sid).unsupported {
+                notices.push(BuildNotice {
+                    message: format!("division cell {name}: {why}"),
+                });
+            }
+            let vid = b.add_volume(geometry::Volume {
+                name: cell.name.clone(),
+                kind: geometry::VolumeKind::Solid {
+                    solid: sid,
+                    material: mat,
+                },
+                placements: 0..0,
+            });
+            clones.push((vid, d.volume));
+            cells.push(vid);
+        }
+        let name = d.name.clone().unwrap_or_else(|| cell.name.clone());
+        let list: Vec<_> = x
+            .copies
+            .iter()
+            .map(|c| geometry::Placement {
+                name: name.clone(),
+                copy_number: c.number,
+                volume: cells[c.shape],
+                transform: c.transform,
+                many: false,
+            })
+            .collect();
+        ranges[i] = Some(b.add_placements(list));
+    }
+    for (i, r) in ranges.iter().enumerate() {
+        b.set_placements(i as u32, r.clone().unwrap_or(0..0));
+    }
+    // A cell of a cell resolves once its source has.
+    let mut resolved = vec![false; clones.len()];
+    loop {
+        let mut progress = false;
+        for (k, &(vid, src)) in clones.iter().enumerate() {
+            if resolved[k] {
+                continue;
+            }
+            let src_clone = clones
+                .iter()
+                .position(|&(v, _)| v as usize == src)
+                .is_some_and(|j| !resolved[j]);
+            if !src_clone {
+                b.set_placements(vid, ranges[src].clone().unwrap_or(0..0));
+                resolved[k] = true;
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    let g = b.build(doc.world as u32)?;
+    Ok((g, notices))
+}
+
+fn phi(start: f64, delta: f64) -> Phi {
+    Phi { start, delta }
+}
+
+/// The engine's description of a shape. Index references (scaled, reflected, booleans)
+/// keep the document's indices.
+pub fn convert(s: &Shape) -> Result<ESolid, String> {
+    Ok(match *s {
+        Shape::Box { x, y, z } => ESolid::Box {
+            dx: x / 2.0,
+            dy: y / 2.0,
+            dz: z / 2.0,
+        },
+        Shape::Tube {
+            rmin,
+            rmax,
+            z,
+            startphi,
+            deltaphi,
+        } => ESolid::Tube {
+            rmin,
+            rmax,
+            dz: z / 2.0,
+            phi: phi(startphi, deltaphi),
+        },
+        Shape::Cone {
+            rmin1,
+            rmax1,
+            rmin2,
+            rmax2,
+            z,
+            startphi,
+            deltaphi,
+        } => ESolid::Cone {
+            rmin1,
+            rmax1,
+            rmin2,
+            rmax2,
+            dz: z / 2.0,
+            phi: phi(startphi, deltaphi),
+        },
+        Shape::CutTube {
+            rmin,
+            rmax,
+            z,
+            startphi,
+            deltaphi,
+            low,
+            high,
+        } => ESolid::CutTube {
+            rmin,
+            rmax,
+            dz: z / 2.0,
+            phi: phi(startphi, deltaphi),
+            low,
+            high,
+        },
+        Shape::Sphere {
+            rmin,
+            rmax,
+            startphi,
+            deltaphi,
+            starttheta,
+            deltatheta,
+        } => ESolid::Sphere {
+            rmin,
+            rmax,
+            phi: phi(startphi, deltaphi),
+            theta_start: starttheta,
+            theta_delta: deltatheta,
+        },
+        Shape::Torus {
+            rmin,
+            rmax,
+            rtor,
+            startphi,
+            deltaphi,
+        } => ESolid::Torus {
+            rmin,
+            rmax,
+            rtor,
+            phi: phi(startphi, deltaphi),
+        },
+        Shape::Eltube { dx, dy, dz } => ESolid::Eltube { dx, dy, dz },
+        Shape::Ellipsoid {
+            ax,
+            by,
+            cz,
+            zcut1,
+            zcut2,
+        } => {
+            // Geant4: an absent cut is 0, and both 0 mean no cut (G4Ellipsoid).
+            let (lo, hi) = (zcut1.unwrap_or(0.0), zcut2.unwrap_or(0.0));
+            let none = lo == 0.0 && hi == 0.0;
+            ESolid::Ellipsoid {
+                ax,
+                by,
+                cz,
+                zlo: (!none).then_some(lo),
+                zhi: (!none).then_some(hi),
+            }
+        }
+        Shape::Trd { x1, x2, y1, y2, z } => {
+            ESolid::trd(x1 / 2.0, x2 / 2.0, y1 / 2.0, y2 / 2.0, z / 2.0)
+        }
+        Shape::Para {
+            x,
+            y,
+            z,
+            alpha,
+            theta,
+            phi,
+        } => ESolid::para(x / 2.0, y / 2.0, z / 2.0, alpha, theta, phi),
+        Shape::Trap {
+            z,
+            theta,
+            phi,
+            y1,
+            x1,
+            x2,
+            alpha1,
+            y2,
+            x3,
+            x4,
+            alpha2,
+        } => ESolid::trap(
+            z / 2.0,
+            theta,
+            phi,
+            y1 / 2.0,
+            x1 / 2.0,
+            x2 / 2.0,
+            alpha1,
+            y2 / 2.0,
+            x3 / 2.0,
+            x4 / 2.0,
+            alpha2,
+        ),
+        Shape::Arb8 { vertices, dz } => ESolid::Arb8 { vertices, dz },
+        Shape::Polycone {
+            startphi,
+            deltaphi,
+            ref planes,
+        } => ESolid::Polycone {
+            phi: phi(startphi, deltaphi),
+            planes: zplanes(planes),
+        },
+        Shape::Polyhedra {
+            startphi,
+            deltaphi,
+            numsides,
+            ref planes,
+        } => ESolid::Polyhedra {
+            phi: phi(startphi, deltaphi),
+            sides: numsides,
+            planes: zplanes(planes),
+        },
+        Shape::Xtru {
+            ref vertices,
+            ref sections,
+        } => ESolid::Xtru {
+            polygon: vertices.iter().map(|v| [v.x, v.y]).collect(),
+            sections: sections
+                .iter()
+                .map(|s| XSection {
+                    z: s.z,
+                    offset: s.offset,
+                    scale: s.scale,
+                })
+                .collect(),
+        },
+        Shape::Orb { r } => ESolid::orb(r),
+        Shape::Hype {
+            rmin,
+            rmax,
+            inst,
+            outst,
+            z,
+        } => ESolid::Hype {
+            rmin,
+            rmax,
+            inst,
+            outst,
+            dz: z / 2.0,
+        },
+        Shape::Paraboloid { rlo, rhi, dz } => ESolid::Paraboloid { rlo, rhi, dz },
+        Shape::Elcone { dx, dy, zmax, zcut } => ESolid::Elcone { dx, dy, zmax, zcut },
+        Shape::GenericPolycone {
+            startphi,
+            deltaphi,
+            ref points,
+        } => ESolid::GenericPolycone {
+            phi: phi(startphi, deltaphi),
+            points: points.iter().map(|p| [p.r, p.z]).collect(),
+        },
+        Shape::Scaled { solid, scale, .. } => {
+            let lin = [
+                [1.0 / scale[0], 0.0, 0.0],
+                [0.0, 1.0 / scale[1], 0.0],
+                [0.0, 0.0, 1.0 / scale[2]],
+            ];
+            ESolid::Transformed {
+                solid: solid as u32,
+                transform: Affine::new(lin, [0.0; 3]).map_err(|e| e.to_string())?,
+            }
+        }
+        Shape::Reflected {
+            solid,
+            ref placement,
+        } => ESolid::Transformed {
+            solid: solid as u32,
+            transform: placement.reflected_transform().map_err(|e| e.to_string())?,
+        },
+        Shape::Boolean(ref bo) => ESolid::Boolean {
+            op: match bo.op {
+                BoolOp::Union => es::BoolOp::Union,
+                BoolOp::Subtraction => es::BoolOp::Subtraction,
+                BoolOp::Intersection => es::BoolOp::Intersection,
+            },
+            a: bo.first as u32,
+            b: bo.second as u32,
+            ta: bo
+                .first_placement
+                .operand_transform()
+                .map_err(|e| e.to_string())?,
+            tb: bo
+                .second_placement
+                .operand_transform()
+                .map_err(|e| e.to_string())?,
+        },
+    })
+}
+
+fn zplanes(p: &[crate::model::ZPlane]) -> Vec<es::ZPlane> {
+    p.iter()
+        .map(|p| es::ZPlane {
+            z: p.z,
+            rmin: p.rmin,
+            rmax: p.rmax,
+        })
+        .collect()
+}
