@@ -1389,6 +1389,25 @@ Visualising it is one of the project's goals.
   - d0.root holds ELA3, the polycone whose z turns back that stops its GDML export: ROOT
     keeps it in the `.root` file; we keep it unsupported, as undefined geometry (its 176
     points). alice2.root's one point is in a self-crossing xtru.
+- **Speed against ROOT** (2026-11-20, `ca08f79`, this machine, release build, one
+  thread). Same 20,000 points per file. ROOT ran as an ACLiC-compiled C++ macro, not
+  PyROOT, timing `TGeoManager::Import` with voxelisation, and `FindNode` after `CdTop`.
+  Our load is reading the `.csgr.json` plus building; our locate is the brute-force
+  `reference::locate`.
+
+  | | load, ROOT | load, ours | locate per point, ROOT | locate per point, ours | memory, ROOT | memory, ours |
+  |---|---|---|---|---|---|---|
+  | atlas.root | 2.1 s | 0.24 s (JSON 0.16 + build 0.08) | 0.87 µs | 3–6.5 µs | 530 MB peak, ~280 MB above bare ROOT's 248 MB | 82 MB, whole process |
+  | d0.root | 0.32 s | 0.19 s | 0.40 µs | 2.2 µs | | |
+  | alice2.root | 0.77 s | 0.12 s | 1.15 µs | 86–130 µs | | |
+
+  - Our load is 1.7–9× faster. Memory was measured on ATLAS only: about a third of
+    what ROOT adds.
+  - Brute-force locate is 2.5–7× slower than ROOT's voxels on ATLAS and D0, and about
+    100× slower on Alice. Alice has mothers with hundreds of daughters, which brute
+    force tests one by one. Fast locate, with a BVH or octree per volume, is milestone 3.
+  - The machine was noisy, hence the ranges. The ~1–2 µs locate in the ATLAS timings
+    above is through the GDML at `4538c29`, a separate run.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.
