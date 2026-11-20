@@ -146,7 +146,8 @@ Then, sharing their lowering with ROOT (section 3.2):
   - an xtru keeps its vertices and sections as written, in file order (Geant4; ROOT
     stores each section at its `zOrder`), clockwise or not; equal section z is a step
     (ROOT reads it, Geant4 refuses it); a self-crossing polygon is a notice, as in ROOT;
-  - a genericPolycone (Geant4 only: ROOT does not read it) must not cross itself;
+  - a genericPolycone (Geant4 only: ROOT does not read it) must not cross itself; it is
+    lowered as z slabs (section 5);
 - `scaledSolid`, `reflectedSolid`;
   - `reflectedSolid` follows Geant4: the solid's point q is at `R·S·q + pos`, the rotation
     not inverted (as for a boolean operand). ROOT calls it obsolete, ignores its units and
@@ -409,8 +410,14 @@ Lowering rules:
   - the pieces' union, ANDed with the φ wedge.
 
   Internal seams between pieces are harmless, because segments are labelled at midpoints.
-  `genericPolycone` (r, z) contours need a decomposition (later; until then it is an
-  unsupported solid). Read ORANGE's `SolidConverter` before writing it.
+- **genericPolycone:** the (r, z) outline is cut into z slabs at its vertices. In a slab,
+  the edges crossing it never cross each other (the outline is simple), so sorted by
+  radius they pair into rings, inner edge then outer edge; each ring is lowered as a
+  polycone section, and the rings' union is ANDed with the φ wedge. ORANGE's
+  `RevolvedPolygon` (convex hull minus its concave pockets, recursively; Tor 1984) uses
+  each edge's surface once and no slab planes; the slabs were kept for being the
+  polycone's method (decided 2026-11-20), the repeated surfaces to be merged by interning
+  (milestone 3).
 - **Cones** are written about the point (0, 0, z0) of each section, so that small slopes
   keep their precision.
 - **xtru:** planar lateral faces; the polygon is split into convex pieces (ear clipping,
@@ -1354,9 +1361,10 @@ Visualising it is one of the project's goals.
     assembly-mirror reading. ATLAS: read 0.08 s, build 0.05 s, the same 8,046 overlap
     points as the GDML reader. The two tessellated solids are exported by their box with
     `--allow-unsupported`.
+- genericPolycone is lowered (z slabs, section 5) and checked against its definition at
+  random points; ROOT cannot read it, so it waits for the Geant4 oracle.
 - Remaining:
-  - the Geant4 oracle (not installed);
-  - lowering genericPolycone;
+  - the Geant4 oracle (Geant4 not installed; postponed by the user);
   - checking ellipsoid cuts against ROOT (no test file has one; we follow `G4Ellipsoid`);
 - Results on the original atlas.root, d0.root and alice2.root (downloaded 2026-11-20 from
   root.cern, as the tutorial macros do, into `~/SHAPER_tests/CSG/root_originals`), 20,000
@@ -1404,7 +1412,7 @@ Visualising it is one of the project's goals.
    - rebuilds with byte identity.
 8. **Later:**
    - the Python module;
-   - genericPolycone (if not done in milestone 2), multiUnion;
+   - multiUnion;
    - residual programs for GEOUNED booleans (octrees are in section 7);
    - volumes, fingerprints;
    - **scores and tallies projected on the geometry** (section 1): per-volume values and

@@ -173,7 +173,8 @@ pub enum Solid {
         zmax: f64,
         zcut: f64,
     },
-    /// The solid of revolution of an (r, z) outline. Not lowered yet.
+    /// The solid of revolution of an (r, z) outline: a simple polygon, either
+    /// orientation, with r ≥ 0.
     GenericPolycone {
         phi: Phi,
         points: Vec<[f64; 2]>,
@@ -592,7 +593,7 @@ pub fn lower(solid: &Solid, out: &mut impl ShapeSink) -> Result<Expr, String> {
                 Expr::neg(s.add(Shape::Quadric(q))),
             ]))
         }
-        Solid::GenericPolycone { .. } => Err("genericPolycone is not lowered yet".into()),
+        Solid::GenericPolycone { phi, ref points } => generic_polycone(&mut s, phi, points),
         Solid::HalfSpace { point, normal } => {
             if !(normal.iter().any(|&c| c != 0.0) && normal.iter().all(|c| c.is_finite())) {
                 return Err("half-space normal must be finite and not zero".into());
@@ -619,7 +620,6 @@ impl<S: ShapeSink> Sink<'_, S> {
         self.out.add(shape)
     }
 
-    /// `lo ≤ x_axis ≤ hi`.
     /// A solid holding nothing: one side of the plane z = 0 and the other.
     fn empty(&mut self) -> Expr {
         let a = self.add(Shape::Plane {
@@ -629,6 +629,7 @@ impl<S: ShapeSink> Sink<'_, S> {
         Expr::And(vec![Expr::pos(a), Expr::neg(a)])
     }
 
+    /// `lo ≤ x_axis ≤ hi`.
     fn slab(&mut self, axis: usize, lo: f64, hi: f64) -> Expr {
         let mut n = [0.0; 3];
         n[axis] = 1.0;
@@ -1119,6 +1120,74 @@ fn xtru<S: ShapeSink>(
 
 /// A conservative box of a solid that is not a [`Solid::Transformed`] or
 /// [`Solid::Boolean`], in its frame.
+/// A genericPolycone, cut into z slabs at its vertices. In a slab, the edges crossing it
+/// do not cross each other (the outline is simple), so taken by radius they pair into
+/// rings, inner then outer; each ring is lowered as a polycone section.
+fn generic_polycone<S: ShapeSink>(
+    s: &mut Sink<S>,
+    phi: Phi,
+    points: &[[f64; 2]],
+) -> Result<Expr, String> {
+    if points.len() < 3 {
+        return Err("genericPolycone with fewer than three points".into());
+    }
+    if !points
+        .iter()
+        .all(|p| p[0] >= 0.0 && p[0].is_finite() && p[1].is_finite())
+    {
+        return Err("genericPolycone needs finite points with r ≥ 0".into());
+    }
+    if area(points) == 0.0 {
+        return Err("genericPolycone outline with no area".into());
+    }
+    if self_crossing(points) {
+        return Err("genericPolycone outline crosses itself".into());
+    }
+    let mut zs: Vec<f64> = points.iter().map(|p| p[1]).collect();
+    zs.sort_by(f64::total_cmp);
+    zs.dedup();
+    let n = points.len();
+    let mut pieces = Vec::new();
+    for w in zs.windows(2) {
+        let (z0, z1) = (w[0], w[1]);
+        // (r at z0, r at z1) of each edge crossing the slab.
+        let mut ends: Vec<(f64, f64)> = Vec::new();
+        for i in 0..n {
+            let (a, b) = (points[i], points[(i + 1) % n]);
+            let (a, b) = if a[1] <= b[1] { (a, b) } else { (b, a) };
+            if !(a[1] <= z0 && z1 <= b[1]) {
+                continue;
+            }
+            let r = |z: f64| {
+                if z == a[1] {
+                    a[0]
+                } else if z == b[1] {
+                    b[0]
+                } else {
+                    a[0] + (b[0] - a[0]) * (z - a[1]) / (b[1] - a[1])
+                }
+            };
+            ends.push((r(z0), r(z1)));
+        }
+        ends.sort_by(|p, q| (p.0 + p.1).total_cmp(&(q.0 + q.1)));
+        if !ends.len().is_multiple_of(2) {
+            return Err(format!(
+                "genericPolycone: odd number of edges between z {z0} and {z1}"
+            ));
+        }
+        for ring in ends.chunks(2) {
+            let (inner, outer) = (ring[0], ring[1]);
+            if outer == (0.0, 0.0) {
+                continue;
+            }
+            let mut e = vec![s.slab(2, z0, z1)];
+            e.extend(s.radial(z0, z1, inner, outer)?);
+            pieces.push(Expr::And(e));
+        }
+    }
+    sections(pieces, s.wedge(phi)?, "genericPolycone")
+}
+
 pub fn bbox(solid: &Solid) -> Aabb {
     let b = |x: f64, y: f64, lo: f64, hi: f64| Aabb {
         lo: [-x, -y, lo],

@@ -208,6 +208,9 @@ fn contains(s: &Solid, p: Vec3) -> bool {
             let zc = zcut.min(zmax);
             z.abs() <= zc && (x / dx).powi(2) + (y / dy).powi(2) <= (zmax - z).powi(2)
         }
+        Solid::GenericPolycone { phi, ref points } => {
+            in_polygon(points, [rho, z]) && in_phi(phi, p)
+        }
         _ => unreachable!(),
     }
 }
@@ -706,6 +709,84 @@ fn polycones_and_polyhedra() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn generic_polycones() {
+    // A C opening outwards (two rings in its middle slabs), touching the axis at the
+    // bottom, with a flat step, a slanted inner wall and a point on the axis at the top.
+    let c = vec![
+        [0.0, -3.0],
+        [3.0, -3.0],
+        [3.0, -2.0],
+        [1.5, -1.0],
+        [1.0, 1.0],
+        [2.5, 1.5],
+        [2.5, 2.0],
+        [3.0, 2.0],
+        [2.0, 3.0],
+        [0.5, 2.5],
+        [0.0, 4.0],
+    ];
+    // A ring away from the axis whose radii cross back and forth: a zigzag inner wall.
+    let ring = vec![
+        [1.0, -2.0],
+        [4.0, -2.0],
+        [3.0, 0.0],
+        [4.0, 2.0],
+        [1.0, 2.0],
+        [2.0, 1.0],
+        [1.0, 0.0],
+        [2.0, -1.0],
+    ];
+    // Two lobes at the same z joined by a thin neck: up to two rings per slab.
+    let lobes = vec![
+        [1.0, 0.0],
+        [5.0, 0.0],
+        [5.0, 3.0],
+        [4.0, 3.0],
+        [4.0, 1.0],
+        [3.0, 1.0],
+        [3.0, 3.0],
+        [2.0, 3.0],
+        [2.0, 1.0],
+        [1.5, 1.0],
+        [1.5, 3.0],
+        [1.0, 3.0],
+    ];
+    for (name, pts) in [("c", c), ("ring", ring), ("lobes", lobes)] {
+        let mut rev = pts.clone();
+        rev.reverse();
+        for (i, ph) in [Phi::FULL, phi(20.0, 90.0), phi(-60.0, 270.0)]
+            .into_iter()
+            .enumerate()
+        {
+            for (dir, points) in [("", &pts), (" reversed", &rev)] {
+                check(
+                    &format!("genericPolycone {name}{dir} {i}"),
+                    &Solid::GenericPolycone {
+                        phi: ph,
+                        points: points.clone(),
+                    },
+                    N,
+                );
+            }
+        }
+    }
+    let bad = |points: Vec<[f64; 2]>| {
+        lower(
+            &Solid::GenericPolycone {
+                phi: Phi::FULL,
+                points,
+            },
+            &mut Vec::new(),
+        )
+        .is_err()
+    };
+    assert!(bad(vec![[0.0, 0.0], [1.0, 0.0]]));
+    assert!(bad(vec![[-1.0, 0.0], [1.0, 0.0], [1.0, 1.0]]));
+    assert!(bad(vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]));
+    assert!(bad(vec![[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0]]));
 }
 
 #[test]
