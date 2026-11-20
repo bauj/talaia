@@ -494,6 +494,100 @@ pub fn check_tracing(what: &str, g: &Geometry, n: usize, seed: u64) -> usize {
     bad + wrong
 }
 
+/// Placed boxes (`csgr bbox`, task #35): `n` random points (seeded) are located, and
+/// each instance a point is in must hold it in its placed box: every placement of its
+/// path, each within its mother's box as `csgr_scene::bounds` clips them, and for an
+/// overlap each daughter involved. Prints the time and returns the number of instances
+/// whose box misses a point of theirs.
+pub fn check_placed(what: &str, g: &Geometry, n: usize, seed: u64) -> usize {
+    use csgr::geometry::VolumeKind;
+    use csgr::{Aabb, Affine};
+    let bb = world_box(g);
+    let mut r = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+    let mut f = || {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        (r >> 11) as f64 / (1u64 << 53) as f64
+    };
+    // Half the points uniform in the world, half aimed at an instance deep down: a random
+    // walk down the daughters, then a point in the box of the volume it ends at.
+    let mut pts: Vec<Vec3> = Vec::with_capacity(n);
+    while pts.len() < n {
+        let mut b = bb;
+        if pts.len() % 2 == 1 {
+            let (mut v, mut t) = (g.world, Affine::IDENTITY);
+            for _ in 0..csgr::reference::MAX_DEPTH {
+                let ds = g.placements_of(v);
+                if ds.is_empty() || f() < 0.15 {
+                    break;
+                }
+                let pl = &ds[((f() * ds.len() as f64) as usize).min(ds.len() - 1)];
+                t = pl.transform.compose(&t);
+                v = pl.volume;
+            }
+            b = g.volume_box(v).transformed(&t.inverse());
+        }
+        if b.is_finite() {
+            pts.push([0, 1, 2].map(|i| b.lo[i] + f() * (b.hi[i] - b.lo[i])));
+        }
+    }
+    let loc = g.locate(&pts);
+    let t0 = Instant::now();
+    let (mut bad, mut checked) = (0, 0);
+    // The box of `v` placed with `t` within `clip`, and the clip of its daughters.
+    let place = |v: u32, t: &Affine, clip: &Aabb| {
+        let b = g.placed_volume_box(v, t, clip);
+        let below = match g.volumes[v as usize].kind {
+            VolumeKind::Solid { .. } => b.global,
+            VolumeKind::Assembly => *clip,
+        };
+        (b.global, below)
+    };
+    for (i, &p) in pts.iter().enumerate() {
+        let label = loc.label(i);
+        if !matches!(label.status, Status::Inside | Status::Overlap) {
+            continue;
+        }
+        let mut miss = |chain: &[u32], start: (Affine, Aabb)| {
+            let (mut t, mut clip) = start;
+            for &id in chain {
+                let pl = &g.placements[id as usize];
+                t = pl.transform.compose(&t);
+                let (b, below) = place(pl.volume, &t, &clip);
+                checked += 1;
+                if !b.contains(p) {
+                    bad += 1;
+                    if bad <= 3 {
+                        println!(
+                            "  {p:?} in {} but outside its placed box {b:?}",
+                            g.path_text(chain)
+                        );
+                    }
+                    return None;
+                }
+                clip = below;
+            }
+            Some((t, clip))
+        };
+        let (_, world) = place(g.world, &Affine::IDENTITY, &Aabb::INFINITE);
+        let Some(end) = miss(&label.path, (Affine::IDENTITY, world)) else {
+            continue;
+        };
+        if label.status == Status::Overlap {
+            for chain in &label.involved {
+                miss(chain, end);
+            }
+        }
+    }
+    println!(
+        "{what}: placed boxes: {checked} instances of {n} points checked in {:.2} s, {bad} \
+         miss a point of theirs",
+        t0.elapsed().as_secs_f64()
+    );
+    bad
+}
+
 /// `--level`: at every level of `g`, fast `locate_to` and `trace_to` on `n` random
 /// points and chords (seeded) against the full labels and segments cut there
 /// ([`Label::at_level`]). Prints the time per level and returns the number of points

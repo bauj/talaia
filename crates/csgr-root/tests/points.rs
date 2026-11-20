@@ -42,6 +42,11 @@ fn exported_geometries_locate_as_root_find_node() {
             "{stem}: levels"
         );
         assert_eq!(
+            csgr_oracle::check_placed(stem, &g, 2000, 1),
+            0,
+            "{stem}: placed boxes"
+        );
+        assert_eq!(
             csgr_oracle::check_saved(stem, &g, 2000, 1),
             0,
             "{stem}: saved"

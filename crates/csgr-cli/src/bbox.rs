@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use csgr::Aabb;
 use csgr_scene::Rule;
-use csgr_scene::bounds::{for_each_instance, instance_box, union_box};
+use csgr_scene::bounds::{for_each_placed, union_box};
 use serde_json::{Value, json};
 
 use crate::args::Format;
@@ -53,13 +53,15 @@ impl BboxArgs {
         let keep = self.all || self.format != Format::Text;
         let (mut boxes, mut union, mut count) = (Vec::new(), Aabb::EMPTY, 0usize);
         let mut volumes = std::collections::BTreeSet::new();
-        for_each_instance(g, &m, |path, v, to_local| {
-            let b = instance_box(g, v, to_local);
+        let mut loose = 0usize;
+        for_each_placed(g, &m, |path, v, _, placed| {
+            let b = placed.global;
             union = union.union(&b);
             count += 1;
+            loose += usize::from(!placed.exact);
             volumes.insert(v);
             if keep {
-                boxes.push((path.to_vec(), v, b));
+                boxes.push((path.to_vec(), v, b, placed.exact));
             }
         });
         eprintln!(
@@ -80,19 +82,25 @@ impl BboxArgs {
                 println!("centre   {:.3?}", u.center());
                 println!("region   --region={}", region_arg(&u));
                 println!(
-                    "         {count} instances of {} volumes; conservative (padded \
-                     outward, and larger than the instance under a rotation)",
+                    "         {count} instances of {} volumes; each bounded where it is \
+                     placed, within its mother, padded outward",
                     volumes.len()
                 );
-                for (p, _, b) in &boxes {
+                if loose > 0 {
+                    println!(
+                        "         {loose} of them only by their solid's own box \
+                         (unsupported solids)"
+                    );
+                }
+                for (p, _, b, _) in &boxes {
                     println!("{}  {:.3?} .. {:.3?}", g.path_text(p), b.lo, b.hi);
                 }
             }
             Format::Csv => {
-                println!("path,volume,x0,y0,z0,x1,y1,z1");
-                let row = |p: &str, v: &str, b: &Aabb| {
+                println!("path,volume,x0,y0,z0,x1,y1,z1,exact");
+                let row = |p: &str, v: &str, b: &Aabb, exact: bool| {
                     println!(
-                        "{},{},{},{},{},{},{},{}",
+                        "{},{},{},{},{},{},{},{},{exact}",
                         csv_field(p),
                         csv_field(v),
                         b.lo[0],
@@ -103,11 +111,11 @@ impl BboxArgs {
                         b.hi[2]
                     )
                 };
-                for (p, v, b) in &boxes {
-                    row(&g.path_text(p), &g.volumes[*v as usize].name, b);
+                for (p, v, b, exact) in &boxes {
+                    row(&g.path_text(p), &g.volumes[*v as usize].name, b, *exact);
                 }
                 if let Some(u) = union {
-                    row("all", "", &u);
+                    row("all", "", &u, loose == 0);
                 }
             }
             Format::Json => {
@@ -115,10 +123,11 @@ impl BboxArgs {
                     "rule": rule.to_string(),
                     "box": union.map_or(Value::Null, |u| json::bbox(&u)),
                     "volumes": volumes.len(),
-                    "instances": boxes.iter().map(|(p, v, b)| json!({
+                    "instances": boxes.iter().map(|(p, v, b, exact)| json!({
                         "path": g.path_text(p),
                         "volume": g.volumes[*v as usize].name,
                         "box": json::bbox(b),
+                        "exact": exact,
                     })).collect::<Vec<_>>(),
                 });
                 println!("{}", serde_json::to_string_pretty(&v).expect("json"));

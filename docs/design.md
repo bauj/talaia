@@ -499,8 +499,9 @@ needed at first:
 - a subtraction: the box of A;
 - a transformed box: the box of its 8 corners, padded outward by the tolerance.
 
-Boxes must stay **conservative** (never smaller than the solid). Tighter boxes for large
-booleans (llevant's `bbox.rs`/`lp.rs`) are kept as an option.
+Boxes must stay **conservative** (never smaller than the solid). A placed instance's box is
+made again where it is placed (section 7, "Placed boxes"), with llevant's `bbox.rs`/`lp.rs`
+or the solid's hull.
 
 ## 6. Semantics and tracing contract
 
@@ -704,6 +705,55 @@ Fast path versus brute force (llevant's contract, kept):
   unions of convex pieces. llevant's residual programs (its decision 0002) stay an option:
   measure on GEOUNED outputs first.
 
+**Placed boxes** (built 2026-11-20, `csgr::placed`, `csgr::hull`, `csgr::bbox`, `csgr::lp`):
+the box of one instance in the frame it is placed in (the world for `csgr bbox`, a mother
+for the proof by boxes). After llevant's `volume/placed.rs` and `bbox.rs`, with one change
+the user chose:
+
+- **llevant bounds a cell again where each instance is placed**, within the box of what
+  holds it (its clip), but in the cell's own frame, then carries that box's corners out.
+  A rotated placement still inflates it. Here the solid's shapes are carried to the
+  target frame first (`Shape::to_parent`) and the program is bounded there, so a rotated
+  solid gets its own box.
+- **Clip:** an instance's box is cut by its mother's placed box, which is cut by the
+  grandmother's, up to the world. Under section 6 the part of a daughter outside its
+  mother belongs to the mother's level, so it is not where the daughter's points are.
+  An assembly holds nothing itself and clips nothing. An instance wholly outside its
+  mother gets an empty box: it can never be reached.
+- **Three ways to bound a solid, cheapest first:**
+  1. **Along the axes** (each row of the map has one non-zero entry, a 90° turn or a
+     mirror included): the solid's own box carried there is not inflated, cut by the
+     clip.
+  2. **Hull** (`csgr::hull`, new, not in llevant): points, circles and balls whose
+     convex hull holds the solid, made from its parameters when it is added. Box,
+     trd, para, trap and arb8: the 8 corners (a twisted face is ruled between its
+     edges, so it stays inside their hull). Tube, cone, polycone, generic polycone: the
+     outer circle at each z plane (each section is a frustum between two circles).
+     Polyhedra: the circle through its corners at each plane. Torus: the two circles of
+     radius `rtor + rmax` at `±rmax`. Sphere: a ball. Xtru: the polygon's corners at each
+     section. A moved solid moves its hull; a union joins both, a subtraction keeps A's,
+     an intersection either one. The placed box is the box of the hull's image: exact
+     for boxes, arb8s and full tubes at any angle. A circle of radius r with unit normal
+     n reaches r·√(1 − nᵢ²) along axis i. Under a scaling map circles and balls are no
+     longer circles or balls, so only point hulls are used there.
+  3. **llevant's bounding of the program** (`Bounder`, ported as is): each leaf shrinks
+     the box by interval constraint propagation; quadrics are bounded in any
+     orientation by their eigen structure; each AND node runs a 3-variable linear
+     program (Seidel's algorithm, `lp.rs`) over its planes, with cylinders and cones
+     circumscribed by octagonal prisms (so up to 8.2 % of the radius over); AND nodes
+     repeat up to 4 rounds while the box shrinks by more than 1 %, OR nodes take the hull
+     of their children. For ellipsoids, hyperboloids, paraboloids, elliptical tubes and
+     cones, cut tubes, half-spaces, and round solids under a scaling map. A torus under
+     a scaling map has no form in the target frame: it is bounded in its own frame and
+     carried out, as llevant does.
+- **Conservative:** every step rounds outward. Unsupported solids keep their own box
+  carried there (`exact: false` in `csgr bbox`).
+- **Why the hull:** through llevant's bounding alone, `csgr bbox atlas --select all`
+  took 186 s (2.4 s before): 26.4 of ATLAS's 29 million instances are rotated, and the
+  LP took 72 % of the time at 6–9 µs per instance. A memo per (solid, rotation) got 66 s
+  for 3.4 GB, since nested φ copies make millions of distinct rotations. With the hull
+  it takes 3.8 s.
+
 ### 7.1 Threads
 
 Taken from llevant (its `docs/internals/engine.md`, "Batches and threads", and decision
@@ -827,7 +877,7 @@ csgr locate geom.csgr.json 0 0 0             # ROOT, through the exporter (secti
 | Command | What it gives |
 |---|---|
 | `info` | volumes, solids, placements and instances; depth; extent; materials; the solids not supported, by kind; the reader's notices |
-| `bbox` | the box (world frame) of each placement a rule selects, and the one around them all, to frame a view or give `--region` |
+| `bbox` | the box (world frame) of each placement a rule selects, bounded where it is placed and within its mother (section 7, "Placed boxes"), and the one around them all, to frame a view or give `--region` |
 | `locate` | per point: the label (status, path, volume, material, density) |
 | `trace` | per line: the segments, with their labels and the surfaces entered and left |
 | `slice` | the image of a plane: exact boundaries along rows (section 7.1) |
@@ -1220,7 +1270,8 @@ The port keeps each module's tests (unit tests and property tests against brute 
 | `hit.rs`, `view.rs` (`Camera`, `Slice`, `Hits`, `Visibility`) | adapted | identity by index, shown by name and path |
 | `instance.rs` | adapted | instance numbering over placements |
 | `grid.rs`, `skip.rs` (octree, residual programs) | kept as an option | many-daughter mothers and large GEOUNED booleans (section 7); octree subdivision for the box proof |
-| `bbox.rs`, `lp.rs` | kept as an option | tighter boxes for large booleans |
+| `bbox.rs`, `lp.rs` | ported (2026-11-20) | placed boxes (section 7): the program bounded in the frame it is placed in |
+| `volume/placed.rs` (`placed_boxes`, clip by what holds a cell) | adapted (2026-11-20) | section 7, "Placed boxes": shapes carried to the target frame first; a hull before the LP |
 | `lattice.rs` | later, maybe | implicit divisions if expansion costs too much memory |
 | `draft.rs` | adapted | the draft and patch protocol (decision 0011), for placements and solids instead of surface cards |
 | `recompile.rs` | adapted | reuse per volume, with the byte-identity contract (decision 0010) |
@@ -1639,12 +1690,9 @@ Visualising it is one of the project's goals.
   trace still give brute force's labels. `--volume INNE` on atlas.root opens the
   inner detector: 5,730,050 instances, 11 levels.
 - **`bbox`** (2026-11-20): the rules of section 8.1 in the new crate `csgr-scene`.
-  - Each instance's box is its volume's box (the solid's, or the daughters' for an
-    assembly) carried to the world frame. It is conservative, and larger than the
-    instance under a rotation. llevant bounds a cell again where each instance is
-    placed (`placed_boxes`, from its surfaces carried to the global frame). **Porting
-    that is the next step** (decided 2026-11-20), before the rest of milestone 4,
-    whose proof-by-boxes pass needs tight boxes of placed instances.
+  - At first each instance's box was its volume's box carried to the world frame:
+    conservative, and larger than the instance under a rotation. Since then (task #35,
+    milestone 4's first step) it is the placed box of section 7.
   - Pruned walks select exactly what full walks do, on every rule combination of the
     tests.
 - **Density and instance ids in labels** (2026-11-20):
@@ -1660,6 +1708,33 @@ Visualising it is one of the project's goals.
 - **Milestone 3 is done.** What is left of it is for the viewer: octrees built in the
   background, and the timings of a 3D view.
 
+**Milestone 4, progress** (from 2026-11-20):
+
+- **Placed boxes** (task #35; section 7, "Placed boxes"), used by `csgr bbox`.
+  - Tests: every point inside 15 kinds of solid (booleans, a scaled tube included), under
+    random rotations, mirrors and scaling maps, with and without clips, is in its
+    placed box; a rod at any angle gets its exact box, where the box of its rotated box
+    was up to 41 % of its radius over; llevant's bounding tests, ported. Breaking the
+    circle formula or an arb8 corner fails them.
+  - On real geometries (`csgr_oracle::check_placed`, random points, half aimed at deep
+    instances): every instance a point is in, along its path and among the daughters of
+    an overlap, holds it in its placed box. 0 misses on the golden files, on ATLAS's
+    and Alice's GDML (48,084 and 20,942 instances checked) and on atlas, d0 and alice2
+    exported (52,167, 34,607 and 21,001).
+  - Time on ATLAS's GDML, `bbox --select all` (29 M instances, one thread): 3.8 s,
+    2.4 s with the old boxes.
+  - Tighter on atlas.root: inside MUC1 (738,038 instances) 5.8 % of the boxes are
+    smaller, and the boxes of 1 % of all of them by 14 % or more of their volume; inside INNE (5,730,051) half are smaller, and
+    a tenth of them by half or more (among those not empty).
+  - **Finding:** 1,134,992 instances inside INNE (19.8 %) get an empty box. They are TRT
+    barrel straws and their holes and walls (XBH1, XBS1, XBW1, XBG1, XBDE, XBMS…, 91
+    volumes). The tilted modules (XMOD, a trd1) reach out of their φ slice (XPHI, a tube
+    segment of ±5.625°), and the straws placed in that part are wholly outside it. The
+    space there is the neighbouring slice's: at (626.558, −52.842, 356.37) mm, under
+    an XPHI_1 straw's old box, csgr and ROOT's `FindNode` both give
+    `XPHI_32/XMOD_2/…/XBH1_1`. Those straws can never be reached. They are protrusions,
+    for the checker to report and to compare with TGeoChecker.
+
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.
 2. **Readers and reference:**
@@ -1673,7 +1748,8 @@ Visualising it is one of the project's goals.
    - the ROOT and Geant4 oracles on points. The GDML transform convention is pinned here.
 3. **CPU tracing:** fast `locate` and `trace`, `traces_agree`, slices to PNG, the CLI.
    Time a build of ATLAS; then saved geometries and the cache (section 8.7).
-4. **Checks:** first, tight boxes of placed instances (llevant's `placed_boxes`); then
+4. **Checks:** first, tight boxes of placed instances (llevant's `placed_boxes`; done
+   2026-11-20, section 7 "Placed boxes"); then
    overlaps and protrusions along lines; the proof-by-boxes pass; the two
    thresholds; comparison with TGeoChecker and Geant4 on planted faults. This comes before
    3D because it is the tool's strongest claim.

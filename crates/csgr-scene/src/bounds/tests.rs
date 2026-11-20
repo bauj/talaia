@@ -157,7 +157,7 @@ fn boxes_are_in_the_world_frame() {
         .compile(&g)
         .unwrap();
     let mut boxes = Vec::new();
-    for_each_instance(&g, &m, |_, v, t| boxes.push(instance_box(&g, v, t)));
+    for_each_placed(&g, &m, |_, _, _, b| boxes.push(b.global));
     assert_eq!(boxes.len(), 7);
     let u = union_box(&boxes).unwrap();
     let close = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-3);
@@ -170,7 +170,7 @@ fn boxes_are_in_the_world_frame() {
     // An assembly's box is around its daughters.
     let m = "pv asm_pv".parse::<Rule>().unwrap().compile(&g).unwrap();
     let mut boxes = Vec::new();
-    for_each_instance(&g, &m, |_, v, t| boxes.push(instance_box(&g, v, t)));
+    for_each_placed(&g, &m, |_, _, _, b| boxes.push(b.global));
     assert!(close(boxes[1].lo, [19.0, -1.0, -1.0]) && close(boxes[1].hi, [27.0, 1.0, 1.0]));
     assert!(union_box(&[]).is_none());
 }
@@ -202,11 +202,97 @@ fn pruning_keeps_every_instance() {
     }
     for r in &rules {
         let m = r.parse::<Rule>().unwrap().compile(&g).unwrap();
-        let run = |prune| {
+        let run = |prune, boxes| {
             let mut out = Vec::new();
-            instances(&g, &m, prune, |p, v, _| out.push((p.to_vec(), v)));
+            instances(&g, &m, prune, boxes, |p, v, _, b| {
+                out.push((p.to_vec(), v, b.map(|b| b.global)))
+            });
             out
         };
-        assert_eq!(run(true), run(false), "{r}");
+        assert_eq!(run(true, false), run(false, false), "{r}");
+        assert_eq!(run(true, true), run(false, true), "{r}: boxes");
     }
+}
+
+/// A rod rotated about its axis gets its own box, not its rotated box's; a daughter
+/// reaching out of its mother is clipped to the mother; the clip goes down the levels.
+#[test]
+fn placed_boxes_are_tight_and_clipped_to_their_mothers() {
+    let mut b = Builder::new();
+    let m = b.add_material("m");
+    let rod = b.add_solid(
+        "rod",
+        &Solid::Tube {
+            rmin: 0.0,
+            rmax: 1.0,
+            dz: 10.0,
+            phi: csgr::solid::Phi::FULL,
+        },
+    );
+    let env = b.add_solid(
+        "env",
+        &Solid::Box {
+            dx: 5.0,
+            dy: 5.0,
+            dz: 5.0,
+        },
+    );
+    let big = b.add_solid(
+        "big",
+        &Solid::Box {
+            dx: 50.0,
+            dy: 50.0,
+            dz: 50.0,
+        },
+    );
+    let solid = |solid| VolumeKind::Solid { solid, material: m };
+    let rod_v = b.add_volume(Volume {
+        name: "rod".into(),
+        kind: solid(rod),
+        placements: 0..0,
+    });
+    let place = |name: &str, volume, lin, at: [f64; 3]| Placement {
+        name: name.into(),
+        copy_number: 0,
+        volume,
+        transform: Affine::from_local_to_parent(lin, at).unwrap(),
+        many: false,
+    };
+    let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let (c, s) = (0.5f64.sqrt(), 0.5f64.sqrt());
+    let about_z = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+    // The rod inside the envelope sticks out of it along z (10 > 5).
+    let inner = b.add_placements([place("rod_in", rod_v, about_z, [0.0; 3])]);
+    let env_v = b.add_volume(Volume {
+        name: "env".into(),
+        kind: solid(env),
+        placements: inner,
+    });
+    let top = b.add_placements([
+        place("rod_pv", rod_v, about_z, [20.0, 0.0, 0.0]),
+        place("env_pv", env_v, id, [-20.0, 0.0, 0.0]),
+    ]);
+    let world = b.add_volume(Volume {
+        name: "World".into(),
+        kind: solid(big),
+        placements: top,
+    });
+    let g = b.build(world).unwrap();
+    let boxes = |rule: &str| {
+        let m = rule.parse::<Rule>().unwrap().compile(&g).unwrap();
+        let mut out = Vec::new();
+        for_each_placed(&g, &m, |_, _, _, b| out.push(b.global));
+        out
+    };
+    let close = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-3);
+    let free = boxes("pv rod_pv")[0];
+    assert!(
+        close(free.lo, [19.0, -1.0, -10.0]) && close(free.hi, [21.0, 1.0, 10.0]),
+        "about its axis: {free:?}"
+    );
+    let held = boxes("pv rod_in")[0];
+    assert!(
+        close(held.lo, [-21.0, -1.0, -5.0]) && close(held.hi, [-19.0, 1.0, 5.0]),
+        "clipped to its envelope: {held:?}"
+    );
 }

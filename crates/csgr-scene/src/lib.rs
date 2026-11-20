@@ -7,6 +7,6 @@ pub mod bounds;
 pub mod rule;
 pub mod store;
 
-pub use bounds::{for_each_instance, union_box};
+pub use bounds::{for_each_instance, for_each_placed, union_box};
 pub use rule::Rule;
 pub use store::Store;

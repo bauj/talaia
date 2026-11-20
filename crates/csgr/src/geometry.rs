@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use crate::bbox::Aabb;
 use crate::expr::{self, Expr, Tri};
+use crate::hull::Hull;
 use crate::instance::Instances;
 use crate::locate::{GridMode, Search};
 use crate::solid::{self, BoolOp, Solid};
@@ -30,6 +31,9 @@ pub struct SolidInfo {
     pub bbox: Aabb,
     /// Why it could not be lowered.
     pub unsupported: Option<String>,
+    /// What it lies within the convex hull of, in its frame, when known
+    /// ([`crate::hull`]): its box in any frame without bounding its program.
+    pub hull: Option<Hull>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -231,7 +235,11 @@ impl Builder {
         let res = expr::lower(&expr, &mut self.code);
         let end = self.code.len() as u32;
         match res {
-            Ok(()) => self.push_solid(name.into(), Some((expr, start..end)), bbox, None),
+            Ok(()) => {
+                self.push_solid(name.into(), Some((expr, start..end)), bbox, None);
+                let hull = self.hull(s);
+                self.solids.last_mut().expect("just pushed").hull = hull;
+            }
             Err(e) => {
                 self.code.truncate(start as usize);
                 self.push_solid(name.into(), None, bbox, Some(e));
@@ -257,7 +265,22 @@ impl Builder {
             code,
             bbox,
             unsupported,
+            hull: None,
         });
+    }
+
+    /// A lowered solid's hull: from its parameters, or from its operands'.
+    fn hull(&self, s: &Solid) -> Option<Hull> {
+        let of = |i: u32, t: &Affine| self.solids[i as usize].hull.as_ref()?.moved(t);
+        match s {
+            Solid::Transformed { solid, transform } => of(*solid, transform),
+            Solid::Boolean { op, a, b, ta, tb } => match op {
+                BoolOp::Union => Some(of(*a, ta)?.with(&of(*b, tb)?)),
+                BoolOp::Subtraction => of(*a, ta),
+                BoolOp::Intersection => of(*a, ta).or_else(|| of(*b, tb)),
+            },
+            _ => Hull::of(s),
+        }
     }
 
     /// A solid of an earlier index, checked.
