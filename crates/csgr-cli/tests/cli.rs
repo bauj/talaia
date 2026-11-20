@@ -1,0 +1,226 @@
+//! The `csgr` command run as a program, on the inputs kept in the repository: exit
+//! statuses, the JSON every command shares, images (design.md, section 7.3).
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+fn data(rel: &str) -> String {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    root.join(rel).to_string_lossy().into_owned()
+}
+
+/// Nine ellipsoids in a 1200 × 200 × 200 mm world, at x = −540, −420 … 540.
+fn gdml() -> String {
+    data("csgr-gdml/tests/data/points/ellipsoids.gdml")
+}
+
+/// ROOT's rootgeom.C through the exporter.
+fn root() -> String {
+    data("csgr-root/tests/data/rootgeom.csgr.json")
+}
+
+fn csgr(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_csgr"))
+        .args(args)
+        .output()
+        .expect("run csgr")
+}
+
+fn json(o: &Output) -> Value {
+    serde_json::from_slice(&o.stdout).expect("JSON on stdout")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&d).unwrap();
+    d.join(name)
+}
+
+#[test]
+fn info_counts_what_the_geometry_holds() {
+    let o = csgr(&["info", &gdml(), "--format", "json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = json(&o);
+    assert_eq!(v["reader"], "gdml");
+    assert_eq!(v["world"], "World");
+    assert_eq!(v["placements"], 9);
+    assert_eq!(v["instances"], 9);
+    assert_eq!(v["depth"], 1);
+    assert_eq!(v["box"]["hi"][0].as_f64().unwrap().round(), 600.0);
+    let o = csgr(&["info", &root()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("(root reader)"));
+}
+
+#[test]
+fn locate_gives_labels_in_every_format() {
+    // The centre of the first ellipsoid, and the world beside it.
+    let o = csgr(&[
+        "locate",
+        &gdml(),
+        "-540",
+        "0",
+        "0",
+        "-480",
+        "90",
+        "0",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(0));
+    let v = json(&o);
+    assert_eq!(v[0]["status"], "inside");
+    assert_eq!(v[0]["volume"], "v_none");
+    assert_eq!(v[0]["path"][0]["placement"], "pv_none");
+    assert_eq!(v[0]["text"], "inside /World/pv_none[0]");
+    assert_eq!(v[0]["point"][0], -540.0);
+    assert_eq!(v[1]["volume"], "World");
+    assert_eq!(v[1]["path"].as_array().unwrap().len(), 0);
+    assert!(v[1]["density"].is_null());
+    let o = csgr(&["locate", &gdml(), "0", "0", "500", "--format", "csv"]);
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert_eq!(
+        text,
+        "x,y,z,status,volume,material,label\n0,0,500,outside,,,outside\n"
+    );
+    // Points from stdin, one per line, with comments.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_csgr"))
+        .args(["locate", &gdml(), "--points", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"# two points\n-540 0 0\n\n540,0,20  # the last\n")
+        .unwrap();
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert!(out.lines().nth(1).unwrap().contains("pv_pos[0]"), "{out}");
+}
+
+#[test]
+fn trace_covers_each_line() {
+    // Two lines along x, below and above z = 0: the cuts keep E_hi0 and E_lo_hi0 below,
+    // E_lo0 and E_pos (10 ≤ z ≤ 30) above.
+    let lines = scratch("lines.txt");
+    std::fs::write(&lines, "-600 0 -5  600 0 -5\n-600,0,12,600,0,12\n").unwrap();
+    let o = csgr(&[
+        "trace",
+        &gdml(),
+        "--lines",
+        lines.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = json(&o);
+    let mut hit = std::collections::BTreeSet::new();
+    for line in v.as_array().unwrap() {
+        let segs = line["segments"].as_array().unwrap();
+        assert_eq!(segs.first().unwrap()["t0"], 0.0);
+        assert_eq!(segs.last().unwrap()["t1"], 1200.0);
+        for w in segs.windows(2) {
+            assert_eq!(w[0]["t1"], w[1]["t0"]);
+        }
+        for s in segs {
+            if let Some(n) = s["label"]["volume"].as_str() {
+                hit.insert(n.to_string());
+            }
+        }
+    }
+    hit.remove("World");
+    assert_eq!(hit.len(), 9, "{hit:?}");
+    // One line, as text.
+    let o = csgr(&["trace", &gdml(), "--from", "-600,0,12", "--to", "-500,0,12"]);
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(text.contains("inside /World/pv_none[0]"), "{text}");
+}
+
+#[test]
+fn slice_writes_a_png() {
+    let out = scratch("ellipsoids.png");
+    let labels = scratch("ellipsoids.csv");
+    let o = csgr(&[
+        "slice",
+        &gdml(),
+        "--plane",
+        "z=0.5",
+        "--px",
+        "240",
+        "--colour",
+        "material",
+        "--labels",
+        labels.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let png = std::fs::read(&out).unwrap();
+    assert_eq!(&png[1..4], b"PNG");
+    // IHDR: width and height, big-endian, after the signature and chunk header. The
+    // world is 1200 × 200 mm; its box is padded a little.
+    let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
+    assert_eq!((w, h), (240, 40));
+    let rows = std::fs::read_to_string(&labels).unwrap();
+    assert_eq!(rows.lines().count(), 1 + 240 * 40);
+    // The ROOT reader too, at a region given.
+    let o = csgr(&[
+        "slice",
+        &root(),
+        "--plane",
+        "x=1",
+        "--region",
+        "-100,-2700,-1200,100,2700,1200",
+        "--px",
+        "100",
+        "-o",
+        scratch("rootgeom.png").to_str().unwrap(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn errors_exit_with_2() {
+    let o = csgr(&["info", "geometry.root"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("export.py"));
+    // With JSON output the error is also on stdout.
+    let o = csgr(&["locate", "missing.gdml", "0", "0", "0", "--format", "json"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(json(&o)["error"].as_str().unwrap().contains("missing.gdml"));
+    let o = csgr(&["locate", &gdml(), "1", "2"]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = csgr(&["slice", &gdml(), "--plane", "w=3", "-o", "x.png"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unknown axis"));
+    let o = csgr(&["trace", &gdml(), "--from", "0,0,0", "--to", "0,0,0"]);
+    assert_eq!(o.status.code(), Some(2));
+}

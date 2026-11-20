@@ -885,6 +885,12 @@ ROOT exporter's reader. A `.root` file is refused with the command that exports 
   - a box: `{"lo": [x, y, z], "hi": [x, y, z]}`, or `null` when empty;
   - lengths are in mm, angles in degrees, densities in g/cm3.
 
+**Built so far** (milestone 3): `info`, `locate`, `trace` and `slice`, with `--threads`,
+`--format`, `--points`/`--lines` from files or stdin, the exit statuses and the JSON
+label above. Until materials carry densities and instances are numbered, `density` and
+`instance` are `null`; `trace` gives no surfaces yet; `slice` takes `--colour
+volume|material|depth`.
+
 Not taken from llevant: lattices. Fields and tallies (`--field`, `--tally`) are not taken
 yet; they come back with scores and tallies on the geometry (section 1, section 12 item 8).
 
@@ -1510,6 +1516,47 @@ Visualising it is one of the project's goals.
   most levels have few daughters, and the solid-box test already skips the others;
   Alice's crowded mothers are where it pays. Per segment on ATLAS: 0.75 µs on one
   thread.
+- **Slices and the command** (`csgr::view`, `csgr-render`, `csgr-cli`). `Slice` is
+  llevant's: one traced line per image row, each pixel the segment holding its centre (a
+  centre exactly on a segment boundary goes to the segment that starts there). Colours
+  by volume, material or depth are hashed from names, so they stay the same between
+  runs, between the GDML and ROOT forms, and across edits; problems are llevant's
+  magenta stripes, outside the world is white; outlines between volumes or materials.
+  The `csgr` command has `info`, `locate`, `trace` and `slice` so far, over both
+  readers; the region defaults to the world's box (`Geometry::bounds`).
+  - Checked: on 30 random scenes every pixel's label is brute-force `locate`'s at its
+    centre, but for the on-surface band; the same on whole slices of the originals
+    against `csgr locate` on the pixel centres: D0 (x = 3, 1.2 M pixels) and Alice
+    (z = 7) all equal, ATLAS y = 1 all but 16 on-surface points, ATLAS z = 1 all but
+    408: 56 on-surface and 352 centres lying exactly on the 45° faces where two MANY φ
+    sectors (WSEC_11, WSEC_12) touch, which `locate` gives to MUC1, the MANY volume
+    holding them outright, and the row to the sector starting there. 10⁻⁴ mm aside,
+    both say the sector. As llevant says of slices on a surface: points exactly on a
+    surface are a measure-zero choice, and a square view centred on 0 puts pixel
+    centres on the diagonals.
+  - `info` counts 29,046,948 instances below the world on the ATLAS GDML, depth 12, as
+    ROOT; 144 materials used of the 170 the file defines.
+  - **What a slice of ATLAS shows.** Through the GDML, 61 % of the z = 1 plane is
+    striped: the envelopes whose MANY flags the export lost overlap at the top level,
+    so nothing below them is drawn. Through atlas.root no pixel of z = 1 is a problem;
+    on y = 1, 89 k of 2.4 M pixels are, nearly all the forward shielding at +z, where
+    SHHo and SH15 (ONLY, in OUTE) overlap; its mirror at −z is one volume (SHH8). A
+    finding, for the checker and TGeoChecker.
+
+  | ms per slice, 1200 px wide, best of 3 | rows | 1 thread | 12 threads |
+  |---|---|---|---|
+  | atlas.root z = 1 | 1,200 | 95 | 27 |
+  | atlas.root y = 1 | 2,014 | 419 | 100 |
+  | d0.root z = 1 | 1,200 | 84 | 26 |
+  | d0.root y = 1 | 5,829 | 139 | 61 |
+  | alice2.root z = 1 | 1,200 | 40 | 12 |
+  | alice2.root y = 1 | 6,364 | 88 | 51 |
+
+  For scale, llevant's reference model takes 800 ms for 1,000 rows on one thread.
+- **Not done yet in milestone 3:** `bbox`, `--level` (tracing down to a level),
+  `--volume`, surfaces in `trace` output (the engine's shapes are shared between solids
+  by transform, so a segment end does not name its solid and face yet), density and
+  instance numbers in labels (`null` in JSON), saved geometries and the cache.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.

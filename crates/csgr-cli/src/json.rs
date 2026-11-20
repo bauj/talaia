@@ -1,0 +1,48 @@
+//! The shapes every `--format json` output shares: a label and a box (design.md, section
+//! 7.3). Each has one builder here, so the commands cannot drift apart. Lengths are in
+//! mm; a missing value is `null`, never `""`.
+
+use csgr::reference::Label;
+use csgr::{Aabb, Geometry, describe};
+use serde_json::{Value, json};
+
+/// A placement as `{"placement", "copy", "volume"}`.
+fn step(g: &Geometry, p: u32) -> Value {
+    let pl = &g.placements[p as usize];
+    json!({
+        "placement": pl.name,
+        "copy": pl.copy_number,
+        "volume": g.volumes[pl.volume as usize].name,
+    })
+}
+
+/// Where a point (or a segment) is: `status`, `path` (placements from the world down),
+/// `volume` and `material` holding it (inside only), `density` and `instance` (not
+/// known yet: `null`), `involved` (for overlaps, on-surface and unsupported points: the
+/// chains of placements from the end of `path` to each daughter involved), and `text`
+/// (as text output prints it).
+pub(crate) fn label(g: &Geometry, l: &Label) -> Value {
+    json!({
+        "status": l.status.name(),
+        "path": l.path.iter().map(|&p| step(g, p)).collect::<Vec<_>>(),
+        "volume": l.volume(g).map(|v| &g.volumes[v as usize].name),
+        "material": g.material_of(l).map(|m| &g.materials[m as usize].name),
+        "density": Value::Null,
+        "instance": Value::Null,
+        "involved": l
+            .involved
+            .iter()
+            .map(|c| c.iter().map(|&p| step(g, p)).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        "text": describe(g, l),
+    })
+}
+
+/// A box as `{"lo": [x, y, z], "hi": [x, y, z]}` in mm; `null` if empty.
+pub(crate) fn bbox(b: &Aabb) -> Value {
+    if b.is_empty() {
+        Value::Null
+    } else {
+        json!({"lo": b.lo, "hi": b.hi})
+    }
+}

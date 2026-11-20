@@ -1,0 +1,185 @@
+//! Slices against point location, and the sizes `info` reports.
+
+use super::*;
+use crate::geometry::{Builder, Placement, Volume};
+use crate::reference::{self, on_surface_next_to};
+use crate::solid::Solid;
+use crate::testkit::{Rng, scene};
+use crate::transform::Affine;
+
+/// Every pixel's label is what brute-force `locate` gives its centre, but for the
+/// on-surface band next to a segment at grazing incidence (as for any line).
+#[test]
+fn pixels_are_located_as_points() {
+    let (mut checked, mut band) = (0usize, 0usize);
+    for seed in 0..30 {
+        let g = scene(seed);
+        let mut r = Rng(seed + 1);
+        let world = Aabb {
+            lo: [-22.0; 3],
+            hi: [22.0; 3],
+        };
+        let axis = [Axis::X, Axis::Y, Axis::Z][r.below(3)];
+        let s = if seed % 2 == 0 {
+            Slice::axis(axis, r.f(-10.0, 10.0), &world, 61)
+        } else {
+            let mut d = || [0, 1, 2].map(|_| r.f(-1.0, 1.0));
+            let (u, v) = (d(), d());
+            Slice::plane([0.0; 3], u, v, 40.0, 30.0, 53).unwrap()
+        };
+        let tr = g.slice(&s).unwrap();
+        let ids = s.pixels(&tr);
+        assert_eq!(ids.len(), s.nx * s.ny);
+        for j in 0..s.ny {
+            for i in 0..s.nx {
+                let got = &tr.labels[ids[j * s.nx + i] as usize];
+                let want = reference::locate(&g, s.pixel_centre(i, j));
+                checked += 1;
+                if *got != want {
+                    band += 1;
+                    assert!(
+                        on_surface_next_to(&want, got),
+                        "seed {seed}, pixel ({i}, {j}): slice {got:?}, locate {want:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        checked > 50_000 && band * 1000 < checked,
+        "{band} of {checked}"
+    );
+}
+
+#[test]
+fn axis_slices_keep_pixels_square_and_rows_from_the_top() {
+    let region = Aabb {
+        lo: [-10.0, -5.0, 0.0],
+        hi: [30.0, 15.0, 8.0],
+    };
+    let s = Slice::axis(Axis::Y, 2.5, &region, 200);
+    assert_eq!((s.width, s.height, s.nx, s.ny), (40.0, 8.0, 200, 40));
+    // Row 0 is at the top, column 0 at the left; centres are half a pixel in.
+    assert_eq!(s.pixel_centre(0, 0), [-9.9, 2.5, 7.9]);
+    let c = s.pixel_centre(199, 39);
+    assert!((c[0] - 29.9).abs() < 1e-12 && c[1] == 2.5 && (c[2] - 0.1).abs() < 1e-12);
+    let rows = s.rows();
+    assert_eq!(rows.len(), 40);
+    assert_eq!(rows[0].at(0.1), s.pixel_centre(0, 0));
+    let s = Slice::axis(Axis::X, 0.0, &region, 100);
+    assert_eq!((s.u, s.v, s.ny), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 40));
+    assert!(Slice::plane([0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], 1.0, 1.0, 10).is_none());
+    let r = Slice::radial(
+        [0.0; 3],
+        [0.0, 0.0, 2.0],
+        [1.0, 0.0, 0.0],
+        90.0,
+        4.0,
+        2.0,
+        40,
+    );
+    let r = r.unwrap();
+    assert!((r.u[1] - 1.0).abs() < 1e-15 && r.v == [0.0, 0.0, 1.0]);
+    assert!(Geometry::slice(&scene(1), &Slice { nx: 0, ..s }).is_err());
+}
+
+/// A world holding an assembly placed twice, which holds a box placed three times.
+fn nested() -> Geometry {
+    let mut b = Builder::new();
+    b.add_material("m");
+    let cube = b.add_solid(
+        "cube",
+        &Solid::Box {
+            dx: 1.0,
+            dy: 1.0,
+            dz: 1.0,
+        },
+    );
+    let big = b.add_solid(
+        "big",
+        &Solid::Box {
+            dx: 50.0,
+            dy: 50.0,
+            dz: 50.0,
+        },
+    );
+    let leaf = b.add_volume(Volume {
+        name: "leaf".into(),
+        kind: VolumeKind::Solid {
+            solid: cube,
+            material: 0,
+        },
+        placements: 0..0,
+    });
+    let pl = |name: &str, volume: u32, x: f64| Placement {
+        name: name.into(),
+        copy_number: 0,
+        volume,
+        transform: Affine::translation([-x, 0.0, 0.0]),
+        many: false,
+    };
+    let three = b.add_placements([0.0, 3.0, 6.0].map(|x| pl("leaf", leaf, x)));
+    let asm = b.add_volume(Volume {
+        name: "asm".into(),
+        kind: VolumeKind::Assembly,
+        placements: three,
+    });
+    let two = b.add_placements([0.0, 20.0].map(|x| pl("asm", asm, x)));
+    let world = b.add_volume(Volume {
+        name: "World".into(),
+        kind: VolumeKind::Solid {
+            solid: big,
+            material: 0,
+        },
+        placements: two.clone(),
+    });
+    let g = b.build(world).unwrap();
+    // Solid boxes are padded outward.
+    assert!((g.bounds().hi[0] - 50.0).abs() < 1e-6);
+    // The same with an assembly as the world.
+    let mut b2 = Builder::new();
+    b2.add_material("m");
+    let cube = b2.add_solid(
+        "cube",
+        &Solid::Box {
+            dx: 1.0,
+            dy: 1.0,
+            dz: 1.0,
+        },
+    );
+    let leaf = b2.add_volume(Volume {
+        name: "leaf".into(),
+        kind: VolumeKind::Solid {
+            solid: cube,
+            material: 0,
+        },
+        placements: 0..0,
+    });
+    let three = b2.add_placements([0.0, 3.0, 6.0].map(|x| pl("leaf", leaf, x)));
+    let world = b2.add_volume(Volume {
+        name: "World".into(),
+        kind: VolumeKind::Assembly,
+        placements: three,
+    });
+    let a = b2.build(world).unwrap();
+    let bb = a.bounds();
+    assert!(
+        bb.lo[0] <= -1.0 && bb.hi[0] >= 7.0 && bb.hi[0] < 7.001,
+        "{bb:?}"
+    );
+    g
+}
+
+#[test]
+fn instances_depth_and_text() {
+    let g = nested();
+    // 2 assemblies, 6 leaves.
+    assert_eq!(g.instances(), 8);
+    assert_eq!(g.depth(), 2);
+    let l = g.locate_point([23.0, 0.5, 0.0]);
+    assert_eq!(describe(&g, &l), "inside /World/asm[0]/leaf[0]");
+    assert_eq!(g.material_of(&l), Some(0));
+    let out = g.locate_point([0.0, 0.0, 60.0]);
+    assert_eq!(describe(&g, &out), "outside");
+    assert_eq!(g.material_of(&out), None);
+}

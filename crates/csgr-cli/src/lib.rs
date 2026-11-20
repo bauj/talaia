@@ -1,0 +1,105 @@
+//! `csgr`: queries and images of GDML and ROOT geometries from the command line
+//! (design.md, section 7.3), after llevant's command. The queries come from the `csgr`
+//! engine, images from `csgr-render`; this crate parses arguments, formats tables and
+//! writes files: a module per command (or pair of commands), with the arguments they
+//! share in `args` and the helpers in `common`; `json` builds the shapes every JSON
+//! output shares (a label, a box).
+
+mod args;
+mod common;
+mod info;
+mod json;
+mod locate;
+mod slice;
+
+use clap::{Parser, Subcommand};
+
+use args::Format;
+
+#[derive(Parser)]
+#[command(
+    name = "csgr",
+    version,
+    about = "Exact queries and images of GDML and ROOT geometries"
+)]
+struct Cli {
+    /// Worker threads (default: all cores).
+    #[arg(long, global = true)]
+    threads: Option<usize>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Geometry summary: sizes, depth, extent, unsupported solids, the readers' notices.
+    Info(info::InfoArgs),
+    /// Where points are: the path of placements, volume and material.
+    Locate(locate::LocateArgs),
+    /// Segments of lines: where each is in each volume.
+    Trace(locate::TraceArgs),
+    /// Image of a plane through the geometry (exact boundaries along rows).
+    Slice(slice::SliceArgs),
+}
+
+/// Runs the command line `args` (the first is the program name) and returns the exit
+/// status: 0; 2 for errors (bad arguments included), which with JSON output are also
+/// `{"error": "..."}` on stdout.
+pub fn run_cli<I, T>(args: I) -> u8
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = e.print();
+            return e.exit_code() as u8;
+        }
+    };
+    let cmd = cli.cmd;
+    let json = cmd.json();
+    // A pool for this run only, so every call in one process gets the threads it asks
+    // for.
+    let result = match cli.threads {
+        Some(n) => rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .map_err(|e| format!("--threads: {e}"))
+            .and_then(|pool| pool.install(move || run(cmd))),
+        None => run(cmd),
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("csgr: {e}");
+            // A reader of JSON on stdout gets the error there too.
+            if json {
+                println!("{}", serde_json::json!({ "error": e }));
+            }
+            2
+        }
+    }
+}
+
+impl Cmd {
+    /// Whether the output asked for is JSON.
+    fn json(&self) -> bool {
+        let f = match self {
+            Cmd::Info(a) => a.format,
+            Cmd::Locate(a) => a.format,
+            Cmd::Trace(a) => a.format,
+            Cmd::Slice(_) => return false,
+        };
+        f == Format::Json
+    }
+}
+
+fn run(cmd: Cmd) -> Result<u8, String> {
+    match cmd {
+        Cmd::Info(a) => a.run(),
+        Cmd::Locate(a) => a.run(),
+        Cmd::Trace(a) => a.run(),
+        Cmd::Slice(a) => a.run(),
+    }
+}
