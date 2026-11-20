@@ -5,6 +5,7 @@ use crate::geometry::{Builder, Placement, Volume};
 use crate::reference::{self, on_surface_next_to};
 use crate::solid::Solid;
 use crate::testkit::{Rng, scene};
+use crate::trace::Line;
 use crate::transform::Affine;
 
 /// Every pixel's label is what brute-force `locate` gives its centre, but for the
@@ -182,4 +183,67 @@ fn instances_depth_and_text() {
     let out = g.locate_point([0.0, 0.0, 60.0]);
     assert_eq!(describe(&g, &out), "outside");
     assert_eq!(g.material_of(&out), None);
+}
+
+#[test]
+fn an_opened_volume_is_the_world() {
+    let mut g = nested();
+    assert!(g.volumes_named("nothing").is_empty());
+    let asm = g.volumes_named("asm")[0];
+    g.open_volume(asm).unwrap();
+    // An assembly opened: its three leaves, nothing of its own.
+    assert_eq!((g.instances(), g.depth()), (3, 1));
+    let l = g.locate_point([3.5, 0.0, 0.0]);
+    assert_eq!(describe(&g, &l), "inside /asm/leaf[0]");
+    assert_eq!(l, reference::locate(&g, [3.5, 0.0, 0.0]));
+    assert_eq!(g.locate_point([1.5, 0.0, 0.0]).status, Status::Outside);
+    assert!((g.bounds().hi[0] - 7.0).abs() < 1e-3, "{:?}", g.bounds());
+    let leaf = g.volumes_named("leaf")[0];
+    g.open_volume(leaf).unwrap();
+    assert_eq!((g.instances(), g.depth()), (0, 0));
+    assert_eq!(
+        describe(&g, &g.locate_point([0.5, 0.0, 0.0])),
+        "inside /leaf"
+    );
+    assert!(g.open_volume(99).is_err());
+}
+
+/// Random scenes opened at each of their volumes: fast locate and trace still give
+/// brute force's labels.
+#[test]
+fn opened_volumes_keep_the_fast_paths_exact() {
+    use crate::testkit::points;
+    for seed in 0..20 {
+        let full = scene(seed);
+        for v in 0..full.volumes.len() as u32 {
+            let mut g = full.clone();
+            g.open_volume(v).unwrap();
+            let pts = points(&g, seed, 300);
+            let loc = g.locate(&pts);
+            for (i, &p) in pts.iter().enumerate() {
+                assert_eq!(
+                    loc.label(i),
+                    &reference::locate(&g, p),
+                    "seed {seed}, volume {v}"
+                );
+            }
+            let lines: Vec<Line> = pts
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|&&[a, b]| a != b)
+                .map(|&[a, b]| Line::between(a, b))
+                .collect();
+            let (fast, brute) = (
+                g.trace(&lines).unwrap(),
+                reference::trace(&g, &lines).unwrap(),
+            );
+            for (i, l) in lines.iter().enumerate() {
+                assert!(
+                    reference::traces_agree(&g, l, &fast.line(i), &brute.line(i)),
+                    "seed {seed}, volume {v}, line {i}"
+                );
+            }
+        }
+    }
 }

@@ -855,6 +855,15 @@ csgr locate geom.csgr.json 0 0 0             # ROOT, through the exporter (secti
 - `--volume NAME` opens one logical volume as the geometry, in its own frame, with
   everything it holds. llevant's `--universe` does the same for a universe: much faster
   than hiding everything else.
+  - Built 2026-11-20 (`Geometry::open_volume`). The volume becomes the world, and labels
+    start below it. Unlike a universe, a volume is bounded by its own solid, so no cut
+    box is needed. An assembly opened this way bounds nothing but its daughters, as an
+    assembly world does.
+  - NAME is matched as written, or else without ROOT's `0x…` suffix. When several
+    volumes share the name (division cells, names ROOT repeats), the first is opened
+    with a warning.
+  - `info` still counts the file's volumes, solids and placements; instances, depth
+    and the box are those of the opened volume.
 - `--colour volume|material|instance|depth|realistic` for `slice` and `render`;
   `--outline-by volume|material` for slices; `--looks file` and `--look NAME=SPEC` for
   material looks.
@@ -903,7 +912,7 @@ ROOT exporter's reader. A `.root` file is refused with the command that exports 
 
 **Built so far** (milestone 3): `info`, `locate`, `trace` and `slice`, with `--threads`,
 `--format`, `--points`/`--lines` from files or stdin, the exit statuses and the JSON
-label above, and `--level`. Until materials carry densities and instances are numbered, `density` and
+label above, `--level` and `--volume`. Until materials carry densities and instances are numbered, `density` and
 `instance` are `null`; `trace` names the surfaces entered and left (section 6); `slice` takes `--colour
 volume|material|depth`.
 
@@ -1577,7 +1586,10 @@ Visualising it is one of the project's goals.
   at every level differ in nothing (`csgr_oracle::check_levels`). An atlas.root y = 1
   slice (1,200 px, 12 threads) takes 6 ms at level 0, 81 ms at level 2 and 92 ms in
   full: the deep parts of ATLAS are few and small.
-- **Not done yet in milestone 3:** `bbox`, `--volume`, density and instance numbers in labels (`null` in JSON), saved geometries
+- **`--volume`** (2026-11-20): on random scenes opened at every volume, fast locate and
+  trace still give brute force's labels. `--volume INNE` on atlas.root opens the
+  inner detector: 5,730,050 instances, 11 levels.
+- **Not done yet in milestone 3:** `bbox`, density and instance numbers in labels (`null` in JSON), saved geometries
   and the cache.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,

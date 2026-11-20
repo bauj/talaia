@@ -30,7 +30,7 @@ pub(crate) struct LocateArgs {
 }
 
 impl LocateArgs {
-    pub(crate) fn run(self) -> Result<u8, String> {
+    pub(crate) fn run(self, open: &crate::common::Open) -> Result<u8, String> {
         let pts: Vec<[f64; 3]> = match &self.points {
             Some(f) => read_rows::<3>(f)?.into_iter().map(|(_, p)| p).collect(),
             None => {
@@ -43,7 +43,7 @@ impl LocateArgs {
         if pts.is_empty() {
             return Err("locate: no points".into());
         }
-        let l = load(&self.input)?;
+        let l = load(&self.input, open)?;
         locate(&l.geometry, &pts, depth(self.level), self.format);
         Ok(0)
     }
@@ -79,7 +79,7 @@ pub(crate) struct TraceArgs {
 }
 
 impl TraceArgs {
-    pub(crate) fn run(self) -> Result<u8, String> {
+    pub(crate) fn run(self, open: &crate::common::Open) -> Result<u8, String> {
         let ends: Vec<[[f64; 3]; 2]> = match (&self.from, &self.to, &self.lines) {
             (Some(a), Some(b), None) => {
                 let (a, b) = (vec3(a, "--from")?, vec3(b, "--to")?);
@@ -107,7 +107,7 @@ impl TraceArgs {
             }
             _ => return Err("trace: give --from and --to, or --lines".into()),
         };
-        let l = load(&self.input)?;
+        let l = load(&self.input, open)?;
         trace(&l.geometry, &ends, depth(self.level), self.format)?;
         Ok(0)
     }

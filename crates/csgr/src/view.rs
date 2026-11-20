@@ -205,6 +205,37 @@ impl Geometry {
         self.trace_to(&slice.rows(), depth)
     }
 
+    /// Volumes named `name`; failing that, those whose name is `name` once a ROOT
+    /// `0x…` suffix is taken off.
+    pub fn volumes_named(&self, name: &str) -> Vec<u32> {
+        let find = |f: &dyn Fn(&str) -> bool| -> Vec<u32> {
+            (0..self.volumes.len() as u32)
+                .filter(|&v| f(&self.volumes[v as usize].name))
+                .collect()
+        };
+        let exact = find(&|n| n == name);
+        if exact.is_empty() {
+            find(&|n| short_name(n) == name)
+        } else {
+            exact
+        }
+    }
+
+    /// Open volume `v` as the geometry (`--volume`): it becomes the world, in its own
+    /// frame, with everything it holds; labels start below it. An assembly opened so
+    /// bounds nothing but its daughters, as an assembly world does.
+    pub fn open_volume(&mut self, v: u32) -> Result<(), String> {
+        if v as usize >= self.volumes.len() {
+            return Err(format!("volume {v} does not exist"));
+        }
+        self.world = v;
+        if self.search.level_of(v).is_none() {
+            // An assembly gets a level only as the world.
+            self.search = crate::locate::Search::build(self, crate::locate::GridMode::Auto);
+        }
+        Ok(())
+    }
+
     /// The box around the geometry, in the world frame: the world solid's box, or for
     /// an assembly world the boxes of what it holds. Conservative.
     pub fn bounds(&self) -> Aabb {
@@ -286,6 +317,16 @@ impl Geometry {
             s += &format!("/{}[{}]", pl.name, pl.copy_number);
         }
         s
+    }
+}
+
+/// `name` without a ROOT `0x…` suffix.
+fn short_name(name: &str) -> &str {
+    match name.rfind("0x") {
+        Some(i) if i + 2 < name.len() && name[i + 2..].chars().all(|c| c.is_ascii_hexdigit()) => {
+            &name[..i]
+        }
+        _ => name,
     }
 }
 

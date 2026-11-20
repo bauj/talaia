@@ -52,12 +52,12 @@ pub(crate) struct SliceArgs {
 }
 
 impl SliceArgs {
-    pub(crate) fn run(self) -> Result<u8, String> {
+    pub(crate) fn run(self, open: &crate::common::Open) -> Result<u8, String> {
         let (axis, at) = parse_plane(&self.plane)?;
         if self.px == 0 {
             return Err("--px: at least 1".into());
         }
-        let l = load(&self.input)?;
+        let l = load(&self.input, open)?;
         let g = &l.geometry;
         let s = Slice::axis(axis, at, &region(g, &self.region)?, self.px);
         let t = Instant::now();

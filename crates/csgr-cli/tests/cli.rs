@@ -274,3 +274,42 @@ fn level_stops_at_a_level_of_the_hierarchy() {
     let v = json(&o);
     assert_eq!(v[0]["text"], "inside /TOP/REPLICA_1[1]", "{v}");
 }
+
+#[test]
+fn volume_opens_one_volume_as_the_geometry() {
+    let o = csgr(&["info", &root(), "--volume", "REPLICA", "--format", "json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = json(&o);
+    assert_eq!(v["world"], "REPLICA");
+    assert_eq!(
+        (v["depth"].as_u64(), v["instances"].as_u64()),
+        (Some(3), Some(120))
+    );
+    // Located in REPLICA's own frame, the path starting below it.
+    let o = csgr(&[
+        "--volume",
+        "REPLICA",
+        "locate",
+        &root(),
+        "0",
+        "0",
+        "0",
+        "--format",
+        "json",
+    ]);
+    let text = json(&o)[0]["text"].as_str().unwrap().to_string();
+    assert!(text.starts_with("inside /REPLICA"), "{text}");
+    let o = csgr(&["info", &root(), "--volume", "NOPE", "--format", "json"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        json(&o)["error"]
+            .as_str()
+            .unwrap()
+            .contains("no volume named NOPE")
+    );
+}

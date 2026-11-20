@@ -22,8 +22,8 @@ pub(crate) struct InfoArgs {
 }
 
 impl InfoArgs {
-    pub(crate) fn run(self) -> Result<u8, String> {
-        let l = load(&self.input)?;
+    pub(crate) fn run(self, open: &crate::common::Open) -> Result<u8, String> {
+        let l = load(&self.input, open)?;
         let g = &l.geometry;
         let world = &g.volumes[g.world as usize];
         let assembly_world = matches!(world.kind, csgr::geometry::VolumeKind::Assembly);

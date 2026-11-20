@@ -16,10 +16,16 @@ pub(crate) struct Loaded {
     pub(crate) build_s: f64,
 }
 
+/// How to open the geometry once built: options every command shares.
+pub(crate) struct Open {
+    /// `--volume`: a logical volume opened as the world.
+    pub(crate) volume: Option<String>,
+}
+
 /// Read and build `path`: `.gdml` through the GDML reader, `.csgr.json` (the PyROOT
 /// exporter's file) through csgr-root. A `.root` file is refused with the command that
 /// exports it.
-pub(crate) fn load(path: &Path) -> Result<Loaded, String> {
+pub(crate) fn load(path: &Path, open: &Open) -> Result<Loaded, String> {
     let name = path.to_string_lossy().to_ascii_lowercase();
     let t = Instant::now();
     let (geometry, reader, notices, read_s) = if name.ends_with(".gdml") {
@@ -56,6 +62,21 @@ pub(crate) fn load(path: &Path) -> Result<Loaded, String> {
             path.display()
         ));
     };
+    let mut geometry = geometry;
+    if let Some(name) = &open.volume {
+        let found = geometry.volumes_named(name);
+        let Some(&v) = found.first() else {
+            return Err(format!("--volume: no volume named {name}"));
+        };
+        if found.len() > 1 {
+            eprintln!(
+                "{} volumes are named {name} (division cells, or names ROOT repeats): \
+                 opened the first",
+                found.len()
+            );
+        }
+        geometry.open_volume(v)?;
+    }
     let build_s = t.elapsed().as_secs_f64() - read_s;
     eprintln!(
         "loaded {} ({} volumes, {} placements) in {:.2} s",
@@ -64,6 +85,13 @@ pub(crate) fn load(path: &Path) -> Result<Loaded, String> {
         geometry.placements.len(),
         read_s + build_s
     );
+    if open.volume.is_some() {
+        eprintln!(
+            "opened volume {} ({} instances below it)",
+            geometry.volumes[geometry.world as usize].name,
+            geometry.instances()
+        );
+    }
     if !notices.is_empty() {
         eprintln!(
             "{} notices (csgr info {} lists them)",

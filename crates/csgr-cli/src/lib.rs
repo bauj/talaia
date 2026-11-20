@@ -26,6 +26,10 @@ struct Cli {
     /// Worker threads (default: all cores).
     #[arg(long, global = true)]
     threads: Option<usize>,
+    /// Open one logical volume as the geometry, in its own frame, with everything it
+    /// holds (a name as written, or without ROOT's 0x… suffix).
+    #[arg(long, global = true)]
+    volume: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -59,6 +63,7 @@ where
     };
     let cmd = cli.cmd;
     let json = cmd.json();
+    let open = common::Open { volume: cli.volume };
     // A pool for this run only, so every call in one process gets the threads it asks
     // for.
     let result = match cli.threads {
@@ -66,8 +71,8 @@ where
             .num_threads(n)
             .build()
             .map_err(|e| format!("--threads: {e}"))
-            .and_then(|pool| pool.install(move || run(cmd))),
-        None => run(cmd),
+            .and_then(|pool| pool.install(move || run(cmd, &open))),
+        None => run(cmd, &open),
     };
     match result {
         Ok(code) => code,
@@ -95,11 +100,11 @@ impl Cmd {
     }
 }
 
-fn run(cmd: Cmd) -> Result<u8, String> {
+fn run(cmd: Cmd, open: &common::Open) -> Result<u8, String> {
     match cmd {
-        Cmd::Info(a) => a.run(),
-        Cmd::Locate(a) => a.run(),
-        Cmd::Trace(a) => a.run(),
-        Cmd::Slice(a) => a.run(),
+        Cmd::Info(a) => a.run(open),
+        Cmd::Locate(a) => a.run(open),
+        Cmd::Trace(a) => a.run(open),
+        Cmd::Slice(a) => a.run(open),
     }
 }
