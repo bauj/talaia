@@ -1,9 +1,10 @@
 # CSGRenderer: design note
 
 Status: draft, 2026-11-19 (third version: after a review focused on ROOT support, then
-refocused on interactivity and editing, with no tie to any particular CAD tool). Nothing is
-built yet. This note fixes the scope, the data model, the tracing contract, the interactive
-editing and what is taken from llevant, before any code.
+refocused on interactivity and editing, with no tie to any particular CAD tool). This note
+fixes the scope, the data model, the tracing contract, the interactive editing and what is
+taken from llevant. Updated 2026-11-20 as milestones 1 and most of 2 were built; what is
+built so far is listed in section 12.
 
 Statements marked *(to verify)* come from the review without having been checked in source.
 
@@ -172,7 +173,13 @@ Then, sharing their lowering with ROOT (section 3.2):
     them); along ρ and φ it is measured from r = 0 and φ = 0. `number`, `<width>` and a
     `unit` on each value are required;
   - a divided volume holds nothing else; `unit` is required (Geant4);
-- `physvol` with `scale`.
+- `physvol` with `scale` (±1 on each axis, so a mirror at most);
+  - a mirror applies wherever the `physvol` is, in a `<volume>` or in an `<assembly>`, as
+    in Geant4. ROOT 6.40.02 drops it inside an `<assembly>` (the node matrix is the
+    identity, with no reflection) and keeps it inside a `<volume>`: a ROOT bug, measured
+    2026-11-20 on a minimal case (a box and an xtru in an assembly, scale z = −1). It is
+    the only place where our points disagree with ROOT's (section 12: geomAlice has 559
+    such mirrors, geomAlice_itsv 2).
 
 Read and ignored: `<matrix>`, optical surfaces, auxiliary data. Later: `<file>` (modular
 GDML), `<loop>`, `paramvol`, `multiUnion`. Every element that is not read is reported, never
@@ -358,16 +365,31 @@ Lowering rules:
   - A **degenerate edge** (equal vertices at both ends, as when an arb8 degenerates to a
     wedge or a tetrahedron) makes the face equation vanish identically: drop that face.
   - Repeated vertices also reduce the number of faces.
+  - `trd`, `para` and `trap` are lowered as arb8s with their own vertices (Geant4's
+    `G4Trap` formulas), as ROOT stores a TGeoTrap. A face is a plane when its four
+    corners are coplanar (relative 1e-9), else the quadric above.
 - **Polycone / polyhedra (TGeoPcon, TGeoPgon):**
   - one piece per z section: a cone or cylinder frustum (polycone), or a prism of n
     planar sides (polyhedra), with inner surfaces when rmin > 0;
+    - a polyhedra piece is the AND of its outer side planes, and, when rmin > 0, the OR
+      of its inner ones. Each side must span less than 180°;
+    - a polyhedra over a full turn needs no wedge: its sides already close it;
   - the pieces' union, ANDed with the φ wedge.
 
   Internal seams between pieces are harmless, because segments are labelled at midpoints.
-  `genericPolycone` (r, z) contours need a decomposition (later). Read ORANGE's
-  `SolidConverter` before writing these.
-- **xtru:** planar lateral faces; the polygon is split into convex pieces (ear clipping or
-  Hertel–Mehlhorn), and each piece is an AND. The solid is their OR.
+  `genericPolycone` (r, z) contours need a decomposition (later; until then it is an
+  unsupported solid). Read ORANGE's `SolidConverter` before writing it.
+- **Cones** are written about the point (0, 0, z0) of each section, so that small slopes
+  keep their precision.
+- **xtru:** planar lateral faces; the polygon is split into convex pieces (ear clipping,
+  then Hertel–Mehlhorn merging), and each piece is an AND. The solid is their OR. A
+  self-crossing polygon cannot be split and is an unsupported solid.
+- **Built in** `csgr::solid` (2026-11-20): `Solid` holds each solid in the engine's terms
+  (half lengths in mm, radians), `lower` gives its program and `bbox` its box. The GDML
+  reader converts to it, and so will the ROOT reader. Booleans, `scaledSolid` and
+  `reflectedSolid` are lowered by `csgr::geometry::Builder`, which moves the operand's
+  shapes with `Shape::to_parent`. A solid that cannot be lowered keeps its reason and is
+  reported; points it may decide are `Unsupported` (section 6).
 - **Booleans:**
   - `union(A, B)` = `A | B'`;
   - `intersection(A, B)` = `A & B'`;
@@ -412,9 +434,10 @@ Lowering rules:
       - a boolean inside a rotated physvol.
 
       For each scene the test checks the node matrices and 2000 located points. A guard
-      checks that the swapped convention fails every case.
+      checks that the swapped convention fails every case. The same files go through the
+      reader (since 2026-11-19), and through the reader, the engine build, the lowering
+      and the brute-force `locate` (`engine_locates_as_root`, since 2026-11-20).
     - Still to do:
-      - feed the same `.gdml` files through the reader once it exists;
       - the Geant4 oracle, which is not installed yet;
       - physvol scales other than ±1, which ROOT handles inconsistently (per SHAPER).
   - **ROOT exporter:** raw matrices, so there is no convention to guess. Test that a node's
@@ -1115,6 +1138,20 @@ The crate prefix `csgr` is a proposal.
   - Pin a ROOT version that has the reflection fix.
   - Exclude points in MANY overlap regions from exact comparison, or compare them only on
     the CPU with all four rules.
+- **GDML points against ROOT** (built 2026-11-20), until the exporter exists:
+  - `tools/oracle/gdml_points.py` imports a GDML file into ROOT and locates random
+    points with `FindNode`. Half are uniform in the world's box (×1.05), half in the box
+    of a node reached by a random descent.
+  - **`CdTop()` before each `FindNode`.** ROOT searches from the navigator's current
+    node, so from inside a daughter it finds the daughter's part outside its mother
+    (seen on tank, Alice's HALL, ATLAS's CRYO).
+  - `examples/points` compares them with the brute-force `locate`. A point matches when
+    the depth and the volume names agree (ROOT's `0x…` suffixes stripped), and the node
+    matrices or the copy numbers agree (ROOT numbers division copies from 1). A point in
+    an overlap matches when ROOT's node is one of the daughters involved.
+  - `crates/csgr-gdml/tests/points.rs` replays 7 golden files of 2000 points each
+    (rootgeom, colis_1, parallel_world, tank, station2, lego, testoptical; 1.1 MB). It
+    reads the GDML from `CSGR_TEST_GDML` and is skipped when the files are missing.
 - **Oracle against Geant4:** geant4_pybind, `G4GDMLParser` +
   `G4Navigator::LocateGlobalPointAndSetup`. This is the reference for GDML's transform
   convention and for assemblies as Geant4 imprints them.
@@ -1173,7 +1210,7 @@ Visualising it is one of the project's goals.
   - CPU and GPU renders, previews and still views;
   - the check, by pass.
 - **Correctness on it:** points against ROOT's `FindNode`, and placements against
-  ROOT's node matrices, as the reader already does for 13 smaller files.
+  ROOT's node matrices, as for the smaller files.
 - **It may contain overlaps.** They are findings, not test failures. The checker's report
   on ATLAS is kept, compared with TGeoChecker's, and each difference is explained. The
   planted-fault tests (milestone 4) are what prove the checker; ATLAS shows what it
@@ -1184,6 +1221,59 @@ Visualising it is one of the project's goals.
   divisionvol (task #30): 9,258 volumes, 97,221 placements once divisions are expanded,
   29,046,948 physical instances and depth 12, as ROOT. Its 28,259 division copies match
   ROOT's nodes (cell shapes and matrices, relative 1e-13).
+- **Timings on it** (this machine, release build, one thread):
+
+  | date, commit | step | time | peak memory |
+  |---|---|---|---|
+  | 2026-11-20, before `ca73cef` | GDML read | 1.37–1.5 s | 487 MB |
+  | 2026-11-20, `ca73cef` | GDML read (XML tree borrowing from the source) | 0.87–1.0 s | 257 MB |
+  | 2026-11-20, `4538c29` | engine build (lowering included) | 0.08 s | |
+  | 2026-11-20, `4538c29` | brute-force `locate` | ~1–2 µs per point | |
+
+  The build gives 9,459 solids (none unsupported), 54,907 shapes, 73,965 program words,
+  9,459 volumes and 97,221 placements. At 257 MB, the source is 26 MB, the XML tree 107 MB
+  (freed after reading) and the reader's document 72 MB. For scale only, PyROOT's
+  `TGeoManager.Import` with a small dump takes ~9.5 s wall, Python start-up and
+  voxelisation included.
+- **Points on it** (`4538c29`, 20,000 points against ROOT's `FindNode`): no mismatch.
+  8,074 match, 3,880 are outside, and 8,046 are in overlaps where ROOT's node is one of
+  the daughters involved. The main overlapping pairs:
+  - MUC1/MUCH with WSEC, in OUTE;
+  - CRYO with TILE (and HEND, ACCB, ENDE), in CENT;
+  - INAF with XTRT, ZEND and SCTT, in INNE;
+  - PIXB with PIXE.
+
+  They are probably MANY envelopes of the original geometry, which GDML cannot carry and
+  ROOT's export dropped. They are findings, to compare with TGeoChecker once the checker
+  exists.
+
+**Progress on milestone 2** (2026-11-20):
+
+- Done:
+  - the GDML reader for every solid of section 3.1, materials, divisions and replicas;
+  - lowering (`csgr::solid`), the geometry model (`csgr::geometry`) and the GDML build
+    (`csgr_gdml::build`), where a division cell is a clone of the cell volume sharing its
+    placements;
+  - brute-force `locate` (`csgr::reference`) with the rules of section 6;
+  - the ROOT oracle on GDML points (section 11).
+- Results on the 22 test files in `~/SHAPER_tests/CSG/root_tests`:
+  - 20 read. geomD0 stops on ELA30x1, whose polycone turns back in z, as ROOT does; two
+    files hold tessellated solids, which are out of scope;
+  - on 20,000 points per file, every point agrees with ROOT, or is in an overlap where
+    ROOT's node is one of the daughters, except 28 points on geomAlice and 6 on
+    geomAlice_itsv. Those come from ROOT's dropped mirrors inside assemblies (section
+    3.1): simulating the bug in the comparison (`ROOT_ASSEMBLY_MIRRORS=drop`) removes
+    them all;
+  - unsupported solids: three self-crossing xtrus in each Alice file, robot.gdml's 9
+    cones with negative radii and station1.gdml's 13 tubes with rmin ≥ rmax (both files
+    have `_fixed` versions).
+- Remaining:
+  - the PyROOT exporter and `csgr-root`;
+  - the Geant4 oracle (not installed);
+  - lowering genericPolycone;
+  - checking against ROOT what it does with ellipsoid cuts (no test file has one; we
+    follow `G4Ellipsoid`), robot.gdml's negative cones and station1.gdml's rmin ≥ rmax
+    tubes.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.
@@ -1215,8 +1305,7 @@ Visualising it is one of the project's goals.
    - rebuilds with byte identity.
 8. **Later:**
    - the Python module;
-   - polycone, polyhedra and xtru if not done in milestone 2;
-   - genericPolycone, multiUnion;
+   - genericPolycone (if not done in milestone 2), multiUnion;
    - residual programs for GEOUNED booleans (octrees are in section 7);
    - volumes, fingerprints;
    - **scores and tallies projected on the geometry** (section 1): per-volume values and
