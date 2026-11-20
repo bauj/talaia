@@ -12,3 +12,6 @@ quick-xml = "0.41"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+csgr-oracle = { path = "../csgr-oracle" }

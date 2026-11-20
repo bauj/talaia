@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Points located by ROOT in a GDML file, for the brute-force locate (design.md §11).
+"""Points located by ROOT's FindNode, for the brute-force locate (design.md §11).
+
+The input is a `.gdml` file (read by ROOT's GDML reader), a `.root` file or a `.C`
+macro, loaded as `tools/root-export/export.py` loads it.
 
 Writes `<out>/<stem>.points`, one line per point, lengths in mm:
 
@@ -14,12 +17,17 @@ box of a node reached by a random descent, so that every depth is sampled.
 
 Run with a ROOT that has PyROOT, e.g. SALOME's:
     source .../SALOME-9.16.0-native-FD44/env_launch.sh
-    python3 tools/oracle/gdml_points.py ~/SHAPER_tests/CSG/root_tests/rootgeom.gdml
+    python3 tools/oracle/points.py ~/SHAPER_tests/CSG/root_tests/rootgeom.gdml
 """
 
 import argparse
+import os
 import pathlib
 import random
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "root-export"))
+from export import load  # noqa: E402
 
 
 def box_points(ROOT, nav, rng, n):
@@ -45,10 +53,58 @@ def box_points(ROOT, nav, rng, n):
     return out
 
 
+FORGET = """
+void csgr_forget_last_node(TGeoNavigator *nav) {
+   static TClass *c = TClass::GetClass("TGeoNavigator");
+   static Long_t last = c->GetDataMemberOffset("fLastNode");
+   static Long_t next = c->GetDataMemberOffset("fNextNode");
+   *reinterpret_cast<TGeoNode **>(reinterpret_cast<char *>(nav) + last) = nullptr;
+   *reinterpret_cast<TGeoNode **>(reinterpret_cast<char *>(nav) + next) = nullptr;
+}
+"""
+
+
+def fresh_state(ROOT, geo, nav, rng):
+    """A function that puts the navigator back as it is before its first search.
+
+    Between overlapping MANY nodes of equal depth, FindNode prefers the node it found
+    last (TGeoNavigator::FindInCluster gives priority to fLastNode and fNextNode), and
+    that choice also outlives ResetState. Measured on tank.C: a point in tp and tp1 is
+    in tp (the first defined) on a fresh navigator, in tp1 after any point found in
+    tp1. The rule we compare with is the history-free one, so before each point the
+    two members are cleared (through TClass offsets: they have no setter) and a point
+    of the top volume's own material is searched, which resets the rest.
+    """
+    if not hasattr(ROOT, "csgr_forget_last_node"):
+        ROOT.gInterpreter.Declare(FORGET)
+    top = geo.GetTopVolume().GetShape()
+    o = top.GetOrigin()
+    half = [top.GetDX(), top.GetDY(), top.GetDZ()]
+    rest = None
+    for k in range(2000):
+        if k < 8:
+            q = [o[i] + (0.999 if (k >> i) & 1 else -0.999) * half[i] for i in range(3)]
+        else:
+            q = [o[i] + (2 * rng.random() - 1) * half[i] for i in range(3)]
+        nav.CdTop()
+        if geo.FindNode(*q) is not None and not geo.IsOutside() and nav.GetLevel() == 0:
+            rest = q
+            break
+
+    def forget():
+        ROOT.csgr_forget_last_node(nav)
+        if rest is not None:
+            nav.CdTop()
+            geo.FindNode(*rest)
+            ROOT.csgr_forget_last_node(nav)
+
+    return forget
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("gdml", nargs="+", type=pathlib.Path)
+    ap.add_argument("input", type=pathlib.Path, help=".gdml, .root or .C")
     ap.add_argument("-n", type=int, default=20000, help="points per file")
     ap.add_argument("--seed", type=int, default=20261120)
     ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("points"),
@@ -56,12 +112,11 @@ def main():
     args = ap.parse_args()
 
     import ROOT
-    ROOT.gErrorIgnoreLevel = ROOT.kWarning
     args.out.mkdir(parents=True, exist_ok=True)
-    for path in args.gdml:
+    # One input per run: a macro may not build a second geometry in the same process.
+    for path in [args.input]:
         rng = random.Random(f"{args.seed}:{path.name}")
-        ROOT.TGeoManager.SetVerboseLevel(0)
-        geo = ROOT.TGeoManager.Import(str(path))
+        geo = load(path)
         nav = geo.GetCurrentNavigator()
         top = geo.GetTopVolume().GetShape()
         o = top.GetOrigin()
@@ -69,10 +124,12 @@ def main():
         pts = [[round(10.0 * (o[i] + (2 * rng.random() - 1) * 1.05 * half[i]), 4)
                 for i in range(3)] for _ in range(args.n // 2)]
         pts += box_points(ROOT, nav, rng, args.n - len(pts))
+        forget = fresh_state(ROOT, geo, nav, rng)
         lines = [f"# ROOT {ROOT.gROOT.GetVersion()} on {path.name}, seed {args.seed}"]
         for x, y, z in pts:
             # FindNode searches from the navigator's current node: from inside a daughter
             # it would find the daughter's part outside its mother. Start from the top.
+            forget()
             nav.CdTop()
             node = geo.FindNode(x / 10.0, y / 10.0, z / 10.0)
             if node is None or geo.IsOutside():
@@ -90,6 +147,9 @@ def main():
         out = args.out / f"{path.stem}.points"
         out.write_text("\n".join(lines) + "\n")
         print(f"{out}: {len(pts)} points")
+    sys.stdout.flush()
+    # PyROOT and ROOT both own the geometry's objects; skip the teardown that crashes.
+    os._exit(0)
 
 
 if __name__ == "__main__":

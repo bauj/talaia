@@ -655,13 +655,25 @@ impl Reader {
                 starttheta: self.num_or(el, "starttheta", 0.0, a)?,
                 deltatheta: self.req(el, "deltatheta", a)?,
             },
-            "torus" => Shape::Torus {
-                rmin: self.num_or(el, "rmin", 0.0, l)?,
-                rmax: self.req(el, "rmax", l)?,
-                rtor: self.req(el, "rtor", l)?,
-                startphi: self.num_or(el, "startphi", 0.0, a)?,
-                deltaphi: self.req(el, "deltaphi", a)?,
-            },
+            "torus" => {
+                let (rmin, rmax) = (self.num_or(el, "rmin", 0.0, l)?, self.req(el, "rmax", l)?);
+                if rmin >= rmax {
+                    self.notice(
+                        el,
+                        format!(
+                            "torus rmin {rmin} ≥ rmax {rmax}: an empty solid, as ROOT reads it \
+                             (Geant4 refuses it)"
+                        ),
+                    );
+                }
+                Shape::Torus {
+                    rmin,
+                    rmax,
+                    rtor: self.req(el, "rtor", l)?,
+                    startphi: self.num_or(el, "startphi", 0.0, a)?,
+                    deltaphi: self.req(el, "deltaphi", a)?,
+                }
+            }
             "eltube" => Shape::Eltube {
                 dx: self.req(el, "dx", l)?,
                 dy: self.req(el, "dy", l)?,

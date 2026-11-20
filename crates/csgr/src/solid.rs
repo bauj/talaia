@@ -105,7 +105,8 @@ pub enum Solid {
         theta_start: f64,
         theta_delta: f64,
     },
-    /// Tube radii `rmin`, `rmax` about the circle of radius `rtor` in the z = 0 plane.
+    /// Tube radii `rmin`, `rmax` about the circle of radius `rtor` in the z = 0 plane;
+    /// empty when rmin ≥ rmax.
     Torus {
         rmin: f64,
         rmax: f64,
@@ -176,6 +177,18 @@ pub enum Solid {
     GenericPolycone {
         phi: Phi,
         points: Vec<[f64; 2]>,
+    },
+    /// The points p with `(p − point)·normal < 0` (TGeoHalfSpace). Unbounded: only
+    /// meant as a boolean operand.
+    HalfSpace {
+        point: Vec3,
+        normal: Vec3,
+    },
+    /// A solid the reader could describe only by a box in its frame (a ROOT class with
+    /// no lowering): never lowered, `what` says what it is.
+    Unsupported {
+        what: String,
+        bbox: Aabb,
     },
     /// Solid `solid` seen through `transform` (this solid's frame → that solid's
     /// frame, the engine direction): scaled and reflected solids.
@@ -369,7 +382,13 @@ pub fn lower(solid: &Solid, out: &mut impl ShapeSink) -> Result<Expr, String> {
             rtor,
             phi,
         } => {
-            radii(rmin, rmax)?;
+            // rmin ≥ rmax leaves nothing between the two tori: an empty solid, as ROOT
+            // reads it (TGeoTorus::Contains; Geant4 refuses it). The readers notice it.
+            if !(rmin >= 0.0 && rmax > 0.0 && rmax.is_finite() && rmin.is_finite()) {
+                return Err(format!(
+                    "torus radii must have rmin ≥ 0 and rmax > 0 (rmin {rmin}, rmax {rmax})"
+                ));
+            }
             positive(&[rtor], "torus radius")?;
             let mut e = vec![Expr::neg(
                 s.add(Shape::torus([0.0; 3], 2, rtor, rmax, rmax)?),
@@ -565,6 +584,14 @@ pub fn lower(solid: &Solid, out: &mut impl ShapeSink) -> Result<Expr, String> {
             ]))
         }
         Solid::GenericPolycone { .. } => Err("genericPolycone is not lowered yet".into()),
+        Solid::HalfSpace { point, normal } => {
+            if !(normal.iter().any(|&c| c != 0.0) && normal.iter().all(|c| c.is_finite())) {
+                return Err("half-space normal must be finite and not zero".into());
+            }
+            let d = normal[0] * point[0] + normal[1] * point[1] + normal[2] * point[2];
+            Ok(Expr::neg(s.add(Shape::plane(normal, d))))
+        }
+        Solid::Unsupported { ref what, .. } => Err(format!("{what} is not supported")),
         Solid::Transformed { .. } | Solid::Boolean { .. } => {
             Err("a transformed or boolean solid is lowered by the geometry builder".into())
         }
@@ -1176,7 +1203,10 @@ pub fn bbox(solid: &Solid) -> Aabb {
             let hi = points.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p[1]));
             b(r, r, lo, hi)
         }
-        Solid::Transformed { .. } | Solid::Boolean { .. } => Aabb::INFINITE,
+        Solid::Unsupported { bbox, .. } => bbox,
+        Solid::HalfSpace { .. } | Solid::Transformed { .. } | Solid::Boolean { .. } => {
+            return Aabb::INFINITE;
+        }
     };
     r.widen()
 }

@@ -194,9 +194,14 @@ silently dropped.
 
 ### 3.2 ROOT: PyROOT exporter → `.csgr.json` (or CBOR)
 
-`tools/root-export/export.py` opens a `.root` file (or runs a macro), takes `gGeoManager`
-and walks it through ROOT's **public API**. It writes one versioned file
-(`{"format": "csgr-root", "version": 1, "units": "cm", ...}`), which Rust reads with serde.
+`tools/root-export/export.py` opens a `.root` file, a `.gdml` file (through ROOT's own
+GDML reader) or runs a `.C` macro, takes `gGeoManager` and walks it through ROOT's
+**public API**, from the top volume. It writes one versioned JSON file
+(`{"format": "csgr-root", "version": 1, "units": {"length": "cm", "angle": "deg",
+"density": "g/cm3"}, ...}`), which `csgr-root` reads with serde (a Rust library that
+generates the reading code from the structs that describe the file). The values are
+ROOT's own (cm, degrees, raw matrices); `csgr-root` converts them to mm and radians.
+Built 2026-11-20; the docstring of `export.py` is the format's reference.
 
 **What it writes:**
 - **Shapes:** the class name and its parameters through the getters (`GetRmin`, `GetDz`,
@@ -211,7 +216,29 @@ and walks it through ROOT's **public API**. It writes one versioned file
   differ (TGeoVolumeMulti). The finder type is kept as information.
 - **Materials:** name, density, elements and fractions.
 - **Unsupported shapes:** listed loudly, and the export fails unless `--allow-unsupported`.
-  They are never replaced by a box.
+  With it, each is written with its class and its box only, and the engine keeps it as an
+  unsupported solid: points it may hold are `Unsupported` (section 6), never inside a box.
+
+As built:
+
+- **Shapes and volumes are told apart by object** (`ROOT.addressof`), not by name or
+  number: the cells of a TGeoVolumeMulti share both.
+- **Shape kinds:** each shape is written with its `root_class` and a `kind`. TGeoTube and
+  TGeoTubeSeg are both `tube`, TGeoCone and TGeoConeSeg both `cone` (φ 0 to 360 when
+  whole); TGeoArb8, TGeoTrap and TGeoGtra are all `arb8`, by their 8 vertices
+  (`GetVertices`), since ROOT's `Contains` uses only those.
+- **A TGeoBBox keeps its origin:** a box built with an origin is centred there, and
+  `Contains` uses it. Other classes compute their origin from their box and ignore it.
+- **Matrices** are `GetRotationMatrix` and `GetTranslation` (local → mother), `null` for
+  the identity. A matrix with a scale is written from the images of the basis through
+  `LocalToMaster`, the map navigation uses.
+- **Divisions:** each copy (TGeoNodeOffset) is a plain node; its `GetMatrix()` is that
+  copy's matrix, and its volume is its own cell when the cells differ.
+- **Run-time shapes** (negative parameters, taken from the mother) are marked
+  `"runtime": true`. ROOT resolves them into a copy per node where it can; robot.C's 9
+  "Effect" cones are ones ROOT cannot resolve ("invalid mother"), so they stay
+  unsupported, as undefined geometry.
+- **Speed:** 1.4–3 s per file, mostly ROOT's start-up; ATLAS from its GDML in 7.8 s.
 
 pyg4ometry's `io/ROOTTGeo.py` is a checklist of TGeo classes and their getters, not a
 dependency. It replaces unknown shapes with their bounding box, has a TODO on boolean units,
@@ -349,6 +376,9 @@ Lowering rules:
   deltatheta. θ = 90° is the plane z = 0, and θ = 0 or 180° adds nothing.
 - **`rmin` = 0** leaves the inner surface out. The rmin of a torus is a second torus with the
   same major radius.
+- **A torus with rmin ≥ rmax** is empty, as ROOT reads it (`TGeoTorus::Contains`; Geant4
+  refuses it): the same AND of the two tori holds nothing. Both readers give a notice.
+  station1 has 13 such tori; with them empty, all its points agree with ROOT (2026-11-20).
 - **`cutTube` / TGeoCtub:** a tube whose end planes are replaced by the cut planes through
   (0, 0, ∓dz), normals normalised by the engine. The reader keeps the normals as written and
   unitless; ROOT's GDML reader multiplies them by lunit, which keeps their direction.
@@ -480,6 +510,15 @@ documentation):
 
 Rules 1–3 are local to one level and are applied by the tracer at every level. Rule 4 means
 descending into every overlapping MANY candidate and comparing depths.
+
+**ROOT's own tie-break depends on history** (measured 2026-11-20 on tank.C, read in
+`TGeoNavigator::FindInCluster`). Between MANY candidates of equal depth, `FindNode` gives
+priority to the node the navigator found last, or went down into last (`fLastNode`,
+`fNextNode`), which `ResetState` does not clear. A point in both tp and tp1 is in tp, the
+first defined, on a fresh navigator, and in tp1 after any point found in tp1. ROOT also
+compares depth as "virtual" depth first (levels minus those sharing the mother's
+medium). We keep rule 3 as written, which is ROOT's answer without history, and the oracle
+resets the navigator before each point (section 11).
 - **CPU:** all four rules.
 - **GPU:** rules 1–3 only.
 
@@ -1108,6 +1147,8 @@ csgr          engine: geometry model, solid lowering, trace, classify, views, ch
 csgr-gdml     GDML reader (XML + expressions + units) → csgr::Geometry, with source
               positions; lossless GDML edits and a GDML writer
 csgr-root     reader of the exporter's versioned format (serde) → csgr::Geometry
+csgr-oracle   tests and tools only: ROOT points files, compared with the brute-force
+              locate by the same rules for GDML and ROOT inputs (section 11)
 csgr-render   colours, shading, PNG
 csgr-gpu      wgpu first hits
 csgr-scene    rules, hiding, looks, edit list and undo history, the geometry cache (8.7)
@@ -1138,20 +1179,33 @@ The crate prefix `csgr` is a proposal.
   - Pin a ROOT version that has the reflection fix.
   - Exclude points in MANY overlap regions from exact comparison, or compare them only on
     the CPU with all four rules.
-- **GDML points against ROOT** (built 2026-11-20), until the exporter exists:
-  - `tools/oracle/gdml_points.py` imports a GDML file into ROOT and locates random
-    points with `FindNode`. Half are uniform in the world's box (×1.05), half in the box
-    of a node reached by a random descent.
+- **Points against ROOT** (built 2026-11-20):
+  - `tools/oracle/points.py` loads a GDML file, a `.root` file or a macro into ROOT, as
+    the exporter does, and locates random points with `FindNode`. Half are uniform in the
+    world's box (×1.05), half in the box of a node reached by a random descent.
+  - **The navigator is reset before each point**, so that ties between MANY nodes are
+    decided as on a fresh navigator (section 6): `fLastNode` and `fNextNode` are cleared
+    through their `TClass` offsets (they have no setter), and a point of the top
+    volume's own material is located in between.
   - **`CdTop()` before each `FindNode`.** ROOT searches from the navigator's current
     node, so from inside a daughter it finds the daughter's part outside its mother
     (seen on tank, Alice's HALL, ATLAS's CRYO).
-  - `examples/points` compares them with the brute-force `locate`. A point matches when
+  - `csgr-oracle` compares them with the brute-force `locate`, for both readers
+    (`examples/points` in `csgr-gdml` and in `csgr-root`). A point matches when
     the depth and the volume names agree (ROOT's `0x…` suffixes stripped), and the node
     matrices or the copy numbers agree (ROOT numbers division copies from 1). A point in
     an overlap matches when ROOT's node is one of the daughters involved.
   - `crates/csgr-gdml/tests/points.rs` replays 7 golden files of 2000 points each
     (rootgeom, colis_1, parallel_world, tank, station2, lego, testoptical; 1.1 MB). It
     reads the GDML from `CSGR_TEST_GDML` and is skipped when the files are missing.
+  - `crates/csgr-root/tests/points.rs` replays 5 exports with 2000 points each, both
+    committed (1.2 MB), so it needs neither ROOT nor the inputs: the zoo, rootgeom, tank
+    (MANY), robot (TGeoGtra, run-time shapes) and colis_1 (composites, a `.root` file).
+- **ROOT zoo:** `tools/oracle/root_zoo.C` holds every class of section 3.2 (segmented
+  where it can be), composites of each operation with a half-space, scaled shapes (one
+  mirrored), a reflected node, an assembly placed twice, 12 division patterns (box x, y,
+  z; tube ρ, φ, z; cone z, φ; pcon φ, z; pgon φ, z) and MANY nodes over an ONLY one and
+  at different depths. All 40,000 points agree with ROOT (2026-11-20).
 - **Oracle against Geant4:** geant4_pybind, `G4GDMLParser` +
   `G4Navigator::LocateGlobalPointAndSetup`. This is the reference for GDML's transform
   convention and for assemblies as Geant4 imprints them.
@@ -1255,7 +1309,8 @@ Visualising it is one of the project's goals.
     (`csgr_gdml::build`), where a division cell is a clone of the cell volume sharing its
     placements;
   - brute-force `locate` (`csgr::reference`) with the rules of section 6;
-  - the ROOT oracle on GDML points (section 11).
+  - the ROOT oracle on points, for GDML files, `.root` files and macros (section 11);
+  - the PyROOT exporter and `csgr-root` (section 3.2).
 - Results on the 22 test files in `~/SHAPER_tests/CSG/root_tests`:
   - 20 read. geomD0 stops on ELA30x1, whose polycone turns back in z, as ROOT does; two
     files hold tessellated solids, which are out of scope;
@@ -1264,16 +1319,28 @@ Visualising it is one of the project's goals.
     geomAlice_itsv. Those come from ROOT's dropped mirrors inside assemblies (section
     3.1): simulating the bug in the comparison (`ROOT_ASSEMBLY_MIRRORS=drop`) removes
     them all;
-  - unsupported solids: three self-crossing xtrus in each Alice file, robot.gdml's 9
-    cones with negative radii and station1.gdml's 13 tubes with rmin ≥ rmax (both files
-    have `_fixed` versions).
+  - unsupported solids: three self-crossing xtrus in each Alice file and robot's 9
+    cones with negative radii (ROOT run-time shapes it cannot resolve). station1's 13
+    tori with rmin ≥ rmax (first written here as tubes) are empty, as in ROOT (section 5).
+- Results through the exporter (2026-11-20), 20,000 points per input, 36 inputs: every
+  point agrees with ROOT, or is in an overlap of ONLY nodes where ROOT's node is one of
+  them, or in an unsupported solid.
+  - The 11 ROOT tutorial macros that build their geometry locally (rootgeom, tank,
+    station1, station2, robot, lego, mp3player, building, south_gate, cheongwadae,
+    parallel_world) and the 3 `.root` test files. The macros place nearly every node
+    with `AddNodeOverlap`: their GDML copies lose that, which is why those show
+    overlaps that the macros do not.
+  - The 22 GDML test files read by ROOT and exported: 21 export (geomD0 makes ROOT abort
+    on ELA30x1). Alice agrees with no exception, since ROOT's own matrices carry its
+    assembly-mirror reading. ATLAS: read 0.08 s, build 0.05 s, the same 8,046 overlap
+    points as the GDML reader. The two tessellated solids are exported by their box with
+    `--allow-unsupported`.
 - Remaining:
-  - the PyROOT exporter and `csgr-root`;
   - the Geant4 oracle (not installed);
   - lowering genericPolycone;
-  - checking against ROOT what it does with ellipsoid cuts (no test file has one; we
-    follow `G4Ellipsoid`), robot.gdml's negative cones and station1.gdml's rmin ≥ rmax
-    tubes.
+  - checking ellipsoid cuts against ROOT (no test file has one; we follow `G4Ellipsoid`);
+  - the original atlas.root, d0.root and alice2.root, which the tutorial macros download
+    from root.cern: they hold the MANY flags the GDML exports lost.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.

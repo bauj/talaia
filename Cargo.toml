@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/csgr", "crates/csgr-gdml"]
+members = ["crates/csgr", "crates/csgr-gdml", "crates/csgr-oracle", "crates/csgr-root"]
 
 [workspace.package]
 version = "0.1.0"

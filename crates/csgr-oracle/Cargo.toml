@@ -1,0 +1,14 @@
+[package]
+name = "csgr-oracle"
+description = "Points located by ROOT, compared with csgr's brute-force locate (tests and tools)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+csgr = { path = "../csgr" }
+
+[lints]
+workspace = true
