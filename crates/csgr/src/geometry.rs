@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use crate::bbox::Aabb;
 use crate::expr::{self, Expr, Tri};
-use crate::locate::Search;
+use crate::locate::{GridMode, Search};
 use crate::solid::{self, BoolOp, Solid};
 use crate::surface::{Shape, Side};
 use crate::transform::Affine;
@@ -123,6 +123,12 @@ impl Geometry {
     /// The levels fast `locate` searches.
     pub fn search(&self) -> &Search {
         &self.search
+    }
+
+    /// Build the levels again, with octrees as `mode` says (built with
+    /// [`GridMode::Auto`]).
+    pub fn set_grid_mode(&mut self, mode: GridMode) {
+        self.search = Search::build(self, mode);
     }
 
     pub fn placements_of(&self, v: u32) -> &[Placement] {
@@ -387,7 +393,7 @@ impl Builder {
             tolerance: TOLERANCE,
             search: Search::default(),
         };
-        g.search = Search::build(&g);
+        g.search = Search::build(&g, GridMode::Auto);
         Ok(g)
     }
 }

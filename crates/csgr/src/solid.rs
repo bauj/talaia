@@ -1194,27 +1194,46 @@ pub fn bbox(solid: &Solid) -> Aabb {
         lo: [-x, -y, lo],
         hi: [x, y, hi],
     };
+    // A solid of revolution between radii `rin` and `rout` over `phi`: the box of that
+    // annular sector, z from `lo` to `hi`.
+    let ring = |rin: f64, rout: f64, phi: Phi, lo: f64, hi: f64| {
+        let [x0, x1, y0, y1] = sector(rin.max(0.0), rout, phi);
+        Aabb {
+            lo: [x0, y0, lo],
+            hi: [x1, y1, hi],
+        }
+    };
     let r = match *solid {
         Solid::Box { dx, dy, dz } => b(dx, dy, -dz, dz),
-        Solid::Tube { rmax, dz, .. } => b(rmax, rmax, -dz, dz),
-        Solid::Cone {
-            rmax1, rmax2, dz, ..
-        } => {
-            let r = rmax1.max(rmax2);
-            b(r, r, -dz, dz)
-        }
-        Solid::CutTube {
+        Solid::Tube {
+            rmin,
             rmax,
             dz,
+            phi,
+        } => ring(rmin, rmax, phi, -dz, dz),
+        Solid::Cone {
+            rmin1,
+            rmax1,
+            rmin2,
+            rmax2,
+            dz,
+            phi,
+        } => ring(rmin1.min(rmin2), rmax1.max(rmax2), phi, -dz, dz),
+        Solid::CutTube {
+            rmin,
+            rmax,
+            dz,
+            phi,
             low,
             high,
-            ..
         } => {
             let lift = |n: Vec3| rmax * n[0].hypot(n[1]) / n[2].abs();
-            b(rmax, rmax, -dz - lift(low), dz + lift(high))
+            ring(rmin, rmax, phi, -dz - lift(low), dz + lift(high))
         }
-        Solid::Sphere { rmax, .. } => b(rmax, rmax, -rmax, rmax),
-        Solid::Torus { rmax, rtor, .. } => b(rtor + rmax, rtor + rmax, -rmax, rmax),
+        Solid::Sphere { rmax, phi, .. } => ring(0.0, rmax, phi, -rmax, rmax),
+        Solid::Torus {
+            rmax, rtor, phi, ..
+        } => ring(rtor - rmax, rtor + rmax, phi, -rmax, rmax),
         Solid::Eltube { dx, dy, dz } => b(dx, dy, -dz, dz),
         Solid::Ellipsoid {
             ax,
@@ -1238,10 +1257,11 @@ pub fn bbox(solid: &Solid) -> Aabb {
                 hi: [a.hi[0], a.hi[1], dz],
             }
         }
-        Solid::Polycone { ref planes, .. } => {
+        Solid::Polycone { ref planes, phi } => {
             let r = planes.iter().fold(0.0f64, |m, p| m.max(p.rmax));
+            let rin = planes.iter().fold(f64::INFINITY, |m, p| m.min(p.rmin));
             let (lo, hi) = z_range(planes);
-            b(r, r, lo, hi)
+            ring(rin, r, phi, lo, hi)
         }
         Solid::Polyhedra {
             ref planes,
@@ -1251,8 +1271,10 @@ pub fn bbox(solid: &Solid) -> Aabb {
             let delta = if phi.is_full() { TAU } else { phi.delta };
             let c = (delta / sides.max(1) as f64 / 2.0).cos().max(1e-12);
             let r = planes.iter().fold(0.0f64, |m, p| m.max(p.rmax)) / c;
+            // rmin is an apothem: no point of the solid is nearer the axis.
+            let rin = planes.iter().fold(f64::INFINITY, |m, p| m.min(p.rmin));
             let (lo, hi) = z_range(planes);
-            b(r, r, lo, hi)
+            ring(rin, r, phi, lo, hi)
         }
         Solid::Xtru {
             ref polygon,
@@ -1285,11 +1307,12 @@ pub fn bbox(solid: &Solid) -> Aabb {
             let h = zmax + zc;
             b(dx * h, dy * h, -zc, zc)
         }
-        Solid::GenericPolycone { ref points, .. } => {
+        Solid::GenericPolycone { ref points, phi } => {
             let r = points.iter().fold(0.0f64, |m, p| m.max(p[0]));
+            let rin = points.iter().fold(f64::INFINITY, |m, p| m.min(p[0]));
             let lo = points.iter().fold(f64::INFINITY, |m, p| m.min(p[1]));
             let hi = points.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p[1]));
-            b(r, r, lo, hi)
+            ring(rin, r, phi, lo, hi)
         }
         Solid::Unsupported { bbox, .. } => bbox,
         Solid::HalfSpace { .. } | Solid::Transformed { .. } | Solid::Boolean { .. } => {
@@ -1297,6 +1320,52 @@ pub fn bbox(solid: &Solid) -> Aabb {
         }
     };
     r.widen()
+}
+
+/// `[xlo, xhi, ylo, yhi]` of the annular sector `rin ≤ ρ ≤ rout`, φ in `phi`: x and y
+/// are linear in ρ, so their extremes are at `rin` or `rout`, at the ends of the range
+/// or where φ crosses an axis (there at `rout`).
+fn sector(rin: f64, rout: f64, phi: Phi) -> [f64; 4] {
+    if phi.is_full() {
+        return [-rout, rout, -rout, rout];
+    }
+    let mut out = [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut grow = |r: f64, a: f64| {
+        let (sn, cs) = a.sin_cos();
+        out[0] = out[0].min(r * cs);
+        out[1] = out[1].max(r * cs);
+        out[2] = out[2].min(r * sn);
+        out[3] = out[3].max(r * sn);
+    };
+    let (a0, a1) = (phi.start, phi.start + phi.delta);
+    for r in [rin, rout] {
+        grow(r, a0);
+        grow(r, a1);
+    }
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let mut k = (a0 / quarter).ceil();
+    while k * quarter <= a1 {
+        // Exactly on the axis: cos and sin of k·π/2 rounded to 0 and ±1.
+        let (sn, cs) = match (k as i64).rem_euclid(4) {
+            0 => (0.0, 1.0),
+            1 => (1.0, 0.0),
+            2 => (0.0, -1.0),
+            _ => (-1.0, 0.0),
+        };
+        out[0] = out[0].min(rout * cs);
+        out[1] = out[1].max(rout * cs);
+        out[2] = out[2].min(rout * sn);
+        out[3] = out[3].max(rout * sn);
+        k += 1.0;
+    }
+    // Rounding of sin and cos near the ends: widen by a few ulps of rout.
+    let pad = 4.0 * f64::EPSILON * rout;
+    [out[0] - pad, out[1] + pad, out[2] - pad, out[3] + pad]
 }
 
 fn z_range(planes: &[ZPlane]) -> (f64, f64) {

@@ -13,6 +13,15 @@ fn main() {
     let doc = csgr_root::read_file(args[0].as_ref()).unwrap();
     let (g, _) = csgr_root::build(&doc).unwrap();
     let load = t0.elapsed().as_secs_f64();
+    let levels = g.search().levels();
+    let trees: Vec<_> = levels.iter().filter_map(|l| l.octree()).collect();
+    println!(
+        "{} levels, {} with an octree: {} nodes, {:.1} MB",
+        levels.len(),
+        trees.len(),
+        trees.iter().map(|t| t.node_count()).sum::<usize>(),
+        trees.iter().map(|t| t.bytes()).sum::<usize>() as f64 / 1e6
+    );
     let pts: Vec<csgr::Vec3> = csgr_oracle::read(args[1].as_ref())
         .unwrap()
         .into_iter()

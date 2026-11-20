@@ -9,6 +9,12 @@
 //!   finite boxes finds the candidates of a point; entries whose box is not finite are
 //!   always candidates. Volumes sharing their placements (division cells) share their
 //!   level.
+//! - **Octrees.** Where the daughters' boxes overlap a lot, a level also has an octree
+//!   ([`crate::octree`]) whose leaves keep only the daughters not false over them
+//!   (`eval_box` on the leaf mapped into the daughter's frame). Points inside its root
+//!   take their leaf's candidates, others the BVH's. [`GridMode`] says when one is
+//!   built; `Auto` follows llevant: considered where a sampled point lies in at least
+//!   8 boxes, kept where it at least halves the candidates.
 //! - **Exactly brute force.** Candidates are taken in entry order and their points
 //!   computed placement by placement, as brute force does, so the same solids see the
 //!   same points and the MANY rules see the same order. A box only skips daughters
@@ -24,15 +30,37 @@ use rayon::prelude::*;
 
 use crate::bbox::Aabb;
 use crate::bvh::Bvh;
+use crate::expr::{self, Tri};
 use crate::geometry::{Contains, Geometry, VolumeKind};
 use crate::intern;
+use crate::octree::{Octree, Params};
 use crate::reference::{Label, MAX_DEPTH, Status};
+use crate::surface::Side;
 use crate::transform::Affine;
 use crate::vec3::Vec3;
 
 const NONE: u32 = u32::MAX;
 /// Points per chunk of a batch (llevant's value).
 const CHUNK: usize = 2048;
+
+/// When levels get an octree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GridMode {
+    /// Where a sampled point lies in at least [`GRID_MIN_CANDIDATES`] daughter boxes,
+    /// kept if it at least halves the candidates.
+    #[default]
+    Auto,
+    /// Every level with daughters (tests).
+    Always,
+    Off,
+}
+
+/// llevant's values (`model.rs`, `build_grid`), to be measured again on detectors.
+const GRID_MIN_CANDIDATES: f64 = 8.0;
+const GRID_SAMPLES: usize = 2048;
+/// Octree budget per daughter, in u32 words (llevant's knee).
+const GRID_WORDS_PER_CELL: usize = 1024;
+const GRID_MAX_WORDS: usize = 1 << 24;
 
 /// A daughter of a level: a solid reached through a chain of placements.
 #[derive(Clone, Copy, Debug)]
@@ -53,15 +81,19 @@ pub struct Level {
     bvh: Bvh,
     /// Entries whose box is not finite.
     always: Vec<u32>,
+    /// Each entry's box in the volume's frame.
+    boxes: Vec<Aabb>,
+    grid: Option<Octree>,
     /// The longest chain of assemblies below the volume; more than [`MAX_DEPTH`] for a
     /// cycle of assemblies. Brute force gives up at the same depths.
     nest: u32,
 }
 
 impl Level {
-    fn build(g: &Geometry, v: u32) -> Level {
+    fn build(g: &Geometry, v: u32, mode: GridMode) -> Level {
         let mut l = Level::default();
         let mut boxes = Vec::new();
+        let mut to_local = Vec::new();
         flatten(
             g,
             v,
@@ -71,6 +103,7 @@ impl Level {
             &mut Vec::new(),
             &mut l,
             &mut boxes,
+            &mut to_local,
         );
         let mut finite = Vec::new();
         for (i, b) in boxes.iter().enumerate() {
@@ -83,7 +116,118 @@ impl Level {
             }
         }
         l.bvh = Bvh::build(&finite);
+        l.boxes = boxes;
+        if mode != GridMode::Off && !finite.is_empty() {
+            l.grid = l.build_grid(g, v, mode, &finite, &to_local);
+        }
         l
+    }
+
+    /// llevant's `build_grid`, without residual programs.
+    fn build_grid(
+        &self,
+        g: &Geometry,
+        v: u32,
+        mode: GridMode,
+        finite: &[(u32, Aabb)],
+        to_local: &[Affine],
+    ) -> Option<Octree> {
+        if mode == GridMode::Auto && (self.entries.len() as f64) < GRID_MIN_CANDIDATES {
+            return None;
+        }
+        // Sample points the way queries land: inside daughter boxes, seeded by the
+        // volume.
+        let mut rng = 0x9e3779b97f4a7c15u64 ^ (v as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let samples: Vec<Vec3> = (0..GRID_SAMPLES)
+            .map(|_| {
+                let b = finite[(next() * finite.len() as f64) as usize % finite.len()].1;
+                [0, 1, 2].map(|i| b.lo[i] + next() * (b.hi[i] - b.lo[i]))
+            })
+            .collect();
+        let mut bvh_cands = 0usize;
+        for &p in &samples {
+            self.bvh.query(p, |_| bvh_cands += 1);
+        }
+        let n = samples.len() as f64;
+        if mode == GridMode::Auto && (bvh_cands as f64) < GRID_MIN_CANDIDATES * n {
+            return None;
+        }
+        let root = finite.iter().fold(Aabb::EMPTY, |a, b| a.union(&b.1));
+        let mut edges: Vec<f64> = finite
+            .iter()
+            .map(|(_, b)| {
+                (0..3)
+                    .map(|a| b.hi[a] - b.lo[a])
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .collect();
+        edges.sort_by(f64::total_cmp);
+        let params = Params {
+            leaf_target: 2,
+            min_edge: (edges[edges.len() / 2] / 4.0).max(1e-3),
+            max_depth: 24,
+            max_words: (GRID_WORDS_PER_CELL * self.entries.len()).clamp(1 << 20, GRID_MAX_WORDS),
+            min_gain: if mode == GridMode::Always { 1.0 } else { 0.75 },
+        };
+        let tol = g.tolerance;
+        // Whether daughter `i` may hold a point of box `b` (in the volume's frame):
+        // false only where brute force would find it outside at every point of `b`.
+        let keep = |i: u32, b: &Aabb| {
+            let e = &self.entries[i as usize];
+            let info = &g.solids[e.solid as usize];
+            let lb = b.transformed(&to_local[i as usize]);
+            if !info.bbox.overlaps(&lb) {
+                return false;
+            }
+            if info.unsupported.is_some() {
+                return true;
+            }
+            let code = &g.code[info.code.start as usize..info.code.end as usize];
+            let v = expr::eval_box(code, &lb, &[], &mut |s, want_pos| match (
+                g.shapes[s as usize].side_over(&lb, tol),
+                want_pos,
+            ) {
+                (Side::On, _) => Tri::Unknown,
+                (Side::Pos, true) | (Side::Neg, false) => Tri::True,
+                _ => Tri::False,
+            });
+            v != Tri::False
+        };
+        // Every entry with a box: those with infinite ones are kept where they may
+        // hold points too.
+        let cands: Vec<u32> = (0..self.entries.len() as u32)
+            .filter(|&i| !self.boxes[i as usize].is_empty())
+            .collect();
+        let tree = Octree::build(root, &cands, keep, &params);
+        if mode == GridMode::Auto {
+            let mut grid_cands = 0usize;
+            for &p in &samples {
+                match tree.leaf(p) {
+                    Some(l) => {
+                        grid_cands += l
+                            .iter()
+                            .filter(|&&i| self.boxes[i as usize].contains(p))
+                            .count()
+                    }
+                    None => self.bvh.query(p, |_| grid_cands += 1),
+                }
+            }
+            if grid_cands as f64 > 0.5 * bvh_cands as f64 {
+                return None;
+            }
+        }
+        Some(tree)
+    }
+
+    /// The level's octree, if it has one.
+    pub fn octree(&self) -> Option<&Octree> {
+        self.grid.as_ref()
     }
 
     fn chain(&self, e: &Entry) -> &[u32] {
@@ -111,6 +255,7 @@ fn flatten(
     chain: &mut Vec<u32>,
     l: &mut Level,
     boxes: &mut Vec<Aabb>,
+    to_local: &mut Vec<Affine>,
 ) {
     if depth as usize > MAX_DEPTH {
         l.nest = MAX_DEPTH as u32 + 1;
@@ -123,7 +268,9 @@ fn flatten(
         let m = many || pl.many;
         chain.push(first + k as u32);
         match g.volumes[pl.volume as usize].kind {
-            VolumeKind::Assembly => flatten(g, pl.volume, &t2, m, depth + 1, chain, l, boxes),
+            VolumeKind::Assembly => {
+                flatten(g, pl.volume, &t2, m, depth + 1, chain, l, boxes, to_local)
+            }
             VolumeKind::Solid { solid, .. } => {
                 l.entries.push(Entry {
                     start: l.chains.len() as u32,
@@ -133,6 +280,7 @@ fn flatten(
                 });
                 l.chains.extend_from_slice(chain);
                 boxes.push(g.solids[solid as usize].bbox.transformed(&t2.inverse()));
+                to_local.push(t2);
             }
         }
         chain.pop();
@@ -149,7 +297,7 @@ pub struct Search {
 
 impl Search {
     /// Build the levels, in parallel.
-    pub fn build(g: &Geometry) -> Search {
+    pub fn build(g: &Geometry, mode: GridMode) -> Search {
         let mut keys: HashMap<(u32, u32), u32> = HashMap::new();
         let mut of_volume = vec![NONE; g.volumes.len()];
         let mut todo = Vec::new();
@@ -165,7 +313,17 @@ impl Search {
                     next
                 });
         }
-        let levels = todo.par_iter().map(|&v| Level::build(g, v)).collect();
+        // Largest first, so the long octree builds start early.
+        let mut order: Vec<usize> = (0..todo.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(g.placements_of(todo[i]).len()));
+        let built: Vec<(usize, Level)> = order
+            .par_iter()
+            .map(|&i| (i, Level::build(g, todo[i], mode)))
+            .collect();
+        let mut levels: Vec<Level> = (0..todo.len()).map(|_| Level::default()).collect();
+        for (i, l) in built {
+            levels[i] = l;
+        }
         Search { levels, of_volume }
     }
 
@@ -288,9 +446,19 @@ impl Geometry {
         let mut f = std::mem::take(&mut s.found[depth]);
         f.clear();
         s.candidates.clear();
-        lvl.bvh.query(q, |i| s.candidates.push(i));
-        s.candidates.extend_from_slice(&lvl.always);
-        s.candidates.sort_unstable();
+        match lvl.grid.as_ref().and_then(|t| t.leaf(q)) {
+            // In entry order already.
+            Some(leaf) => s.candidates.extend(
+                leaf.iter()
+                    .copied()
+                    .filter(|&i| lvl.boxes[i as usize].contains(q)),
+            ),
+            None => {
+                lvl.bvh.query(q, |i| s.candidates.push(i));
+                s.candidates.extend_from_slice(&lvl.always);
+                s.candidates.sort_unstable();
+            }
+        }
         for &i in &s.candidates {
             let e = &lvl.entries[i as usize];
             let mut ql = q;

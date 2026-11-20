@@ -841,3 +841,44 @@ fn xtrus() {
         .is_err()
     );
 }
+
+/// Sector boxes hold every point of their sector and are no larger than needed: ranges
+/// wrapping past 2π (ATLAS's 359.8° slices), ending exactly on an axis, hair-thin.
+#[test]
+fn sector_boxes_are_tight_and_hold_their_sectors() {
+    let mut rng = Rng(0x5DEECE66D);
+    for (start, delta) in [
+        (359.82421875, 0.3515625),
+        (357.1875, 5.625),
+        (0.0, 90.0),
+        (90.0, 180.0),
+        (-45.0, 10.0),
+        (170.0, 20.0),
+        (12.0, 1e-4),
+        (30.0, 300.0),
+    ] {
+        let p = phi(start, delta);
+        let (rin, rout) = (150.0, 197.0);
+        let [x0, x1, y0, y1] = sector(rin, rout, p);
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for _ in 0..20_000 {
+            let r = rin + rng.next() * (rout - rin);
+            let a = p.start + rng.next() * p.delta;
+            let q = [r * a.cos(), r * a.sin()];
+            assert!(
+                q[0] >= x0 && q[0] <= x1 && q[1] >= y0 && q[1] <= y1,
+                "{start}+{delta}: {q:?} outside {x0} {x1} {y0} {y1}"
+            );
+            for i in 0..2 {
+                lo[i] = lo[i].min(q[i]);
+                hi[i] = hi[i].max(q[i]);
+            }
+        }
+        // Tight: within 2 % of the extent sampled (plus a hair for thin sectors).
+        let slack = |a: f64, b: f64| (a - b).abs() <= 0.02 * rout;
+        assert!(
+            slack(x0, lo[0]) && slack(x1, hi[0]) && slack(y0, lo[1]) && slack(y1, hi[1]),
+            "{start}+{delta}: box {x0} {x1} {y0} {y1}, points {lo:?} {hi:?}"
+        );
+    }
+}

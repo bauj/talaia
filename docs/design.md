@@ -653,8 +653,16 @@ Fast path versus brute force (llevant's contract, kept):
     of it.
   - A volume gets an octree only where its candidates' boxes overlap a lot. llevant's
     threshold is a sampled mean of at least 8 boxes over a point. Candidates are the
-    daughters; the threshold is to be measured again on detector geometries, whose
-    boxes are tighter than MCNP's curved cells.
+    daughters. **Measured on ATLAS, D0 and Alice (2026-11-20), llevant's values are kept**
+    (threshold 8, smallest leaf a quarter of the median daughter box's smallest edge):
+    lower thresholds or smaller leaves gave at most 3–20 % per point for 3–20× the octree
+    memory and up to 8× the load time (section 12, milestone 3).
+  - **Boxes of φ-limited solids are their sector's box** (tube, cone, cutTube, sphere,
+    torus, polycone, polyhedra, genericPolycone): the extremes at both radii at the
+    range's ends and the outer radius at each axis inside it. Before that, the 1024 thin
+    φ slices of ATLAS's STAC all had the whole ring's box, and every point of the ring
+    was a candidate for each. A box is also part of a solid's definition for points
+    (`Geometry::contains` checks it first), so brute force uses the same boxes.
   - The octree is adaptive. Each leaf keeps only the daughters whose program is not false
     over the whole leaf (`eval_box`). Refinement goes best-first by volume × candidates,
     within a memory budget per daughter.
@@ -1435,11 +1443,29 @@ Visualising it is one of the project's goals.
 
   - Alice's brute force was 57 µs a point; the BVH alone brings it to 0.9 µs.
   - Both scale about 5–6× on 12 threads (6 cores): the gap is per point.
-  - **ATLAS needs the octree.** Per point, the BVH leaves ~27 candidates, ~24 of which
-    hold the point in their own box yet not in their solid: nested cylindrical shells and
-    cones, whose boxes all contain the bore. Brute force skips none of them either. An
-    octree keeping per leaf only the daughters not false over it (section 7) removes them,
-    as ROOT's voxels do.
+  - First guess, at that point: ATLAS needs the octree. Per point, the BVH left ~27
+    candidates, ~24 of which hold the point in their own box yet not in their solid.
+- **Octrees and sector boxes.** Counting the wasted evaluations per level showed where
+  they were: ~40 % in two ATLAS levels of 768 and 1024 φ slices (ECO1, STAC), whose
+  slices all had the whole ring's box (`solid::bbox` ignored φ), and most of the rest in
+  similar rings. The octree (`csgr::octree`, llevant's, without residual programs;
+  `GridMode::{Auto, Always, Off}`) helped Alice; sector boxes (section 7) fixed ATLAS:
+  wasted evaluations per point 23.7 → 3.4, candidates 26.8 → 6.6. Both are exact: the
+  fast path equals brute force in every grid mode on the random scenes, and all inputs
+  above give the same verdicts against ROOT.
+
+  | µs per point | ROOT, 1 thread | BVH | + octree | + sector boxes | ROOT, 12 threads | ours, 12 threads |
+  |---|---|---|---|---|---|---|
+  | atlas.root | 0.73–0.75 | 2.31–2.42 | 2.24 | 0.96 | 0.12 | 0.16 |
+  | d0.root | 0.36 | 0.86–0.89 | 0.83 | 0.68 | 0.07–0.08 | 0.12 |
+  | alice2.root | 0.55 | 0.88–0.90 | 0.39 | 0.38 | 0.10 | 0.064 |
+
+  Octrees (Auto): ATLAS 3 levels, 4.4 MB; D0 3, 4.2 MB; Alice 1, 10.7 MB. Load (read +
+  build, octrees included, all built before the first query for now): 0.27, 0.18 and
+  0.33 s, against ROOT's 2.1, 0.32 and 0.38 s.
+  - What remains on ATLAS and D0 is spread over busy shallow levels (each world,
+    ATLAS's OUTE) at 0.6–1.4 wasted evaluations per visit, below any octree threshold
+    worth its memory, and the cost per level and per evaluation. Not chased yet.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.
