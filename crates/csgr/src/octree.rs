@@ -248,6 +248,30 @@ impl Octree {
         Some(&self.items[n.first as usize..(n.first + n.len) as usize])
     }
 
+    /// Call `f(candidates, t0, t1)` for every leaf the line `o + t·d` crosses within
+    /// `[lo, hi]`. Leaf boxes are widened like daughter boxes, so rounding cannot open a
+    /// gap between neighbouring leaves.
+    pub fn walk(&self, o: Vec3, d: Vec3, lo: f64, hi: f64, mut f: impl FnMut(&[u32], f64, f64)) {
+        let mut stack = vec![(0u32, self.root)];
+        while let Some((n, b)) = stack.pop() {
+            let Some((a, z)) = b.widen().ray_range(o, d, lo, hi) else {
+                continue;
+            };
+            let node = self.nodes[n as usize];
+            if node.len != INNER {
+                f(
+                    &self.items[node.first as usize..(node.first + node.len) as usize],
+                    a,
+                    z,
+                );
+                continue;
+            }
+            for k in 0..8 {
+                stack.push((node.first + k as u32, child_box(&b, k)));
+            }
+        }
+    }
+
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }

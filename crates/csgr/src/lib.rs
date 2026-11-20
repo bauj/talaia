@@ -17,11 +17,15 @@ pub mod octree;
 pub mod reference;
 pub mod solid;
 pub mod surface;
+#[cfg(test)]
+mod testkit;
+pub mod trace;
 pub mod transform;
 pub mod vec3;
 
 pub use bbox::Aabb;
 pub use geometry::{Builder, Geometry};
 pub use locate::{GridMode, Locations};
+pub use trace::{Line, Segment, Tracing};
 pub use transform::{Affine, Kind, TransformError};
 pub use vec3::Vec3;

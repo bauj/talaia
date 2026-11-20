@@ -64,29 +64,29 @@ const GRID_MAX_WORDS: usize = 1 << 24;
 
 /// A daughter of a level: a solid reached through a chain of placements.
 #[derive(Clone, Copy, Debug)]
-struct Entry {
+pub(crate) struct Entry {
     /// Its chain in [`Level::chains`].
     start: u32,
     len: u32,
-    solid: u32,
+    pub(crate) solid: u32,
     /// The chain holds a MANY placement.
-    many: bool,
+    pub(crate) many: bool,
 }
 
 /// The daughters of a volume, assemblies opened, and their search structure.
 #[derive(Clone, Debug, Default)]
 pub struct Level {
-    entries: Vec<Entry>,
+    pub(crate) entries: Vec<Entry>,
     chains: Vec<u32>,
-    bvh: Bvh,
+    pub(crate) bvh: Bvh,
     /// Entries whose box is not finite.
-    always: Vec<u32>,
+    pub(crate) always: Vec<u32>,
     /// Each entry's box in the volume's frame.
-    boxes: Vec<Aabb>,
-    grid: Option<Octree>,
+    pub(crate) boxes: Vec<Aabb>,
+    pub(crate) grid: Option<Octree>,
     /// The longest chain of assemblies below the volume; more than [`MAX_DEPTH`] for a
     /// cycle of assemblies. Brute force gives up at the same depths.
-    nest: u32,
+    pub(crate) nest: u32,
 }
 
 impl Level {
@@ -230,7 +230,7 @@ impl Level {
         self.grid.as_ref()
     }
 
-    fn chain(&self, e: &Entry) -> &[u32] {
+    pub(crate) fn chain(&self, e: &Entry) -> &[u32] {
         &self.chains[e.start as usize..(e.start + e.len) as usize]
     }
 
@@ -530,7 +530,7 @@ impl Geometry {
     }
 }
 
-fn label(status: Status, path: Vec<u32>, mut involved: Vec<Vec<u32>>) -> Label {
+pub(crate) fn label(status: Status, path: Vec<u32>, mut involved: Vec<Vec<u32>>) -> Label {
     involved.sort_unstable();
     involved.dedup();
     Label {
@@ -540,7 +540,7 @@ fn label(status: Status, path: Vec<u32>, mut involved: Vec<Vec<u32>>) -> Label {
     }
 }
 
-const STATUSES: [Status; 6] = [
+pub(crate) const STATUSES: [Status; 6] = [
     Status::Inside,
     Status::Overlap,
     Status::OnSurface,
@@ -550,7 +550,7 @@ const STATUSES: [Status; 6] = [
 ];
 
 /// `[status, path length, path…, chains, (length, chain…)*]`.
-fn encode(l: &Label, key: &mut Vec<u32>) {
+pub(crate) fn encode(l: &Label, key: &mut Vec<u32>) {
     key.clear();
     key.push(STATUSES.iter().position(|&s| s == l.status).unwrap() as u32);
     key.push(l.path.len() as u32);
@@ -562,7 +562,7 @@ fn encode(l: &Label, key: &mut Vec<u32>) {
     }
 }
 
-fn decode(k: &[u32]) -> Label {
+pub(crate) fn decode(k: &[u32]) -> Label {
     let status = STATUSES[k[0] as usize];
     let n = k[1] as usize;
     let path = k[2..2 + n].to_vec();

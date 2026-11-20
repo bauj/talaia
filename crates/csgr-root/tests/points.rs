@@ -1,5 +1,5 @@
 //! Exported ROOT geometries located by brute force and the fast path against ROOT's FindNode (design.md,
-//! sections 3.2 and 11).
+//! sections 3.2 and 11), and traced, fast against brute force.
 //!
 //! `tests/data/<stem>.csgr.json` were written by `tools/root-export/export.py` and
 //! `tests/data/<stem>.points` by `tools/oracle/points.py -n 2000`, both on the same input
@@ -30,6 +30,12 @@ fn exported_geometries_locate_as_root_find_node() {
         let stem = points.file_stem().unwrap().to_str().unwrap();
         let doc = csgr_root::read_file(&data.join(format!("{stem}.csgr.json"))).unwrap();
         let (g, _) = csgr_root::build(&doc).unwrap();
+        // Tracing: fast against brute force, and points along the segments.
+        assert_eq!(
+            csgr_oracle::check_tracing(stem, &g, 300, 1),
+            0,
+            "{stem}: tracing"
+        );
         let names = csgr_oracle::short_names(g.volumes.iter().map(|v| v.name.as_str()));
         let golden = csgr_oracle::read(&points).unwrap();
         let (mut bad, mut aside) = (Vec::new(), 0);

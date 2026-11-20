@@ -209,6 +209,30 @@ fn enter(g: &Geometry, c: &Candidate, depth: usize, path: &mut Vec<u32>) -> Labe
     descend(g, v, c.q, depth + c.chain.len(), path, true)
 }
 
+/// Trace `lines` as [`Geometry::trace`], by brute force: every daughter of each level is
+/// a candidate over the whole line.
+pub fn trace(g: &Geometry, lines: &[crate::trace::Line]) -> Result<crate::trace::Tracing, String> {
+    crate::trace::trace_brute(g, lines)
+}
+
+pub use crate::trace::traces_agree;
+
+/// Whether `point`, the label of a point inside a segment labelled `segment`, is the
+/// on-surface band next to the segment's daughter that a line at grazing incidence runs
+/// through (`tol / sin θ` long; llevant's deliberate semantics): on-surface at some level
+/// of the segment's path, that path down to there, and the daughter the segment is in
+/// at that level among those involved.
+pub fn on_surface_next_to(point: &Label, segment: &Label) -> bool {
+    let k = point.path.len();
+    point.status == Status::OnSurface
+        && segment.path.len() > k
+        && segment.path[..k] == point.path[..]
+        && point
+            .involved
+            .iter()
+            .any(|c| segment.path[k..].starts_with(c))
+}
+
 /// The transform from the world frame to the frame of the volume at the end of `path`.
 pub fn path_transform(g: &Geometry, path: &[u32]) -> Affine {
     path.iter().fold(Affine::IDENTITY, |t, &p| {

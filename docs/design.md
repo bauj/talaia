@@ -583,6 +583,18 @@ Lines:
   segment through an internal surface of a solid (a union's seam, a polycone's section
   boundary) therefore stays one cell, and tangent lines are safe.
 - **Ends** within the tolerance of each other are snapped together.
+- **Breaks are crossings only** (decided 2026-11-20, `csgr::trace`). A daughter's range
+  along the line is the line clipped to its solid's box widened by 1e-6 mm, well beyond
+  the tolerance, so a box's end (padded by about the tolerance) is never a break of its
+  own. Otherwise every face entered at normal incidence showed a 1e-7 mm on-surface
+  sliver. The BVH and octree only choose the candidates; each then takes the range brute
+  force gives it, so their boxes end no run either.
+- **MANY along a line.** Where only MANY daughters hold a stretch, each is traced on it,
+  and piece by piece the deepest path wins, the first defined on a tie: rule 4 as each
+  point there gets it.
+- **Scaling placements** (ROOT matrices with a scale) give the daughter's frame a
+  direction of another length: it is normalised there, with the parameter `k·t`, so `t`
+  is the same at every level. Rigid and mirror placements keep `k = 1` exactly.
 - **Results are identical for any thread count:** written by index, labels interned and then
   renumbered by first occurrence.
 
@@ -1466,6 +1478,38 @@ Visualising it is one of the project's goals.
   - What remains on ATLAS and D0 is spread over busy shallow levels (each world,
     ATLAS's OUTE) at 0.6–1.4 wasted evaluations per visit, below any octree threshold
     worth its memory, and the cost per level and per evaluation. Not chased yet.
+  - **Profile** (perf, one thread, 2026-11-20): on ATLAS, walking the BVH ~15 %,
+    evaluating solids ~30 % (the on-surface test after a quadric's square root ~7 %),
+    mapping points through placements ~4 %, building labels ~2–5 %; D0 the same with
+    evaluation larger. Leads, not done: scan the boxes of levels with few daughters in
+    order instead of walking a BVH (ATLAS visits ~2,200 small levels, each its own
+    allocation); compare `f²` with `tol²·|∇f|²` instead of taking the square root; build
+    label keys without allocating paths.
+- **`trace`** (`csgr::trace`, after llevant's tracer; brute force `reference::trace`, the
+  same tracer with every daughter a candidate; `reference::traces_agree`, llevant's rule
+  with a daughter's surfaces checked in its own frame and the neighbouring segment's).
+  Checked:
+  - on the random scenes (40 × 300 lines, every grid mode): fast and brute force agree;
+    segments cover each line exactly; points inside segments get the segment's label
+    from brute-force `locate`, but for the on-surface band next to it at grazing
+    incidence; identical on 1, 4 and 7 threads; touching daughters (360 φ slices, 50
+    stacked plates) leave no slivers. Mutations of the MANY rule, the octree walk and the
+    snapping are each caught;
+  - on the 19 readable GDML files (1000 random chords each) and the 3 ROOT originals
+    (2000 each): fast and brute force agree on every line, and every point at a segment
+    midpoint (1.04 M on ATLAS) gets its segment's label from brute-force `locate`;
+  - the golden files trace 300 lines each in `cargo test` the same way.
+
+  | ms per 1000 lines | segments per line | fast, 1 thread | fast, 12 threads | brute force, 12 threads |
+  |---|---|---|---|---|
+  | atlas.root | 579 | 433 | 87 | 105 |
+  | d0.root | 53 | 49 | 9.4 | 11.5 |
+  | alice2.root | 17 | 16 | 3.2 | 80 |
+
+  Random chords of the world box. Fast is barely faster than brute force on ATLAS and D0:
+  most levels have few daughters, and the solid-box test already skips the others;
+  Alice's crowded mothers are where it pays. Per segment on ATLAS: 0.75 µs on one
+  thread.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.

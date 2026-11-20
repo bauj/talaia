@@ -394,6 +394,126 @@ pub fn compare_and_print(what: &str, g: &Geometry, names: &[String], pts: &[Root
     bad
 }
 
+/// Trace `n` random chords of the world (seeded), fast and by brute force, compare them
+/// with [`csgr::reference::traces_agree`], and check points inside the segments against
+/// brute-force [`csgr::reference::locate`] (the on-surface band next to a segment
+/// allowed). Prints timings and returns the number of lines that disagree.
+pub fn check_tracing(what: &str, g: &Geometry, n: usize, seed: u64) -> usize {
+    use csgr::trace::Line;
+    let bb = world_box(g);
+    let mut r = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+    let mut f = || {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        (r >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut pick = || [0, 1, 2].map(|i| bb.lo[i] + f() * (bb.hi[i] - bb.lo[i]));
+    let lines: Vec<Line> = (0..n).map(|_| Line::between(pick(), pick())).collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let t0 = Instant::now();
+    let fast = pool.install(|| g.trace(&lines).unwrap());
+    let t_one = t0.elapsed().as_secs_f64();
+    let t0 = Instant::now();
+    let batch = g.trace(&lines).unwrap();
+    let t_all = t0.elapsed().as_secs_f64();
+    let t0 = Instant::now();
+    let brute = reference::trace(g, &lines).unwrap();
+    let t_brute = t0.elapsed().as_secs_f64();
+    let (mut bad, mut shown) = (0, 0);
+    let (mut checked, mut band, mut wrong) = (0usize, 0usize, 0usize);
+    for (i, l) in lines.iter().enumerate() {
+        let (a, b) = (fast.line(i), brute.line(i));
+        if batch.line(i) != a || !reference::traces_agree(g, l, &a, &b) {
+            bad += 1;
+            if shown < 3 {
+                shown += 1;
+                // Around the first segment that differs.
+                let k = (0..a.len().min(b.len()))
+                    .find(|&k| {
+                        a[k].label != b[k].label || (a[k].t1 - b[k].t1).abs() > 2.0 * g.tolerance
+                    })
+                    .unwrap_or(a.len().min(b.len()));
+                println!(
+                    "  line {i} {l:?}: fast ({}) and brute force ({}) differ at segment {k}",
+                    a.len(),
+                    b.len()
+                );
+                for (name, segs) in [("fast", &a), ("brute", &b)] {
+                    println!("    {name}");
+                    for s in &segs[k.saturating_sub(2)..(k + 3).min(segs.len())] {
+                        println!(
+                            "      [{:.9}, {:.9}] {:?} {:?} {:?} ({:?} → {:?})",
+                            s.t0,
+                            s.t1,
+                            s.label.status,
+                            s.label.path,
+                            s.label.involved,
+                            s.surface_in,
+                            s.surface_out
+                        );
+                    }
+                }
+            }
+        }
+        for s in &a {
+            if s.t1 - s.t0 < 1e-3 {
+                continue;
+            }
+            let p = reference::locate(g, l.at(0.5 * (s.t0 + s.t1)));
+            checked += 1;
+            if p != s.label {
+                if reference::on_surface_next_to(&p, &s.label) {
+                    band += 1;
+                } else {
+                    wrong += 1;
+                    if wrong <= 3 {
+                        println!("  line {i}: point {p:?} in segment {:?}", s.label);
+                    }
+                }
+            }
+        }
+    }
+    let segs = fast.t0.len();
+    println!(
+        "{what}: {n} lines, {:.1} segments each; ms per 1000 lines: fast {:.1} (one thread), \
+         {:.1} (batch, {} threads), brute force {:.1}",
+        segs as f64 / n as f64,
+        1e6 * t_one / n as f64,
+        1e6 * t_all / n as f64,
+        rayon_threads(),
+        1e6 * t_brute / n as f64,
+    );
+    println!(
+        "    {bad} lines where fast ≠ brute force; points at segment midpoints: {checked}, \
+         {band} in the on-surface band next to theirs, {wrong} with another label"
+    );
+    bad + wrong
+}
+
+/// The world solid's box, or for an assembly world its daughters' boxes.
+fn world_box(g: &Geometry) -> csgr::Aabb {
+    use csgr::geometry::VolumeKind;
+    match g.volumes[g.world as usize].kind {
+        VolumeKind::Solid { solid, .. } => g.solids[solid as usize].bbox,
+        VolumeKind::Assembly => g
+            .placements_of(g.world)
+            .iter()
+            .filter_map(|p| match g.volumes[p.volume as usize].kind {
+                VolumeKind::Solid { solid, .. } => Some(
+                    g.solids[solid as usize]
+                        .bbox
+                        .transformed(&p.transform.inverse()),
+                ),
+                VolumeKind::Assembly => None,
+            })
+            .fold(csgr::Aabb::EMPTY, |a, b| a.union(&b)),
+    }
+}
+
 fn rayon_threads() -> usize {
     std::env::var("RAYON_NUM_THREADS")
         .ok()

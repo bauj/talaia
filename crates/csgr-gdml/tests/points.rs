@@ -1,4 +1,5 @@
-//! Points located by brute force and the fast path against ROOT's FindNode (design.md, section 11).
+//! Points located by brute force and the fast path against ROOT's FindNode (design.md, section 11),
+//! and lines traced on the same geometries, fast against brute force.
 //!
 //! `tests/data/points/<stem>.points` are written by `tools/oracle/points.py` (2000 points
 //! each) on GDML files kept outside the repository: they are looked for in
@@ -54,6 +55,12 @@ fn points_locate_as_root_find_node() {
         }
         let doc = csgr_gdml::read_file(&gdml).unwrap();
         let (g, notices) = csgr_gdml::build(&doc).unwrap();
+        // Tracing: fast against brute force, and points along the segments.
+        assert_eq!(
+            csgr_oracle::check_tracing(stem, &g, 300, 1),
+            0,
+            "{stem}: tracing"
+        );
         assert!(notices.is_empty(), "{stem}: {notices:?}");
         let file_names: HashMap<&str, &str> = doc
             .volumes
