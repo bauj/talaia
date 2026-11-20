@@ -142,15 +142,15 @@ pub const SLIVER: f64 = 1e-5;
 
 /// The line in a level's frame: the point at `t` is `o + (k·t)·d`, `d` a unit vector.
 #[derive(Clone, Copy, Debug)]
-struct Frame {
-    o: Vec3,
-    d: Vec3,
-    k: f64,
+pub(crate) struct Frame {
+    pub(crate) o: Vec3,
+    pub(crate) d: Vec3,
+    pub(crate) k: f64,
 }
 
 impl Frame {
     #[inline]
-    fn at(&self, t: f64) -> Vec3 {
+    pub(crate) fn at(&self, t: f64) -> Vec3 {
         add(self.o, scale(self.d, self.k * t))
     }
 
@@ -173,15 +173,15 @@ impl Frame {
 
 /// A candidate of a level: entry `entry` over `[lo, hi]`, the line in its solid's frame.
 #[derive(Clone, Copy)]
-struct Cand {
-    entry: u32,
+pub(crate) struct Cand {
+    pub(crate) entry: u32,
     lo: f64,
     hi: f64,
-    fr: Frame,
+    pub(crate) fr: Frame,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RunKind {
+pub(crate) enum RunKind {
     Inside,
     Surface,
     Unsupported,
@@ -189,14 +189,14 @@ enum RunKind {
 
 /// A stretch where one candidate's solid says one thing.
 #[derive(Clone, Copy)]
-struct Run {
-    t0: f64,
-    t1: f64,
-    s0: u32,
-    s1: u32,
+pub(crate) struct Run {
+    pub(crate) t0: f64,
+    pub(crate) t1: f64,
+    pub(crate) s0: u32,
+    pub(crate) s1: u32,
     /// Index in the level's candidates.
-    cand: u32,
-    kind: RunKind,
+    pub(crate) cand: u32,
+    pub(crate) kind: RunKind,
 }
 
 /// Run ends closer than the tolerance, snapped to `rep`.
@@ -234,13 +234,13 @@ struct Piece {
 
 /// Buffers for one depth of the descent.
 #[derive(Default)]
-struct Buf {
-    cands: Vec<Cand>,
+pub(crate) struct Buf {
+    pub(crate) cands: Vec<Cand>,
     hits: Vec<(u32, f64, f64)>,
     shapes: Vec<u32>,
     roots: Vec<f64>,
     cross: Vec<(f64, u32)>,
-    runs: Vec<Run>,
+    pub(crate) runs: Vec<Run>,
     ends: Vec<(f64, u32, bool)>,
     clusters: Vec<Cluster>,
     active: Vec<usize>,
@@ -258,7 +258,7 @@ struct Seg {
     key: (usize, usize),
 }
 
-struct Tracer<'g> {
+pub(crate) struct Tracer<'g> {
     g: &'g Geometry,
     brute: bool,
     /// The path length at which tracing stops ([`Depth::cut`]).
@@ -276,7 +276,7 @@ fn mid(a: f64, b: f64) -> f64 {
 }
 
 impl<'g> Tracer<'g> {
-    fn new(g: &'g Geometry, brute: bool, depth: Depth) -> Self {
+    pub(crate) fn new(g: &'g Geometry, brute: bool, depth: Depth) -> Self {
         Tracer {
             g,
             brute,
@@ -725,6 +725,57 @@ impl<'g> Tracer<'g> {
             b.runs.push(r);
         }
     }
+}
+
+impl Tracer<'_> {
+    /// For a check ([`crate::check`]): into `b`, the runs of every daughter of `lvl`
+    /// whose box the stretch `[ta, tb]` of the line `o + t·d` (unit `d`, in the level's
+    /// frame) crosses, and of `mother` (the level's own solid, if any) as one more
+    /// candidate after them, entry [`u32::MAX`], snapped together as a trace snaps them.
+    /// [`level_stretches`] gives the stretches between the snapped ends.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn level_runs(
+        &self,
+        lvl: &Level,
+        mother: Option<u32>,
+        o: Vec3,
+        d: Vec3,
+        ta: f64,
+        tb: f64,
+        b: &mut Buf,
+    ) {
+        let g = self.g;
+        let fr = Frame { o, d, k: 1.0 };
+        self.candidates(lvl, &fr, ta, tb, b);
+        b.runs.clear();
+        for ci in 0..b.cands.len() {
+            let c = b.cands[ci];
+            let solid = lvl.entries[c.entry as usize].solid;
+            self.solid_runs(solid, &c, ci as u32, b);
+        }
+        if let Some(m) = mother {
+            let c = Cand {
+                entry: u32::MAX,
+                lo: ta,
+                hi: tb,
+                fr,
+            };
+            b.cands.push(c);
+            let ci = b.cands.len() as u32 - 1;
+            if let Some((lo, hi)) = clip(&g.solids[m as usize].bbox, &fr, ta, tb, true) {
+                self.solid_runs(m, &Cand { lo, hi, ..c }, ci, b);
+            }
+        }
+        snap(b, ta, tb, NO_SURFACE, NO_SURFACE, g.tolerance);
+        b.runs
+            .sort_by(|x, y| x.t0.total_cmp(&y.t0).then(x.cand.cmp(&y.cand)));
+    }
+}
+
+/// The snapped ends of [`Tracer::level_runs`] in order, each once, with the surface
+/// named there.
+pub(crate) fn level_stretches(b: &Buf) -> Vec<(f64, u32)> {
+    reps(&b.clusters)
 }
 
 /// How far beyond a solid's box candidates' ranges reach (mm, plus a relative part):

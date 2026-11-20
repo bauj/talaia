@@ -7,6 +7,7 @@
 
 mod args;
 mod bbox;
+mod check;
 mod common;
 mod info;
 mod json;
@@ -47,10 +48,13 @@ enum Cmd {
     Trace(locate::TraceArgs),
     /// Image of a plane through the geometry (exact boundaries along rows).
     Slice(slice::SliceArgs),
+    /// Overlaps and protrusions, each logical volume once, exact along lines. Exits
+    /// with 1 when it finds any.
+    Check(check::CheckArgs),
 }
 
 /// Runs the command line `args` (the first is the program name) and returns the exit
-/// status: 0; 2 for errors (bad arguments included), which with JSON output are also
+/// status: 0; 1 when the answer is "no" (`check` found a problem, `bbox` nothing); 2 for errors (bad arguments included), which with JSON output are also
 /// `{"error": "..."}` on stdout.
 pub fn run_cli<I, T>(args: I) -> u8
 where
@@ -98,6 +102,7 @@ impl Cmd {
             Cmd::Bbox(a) => a.format,
             Cmd::Locate(a) => a.format,
             Cmd::Trace(a) => a.format,
+            Cmd::Check(a) => a.format,
             Cmd::Slice(_) => return false,
         };
         f == Format::Json
@@ -111,5 +116,6 @@ fn run(cmd: Cmd, open: &common::Open) -> Result<u8, String> {
         Cmd::Locate(a) => a.run(open),
         Cmd::Trace(a) => a.run(open),
         Cmd::Slice(a) => a.run(open),
+        Cmd::Check(a) => a.run(open),
     }
 }

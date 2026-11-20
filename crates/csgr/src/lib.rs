@@ -9,11 +9,13 @@
 
 pub mod bbox;
 pub mod bvh;
+pub mod check;
 pub mod expr;
 pub mod geometry;
 pub mod hull;
 pub mod instance;
 mod intern;
+pub mod lattice;
 pub mod locate;
 pub mod lp;
 pub mod octree;

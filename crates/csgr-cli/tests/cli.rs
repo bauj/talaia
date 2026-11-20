@@ -426,3 +426,99 @@ fn a_second_run_reads_the_geometry_back_from_the_cache() {
         .unwrap();
     assert_eq!(json(&o)["cached"], false);
 }
+
+#[test]
+fn check_finds_the_zoo_protrusion_and_passes_clean_geometries() {
+    // ROOT's TGeoChecker finds one extrusion in root_zoo.C: refld_1 out of refl.
+    let zoo = data("csgr-root/tests/data/root_zoo.csgr.json");
+    let o = csgr(&["check", &zoo, "--h", "5", "--format", "json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = json(&o);
+    let p = v["problems"].as_array().unwrap();
+    assert_eq!(p.len(), 1, "{v}");
+    assert_eq!(p[0]["kind"], "protrusion");
+    assert_eq!(p[0]["volume"], "refl");
+    assert_eq!(p[0]["daughters"][0], "refld_1[1]");
+    assert_eq!(p[0]["many"][0], false);
+    assert!(p[0]["depth"].as_f64().unwrap() > 0.5);
+    assert!(
+        p[0]["world"]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("/TOP/refl_1")
+    );
+    // Text and CSV, the same problem.
+    let o = csgr(&["check", &zoo, "--h", "5", "--format", "csv"]);
+    let csv = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(csv.lines().count(), 2, "{csv}");
+    assert!(
+        csv.lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("protrusion,refl,refld_1[1],")
+    );
+    let o = csgr(&["check", &zoo, "--h", "5"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("protrusion      refl: refld_1[1]"));
+    // tank.C places everything MANY, much of it out of its world box: listed apart, not
+    // counted unless --many.
+    let tank = data("csgr-root/tests/data/tank.csgr.json");
+    let o = csgr(&["check", &tank, "--h", "20", "--format", "json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = json(&o);
+    assert!(v["problems"].as_array().unwrap().is_empty());
+    let many = v["many"].as_array().unwrap();
+    assert!(!many.is_empty());
+    assert_eq!(many[0]["kind"], "many-protrusion");
+    let o = csgr(&["check", &tank, "--h", "20", "--many"]);
+    assert_eq!(o.status.code(), Some(1));
+    // Nothing in the ellipsoids; `--select` checks only the volumes of the instances
+    // a rule selects.
+    let o = csgr(&["check", &gdml(), "--h", "2"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let o = csgr(&[
+        "check", &zoo, "--h", "5", "--select", "lv refl", "--format", "json",
+    ]);
+    assert_eq!(json(&o)["checked"], 1);
+    assert_eq!(o.status.code(), Some(1));
+    let o = csgr(&[
+        "check",
+        &zoo,
+        "--h",
+        "5",
+        "--select",
+        "not lv refl",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", json(&o));
+    // A thicker threshold hides it.
+    let o = csgr(&[
+        "check",
+        &zoo,
+        "--h",
+        "5",
+        "--depth-min",
+        "100",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(json(&o)["below"], 1);
+    let o = csgr(&["check", &zoo, "--h", "0"]);
+    assert_eq!(o.status.code(), Some(2));
+}

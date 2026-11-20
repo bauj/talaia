@@ -624,11 +624,13 @@ Fast path versus brute force (llevant's contract, kept):
   - Under a general (scaled) transform the local tolerance is scaled by the transform's
     smallest singular value, so it stays conservative in the mother frame.
 - **Overlap report threshold:** a separate, larger value given by the user (like
-  TGeoChecker's `ovlp`).
+  TGeoChecker's `ovlp`). **Default 1e-3 mm** (user decision 2026-11-20): well above the
+  tolerance and rounding noise, well below real faults; ROOT's default is 1 mm.
   - Overlaps thinner than it are counted but not reported as errors. This absorbs rounding
     noise between touching daughters.
-  - Thickness is measured as **depth along the surface normal**, not as length along the
-    line, because grazing lines inflate length.
+  - Thickness is measured **along the surface normal**, not as length along the line,
+    because grazing lines inflate length: the problem region's thickness, twice the radius
+    of the largest ball found in it (section 7, "Built: pass 1").
 
 ## 7. Queries, checks and views
 
@@ -661,6 +663,50 @@ Fast path versus brute force (llevant's contract, kept):
     their transforms are in its own frame, so a problem found there is the same in every
     instance of it. It is reported once, with how many instances it affects. On ATLAS
     that means 9,459 volumes to check, not 29·10⁶ instances.
+  - **Built: pass 1** (2026-11-21, `csgr::check`, `csgr::lattice`; `csgr check`):
+    - Volumes sharing their daughters and their solid (division cells) are checked once
+      together; an assembly's daughters are checked in the volume holding it (assemblies
+      are opened, as for points); the world assembly's against each other.
+    - The lines are llevant's lattices (`volume/grid.rs`, ported as `csgr::lattice`):
+      `probes` lattices of parallel lines in random directions, `h` setting the spacing
+      (as many lines as three axis-parallel families `h` apart). In a volume they are
+      traced over the union of its daughters' placed boxes alone (llevant's
+      `union_pieces`, each stretch once), at that one level: the runs of each daughter's
+      solid and of the volume's own solid, as the tracer makes them, snapped together.
+      A protrusion lies inside its daughter, and an overlap inside both daughters, so
+      the union of the daughters' boxes holds every problem.
+    - Along a line, a stretch is an **overlap** of `a` and `b` where both are inside and
+      neither is MANY (with a MANY placement it is legal, section 6), a **protrusion**
+      of `d` where `d` is inside and the volume's solid outside. Within the tolerance of
+      a surface nothing is reported, so touching daughters make no problem. Stretches an
+      unsupported solid decides are left undecided, and the volume is named.
+    - **Protrusions of MANY daughters are listed apart** (`many-protrusion`), counted but
+      not setting exit status 1 unless `--many` is given (user decision 2026-11-21):
+      TGeoChecker does not check MANY nodes for extrusion, and on atlas.root they are
+      22,386 of 27,095 problems.
+    - Each problem's **volume** is llevant's estimator: lengths times the area per line,
+      per probe; the mean over probes and its standard error as sigma (lengths added as
+      integers, so results are the same for any thread count).
+    - Its **depth** is the region's thickness, twice the radius of the largest ball found
+      in it. Candidates are the middles of its segments: the 32 likeliest first (segments
+      from one solid's surface to the other's, by their length along the normals at the
+      ends), then the 64 longest, longest first, stopping once no segment left is longer
+      than the thickest found (a middle's thickness is at most its segment's length). A
+      middle's distance to the region's boundary is the nearer of the two surfaces, by
+      rays in 128 directions and then along the normal at the nearest hit while that is
+      shorter. A segment across a slab has its middle on the slab's mid-plane, so slabs
+      come out exact. The threshold applies to the depth.
+    - Its **reach** is TGeoChecker's measure: how far a point of one solid's surface is
+      inside the other (out of the mother, for a protrusion), from the segment ends lying
+      on one solid alone. Bounds: an end is at most its segment's length from the other
+      solid when the segment ends on it, and, inside the other's box, no farther from its
+      surface than from the box's faces; outside the mother's box at least as far as from
+      it, which ranks the likeliest first. A plate 1 mm thick sticking 15 mm out has
+      depth 1 and reach 15.
+    - The report gives the kind, the volume and the daughters' placements from it, the
+      depth, reach, volume ± sigma, a point (the centre of the largest ball, in the
+      volume's frame and in the world through one instance), the box of its segments and
+      the instances it repeats in.
 - Later: volumes per volume or material (llevant's line-based estimator with an honest
   sigma), and fingerprints to diff two versions of a geometry.
 
@@ -921,9 +967,11 @@ csgr locate geom.csgr.json 0 0 0             # ROOT, through the exporter (secti
 **`check`:**
 - `--pass lines|boxes|both` (default `both`). `lines` takes `--h` (spacing in mm),
   `--probes` and `--seed`, as llevant's lattices of lines in random directions.
-  `boxes` takes `--min-box` (the resolution limit, in mm).
-- `--select RULE` limits the check to the mothers it selects; `--depth-min` hides
-  problems shallower than a depth along the normal.
+  `boxes` takes `--min-box` (the resolution limit, in mm). *Built (2026-11-21): the
+  lines pass, without `--pass` until the boxes pass exists.*
+- `--select RULE` limits the check to the volumes of the instances it selects;
+  `--depth-min` (default 1e-3 mm) hides problems thinner than that; `--many` counts
+  protrusions of MANY daughters as problems.
 - Each problem gives its kind (overlap or protrusion), the two placements' paths, its
   depth along the normal, a point in it, its box, and which pass found it. Pairs the boxes
   pass leaves undecided are listed with `--undecided`.
@@ -1276,7 +1324,9 @@ The port keeps each module's tests (unit tests and property tests against brute 
 | `draft.rs` | adapted | the draft and patch protocol (decision 0011), for placements and solids instead of surface cards |
 | `recompile.rs` | adapted | reuse per volume, with the byte-identity contract (decision 0010) |
 | `model.rs` compiler, `submodel.rs` | no | MCNP-specific |
-| `volume/`, `fingerprint.rs` | later | |
+| `volume/grid.rs` (`VolumeGrid`, lattices, `union_pieces`) | as is (2026-11-21), `csgr::lattice` | without `spacing_within`; the lines of the check |
+| `volume/mod.rs` (estimator: lengths × spacing² per probe, mean and standard error, integer sums) | adapted (2026-11-21), in `csgr::check` | per volume, over its daughters' boxes; problems are overlaps and protrusions, not gaps |
+| `volume/` (refinement, instance volumes), `fingerprint.rs` | later | |
 | `llevant-gpu`: `device.rs`, `job.rs` (sliced dispatches, decision 0005), `hits.rs`, `pack.rs`, `visibility.rs`, `check.rs` | adapted | export format redone |
 | shaders: `prelude`, `camera`, `surfaces` (roots), `cells` (program evaluation), `slices`, `visibility` | adapted | |
 | shader `tracking.wgsl`, incl. `exit_bound` (decision 0014), per-level state sized by depth (0015) | rewritten | see "GPU" below |
@@ -1734,6 +1784,70 @@ Visualising it is one of the project's goals.
     an XPHI_1 straw's old box, csgr and ROOT's `FindNode` both give
     `XPHI_32/XMOD_2/…/XBH1_1`. Those straws can never be reached. They are protrusions,
     for the checker to report and to compare with TGeoChecker.
+- **The check, pass 1: lines** (task #37; section 7, "Built: pass 1"), `csgr check`.
+  - Tests: planted faults with their exact depth and volume within 5 sigma (cubes
+    overlapping by 5 mm, protrusions of 5 and 2 mm, a MANY one apart, a slab 1e-4 mm
+    thick below the threshold at its true depth, a tube across a cube, a plate 1 mm thick
+    reaching 15 mm out, a holder placed three times checked once, an assembly opened into
+    its mother); touching daughters give nothing; on 30 random scenes fast candidates
+    and brute force give the same problems, one thread and many the same, and every
+    point reported is inside what it names. Breaking the MANY rule, the depth's nearer
+    surface or the order of `union_pieces` fails them. Three changes survive, all
+    harmless: the spacing formula (the estimator is unbiased at any spacing), `ceil` for
+    `floor + 1` in the lattice ranges, and counting a surface run as inside (random
+    directions never run along a surface).
+  - **ROOT's `Contains` confirms every point** (`tools/oracle/check_points.py`: the
+    point in each daughter's frame through ROOT's node matrices): 20,537 of 20,537 on
+    atlas.root at h = 100 mm.
+  - **Against TGeoChecker** (`tools/oracle/overlaps.py`, `CheckOverlaps(1e-4 cm)`, the
+    same threshold; matched by kind, mother and the daughters' node names), atlas.root:
+
+    | | h = 100 mm | h = 30 mm | h = 10 mm |
+    |---|---|---|---|
+    | lines over daughters | 13.6 M | 151 M | 1.36 G |
+    | time, 12 threads | 23 s | 41–44 s | 246 s |
+    | found by both | 2,357 | 4,617 | 5,733 |
+    | ROOT only | 5,179 | 2,919 | 1,803 |
+    | csgr only, not MANY | 76 overlaps | 92 overlaps | 94 overlaps |
+    | protrusions of MANY daughters | 18,104 | 22,386 | 22,410 |
+
+    TGeoChecker: 7,536 (5,603 extrusions, 1,933 overlaps) in 3.0 s on 12 threads, from
+    points of the daughters' meshes. The h = 100 time included 14 s of world paths,
+    since removed; h = 10 was timed before.
+    - **ROOT only** are thin or small: at h = 10 mm, nine in ten are under 0.11 mm.
+      Lines miss what is smaller than about a spacing across. The deep ones ROOT alone
+      finds at h = 30 are thin flaps, such as `EZ14_6` out of `ES11` (512 instances):
+      2.9 mm thick and 640 mm³, reaching 72 mm out, found from h = 5 mm. Pass 2 is for
+      these.
+    - **csgr only**: overlaps TGeoChecker does not report, the largest the +z forward
+      shielding (section 12, milestone 3: `SHHo_26` with `SH15_43` in `OUTE`, 5·10¹⁰
+      mm³) and its neighbours `SHHk…SHHw` with `SH11…SH1c`, then `FSS*` in `FEET` and
+      `FEE1`. ROOT's `Contains` confirms their points.
+    - **Reach against ROOT's distance**, matched problems at h = 30: median ratio 0.94,
+      within 10 % for 2,189 of 4,599, below 0.9 for 1,962, above 1.1 for 448. Both are
+      maxima over sampled points: ROOT's mesh corners are often the farthest points,
+      csgr's line ends lie on faces; the lowest ratios are problems of 19–278 mm³ met by
+      a few lines.
+  - d0 and alice2 (exported), h = 30 mm, 12 threads; nodes compared as full paths
+    through assemblies (Alice's TGeoVolumeAssembly):
+
+    | | d0 | alice2 |
+    |---|---|---|
+    | csgr / TGeoChecker time | 28 s / 0.7 s | 80 s / 2.3 s |
+    | found by both | 730 | 19 |
+    | ROOT only | 55, most at ROOT's 1e-3 mm threshold, all ≤ 2 mm | 4, all ≤ 0.02 mm |
+    | csgr only | 113 (110 overlaps) | 59 |
+    | points confirmed by ROOT's `Contains` | 4,806 of 4,806 | 79 of 79 |
+
+    d0.root repeats volume and node names, so `check_points.py` tries every volume and
+    node of a name and confirms a point when one of them holds it: weaker evidence
+    there than on ATLAS, where the names are unique. Taking the first of a name
+    "refuted" 433 points, all in repeated names (`AR0*`, `AR_*`, `51GR`…).
+  - 64 ray directions instead of 128: 22 % faster on ATLAS, depth within ±0.3 % for 98 %
+    of problems, but reach off by up to 0.70–1.40 × (rays missing the nearest point
+    overshoot). 128 kept.
+  - Memory: tasks are folded in waves of 4,096, 726 MB at h = 30 mm (1.43 GB folding all
+    at the end), the same results.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.
@@ -1778,7 +1892,8 @@ Visualising it is one of the project's goals.
 ## 13. Open questions
 
 - **Default navigation tolerance in mm:** measure it on CAD→CSG conversions (GEOUNED) and on
-  ROOT geometries. Also choose the default overlap report threshold.
+  ROOT geometries. ~~Also choose the default overlap report threshold.~~ *Decided
+  2026-11-20: 1e-3 mm.*
 - **`arb8`:** how often do real inputs have twisted or non-convex cross-sections?
 - **Proof by boxes:** what is a sensible resolution limit, and how long does it take on a
   detector with 10⁵ placements?
