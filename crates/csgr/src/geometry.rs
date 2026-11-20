@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use crate::bbox::Aabb;
 use crate::expr::{self, Expr, Tri};
+use crate::locate::Search;
 use crate::solid::{self, BoolOp, Solid};
 use crate::surface::{Shape, Side};
 use crate::transform::Affine;
@@ -77,6 +78,8 @@ pub struct Geometry {
     /// geometry but its daughters).
     pub world: u32,
     pub tolerance: f64,
+    /// The levels fast `locate` searches ([`crate::locate`]).
+    pub(crate) search: Search,
 }
 
 /// What a solid's program says about a point.
@@ -115,6 +118,11 @@ impl Geometry {
             Tri::False => Contains::Outside,
             Tri::Unknown => Contains::Surface,
         }
+    }
+
+    /// The levels fast `locate` searches.
+    pub fn search(&self) -> &Search {
+        &self.search
     }
 
     pub fn placements_of(&self, v: u32) -> &[Placement] {
@@ -368,7 +376,7 @@ impl Builder {
         if let Some(p) = self.placements.iter().find(|p| p.volume >= nv) {
             return Err(format!("placement {}: volume out of range", p.name));
         }
-        Ok(Geometry {
+        let mut g = Geometry {
             shapes: self.shapes,
             code: self.code,
             solids: self.solids,
@@ -377,6 +385,9 @@ impl Builder {
             materials: self.materials,
             world,
             tolerance: TOLERANCE,
-        })
+            search: Search::default(),
+        };
+        g.search = Search::build(&g);
+        Ok(g)
     }
 }

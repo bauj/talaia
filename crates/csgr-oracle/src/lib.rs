@@ -1,5 +1,6 @@
-//! Points located by ROOT's `FindNode` (`tools/oracle/points.py`), compared with the
-//! brute-force [`csgr::reference::locate`] (design.md, section 11). Shared by the GDML
+//! Points located by ROOT's `FindNode` (`tools/oracle/points.py`), compared with csgr's
+//! fast [`csgr::Geometry::locate`], itself checked against the brute-force
+//! [`csgr::reference::locate`] (design.md, section 11). Shared by the GDML
 //! and ROOT readers' tests and tools.
 //!
 //! A points file has one line per point, lengths in mm:
@@ -298,9 +299,26 @@ pub fn short_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> 
 /// MISMATCH); `OVERLAPS=1` prints the most frequent overlapping daughters. Returns the
 /// number of points that disagree.
 pub fn compare_and_print(what: &str, g: &Geometry, names: &[String], pts: &[RootPoint]) -> usize {
+    let points: Vec<Vec3> = pts.iter().map(|r| r.0).collect();
     let t0 = Instant::now();
-    let labels: Vec<Label> = pts.iter().map(|r| reference::locate(g, r.0)).collect();
-    let dt = t0.elapsed().as_secs_f64();
+    let brute: Vec<Label> = points.iter().map(|&p| reference::locate(g, p)).collect();
+    let t_brute = t0.elapsed().as_secs_f64();
+    let labels: Vec<Label> = points.iter().map(|&p| g.locate_point(p)).collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let t0 = Instant::now();
+    let one = pool.install(|| g.locate(&points));
+    let t_one = t0.elapsed().as_secs_f64();
+    let t0 = Instant::now();
+    let batch = g.locate(&points);
+    let t_batch = t0.elapsed().as_secs_f64();
+    let fast_vs_brute = (0..points.len())
+        .filter(|&i| {
+            labels[i] != brute[i] || batch.label(i) != &brute[i] || one.label(i) != &brute[i]
+        })
+        .count();
     let show = std::env::var("SHOW").unwrap_or_else(|_| "MISMATCH".into());
     let mut tally: BTreeMap<Verdict, usize> = BTreeMap::new();
     let mut shown = 0;
@@ -353,12 +371,20 @@ pub fn compare_and_print(what: &str, g: &Geometry, names: &[String], pts: &[Root
             println!("  {n:>6} {k}");
         }
     }
+    let us = |t: f64| 1e6 * t / pts.len().max(1) as f64;
     println!(
-        "{what}: {} points in {dt:.2} s ({:.1} µs each)",
+        "{what}: {} points; µs per point: brute force {:.2}, fast {:.3} (one thread), \
+         {:.3} (batch, {} threads)",
         pts.len(),
-        1e6 * dt / pts.len().max(1) as f64
+        us(t_brute),
+        us(t_one),
+        us(t_batch),
+        rayon_threads(),
     );
-    let mut bad = 0;
+    let mut bad = fast_vs_brute;
+    if fast_vs_brute > 0 {
+        println!("    {fast_vs_brute:>7} FAST ≠ BRUTE FORCE");
+    }
     for (v, n) in tally {
         println!("    {n:>7} {}", v.name());
         if v.disagrees() {
@@ -366,6 +392,13 @@ pub fn compare_and_print(what: &str, g: &Geometry, names: &[String], pts: &[Root
         }
     }
     bad
+}
+
+fn rayon_threads() -> usize {
+    std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
 #[cfg(test)]

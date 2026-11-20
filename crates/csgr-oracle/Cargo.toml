@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 csgr = { path = "../csgr" }
+rayon = "1.12.0"
 
 [lints]
 workspace = true

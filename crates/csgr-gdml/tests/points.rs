@@ -1,4 +1,4 @@
-//! Points located by brute force against ROOT's FindNode (design.md, section 11).
+//! Points located by brute force and the fast path against ROOT's FindNode (design.md, section 11).
 //!
 //! `tests/data/points/<stem>.points` are written by `tools/oracle/points.py` (2000 points
 //! each) on GDML files kept outside the repository: they are looked for in
@@ -67,8 +67,11 @@ fn points_locate_as_root_find_node() {
         );
         let golden = csgr_oracle::read(&points).unwrap();
         let (mut bad, mut surface) = (Vec::new(), 0);
-        for (p, root) in &golden {
+        let pts: Vec<_> = golden.iter().map(|r| r.0).collect();
+        let fast = g.locate(&pts);
+        for (i, (p, root)) in golden.iter().enumerate() {
             let l = locate(&g, *p);
+            assert_eq!(fast.label(i), &l, "{stem}: fast ≠ brute force at {p:?}");
             match csgr_oracle::verdict(&g, &names, *p, &l, root) {
                 Verdict::OnSurface => surface += 1,
                 v if v.disagrees() || v == Verdict::Unsupported => {

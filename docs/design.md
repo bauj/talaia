@@ -1408,6 +1408,38 @@ Visualising it is one of the project's goals.
     force tests one by one. Fast locate, with a BVH or octree per volume, is milestone 3.
   - The machine was noisy, hence the ranges. The ~1–2 µs locate in the ATLAS timings
     above is through the GDML at `4538c29`, a separate run.
+  - Superseded for locate by the like-for-like timings under milestone 3 below: this
+    ROOT column was one pass over the points, with caches cold.
+
+**Progress on milestone 3** (2026-11-20):
+
+- **Fast `locate`** (`csgr::locate`): one BVH per logical volume over its daughters'
+  boxes in its frame, assemblies flattened into it with their chains of placements;
+  volumes sharing placements (division cells) share it. Candidates are taken in
+  definition order and their points mapped placement by placement, as brute force does,
+  so it gives **exactly the brute-force labels**: 60 random scenes × 3,000 points
+  (nested envelopes, rotations, mirrors, assemblies placed twice, MANY, overlaps,
+  unsupported solids, points bisected onto surfaces), the golden files, the 20 GDML test
+  files and the 3 ROOT originals at 20,000 points each. Batches run over rayon's pool;
+  labels are interned as in llevant, identical on 1, 4 and 7 threads.
+- **Against ROOT, like for like** (`tools/oracle/find_node_bench.C` and
+  `csgr-root/examples/bench.rs`: the same 20,000 points × 10 repeats, best of three runs,
+  two rounds within 5 %; ROOT's `CdTop` + `FindNode` with one navigator per thread via
+  `SetMaxThreads`; ours includes building the interned labels):
+
+  | µs per point | ROOT, 1 thread | ours, 1 thread | ROOT, 12 threads | ours, 12 threads | load, ROOT | load, ours |
+  |---|---|---|---|---|---|---|
+  | atlas.root | 0.73–0.75 | 2.31–2.42 | 0.12 | 0.40 | 2.1 s | 0.12 s |
+  | d0.root | 0.36 | 0.86–0.89 | 0.07–0.08 | 0.16 | 0.32 s | 0.10 s |
+  | alice2.root | 0.55 | 0.88–0.90 | 0.10 | 0.15 | 0.38 s | 0.08 s |
+
+  - Alice's brute force was 57 µs a point; the BVH alone brings it to 0.9 µs.
+  - Both scale about 5–6× on 12 threads (6 cores): the gap is per point.
+  - **ATLAS needs the octree.** Per point, the BVH leaves ~27 candidates, ~24 of which
+    hold the point in their own box yet not in their solid: nested cylindrical shells and
+    cones, whose boxes all contain the bore. Brute force skips none of them either. An
+    octree keeping per leaf only the daughters not false over it (section 7) removes them,
+    as ROOT's voxels do.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.

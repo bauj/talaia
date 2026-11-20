@@ -1,4 +1,4 @@
-//! Exported ROOT geometries located by brute force against ROOT's FindNode (design.md,
+//! Exported ROOT geometries located by brute force and the fast path against ROOT's FindNode (design.md,
 //! sections 3.2 and 11).
 //!
 //! `tests/data/<stem>.csgr.json` were written by `tools/root-export/export.py` and
@@ -33,8 +33,11 @@ fn exported_geometries_locate_as_root_find_node() {
         let names = csgr_oracle::short_names(g.volumes.iter().map(|v| v.name.as_str()));
         let golden = csgr_oracle::read(&points).unwrap();
         let (mut bad, mut aside) = (Vec::new(), 0);
-        for (p, root) in &golden {
+        let pts: Vec<_> = golden.iter().map(|r| r.0).collect();
+        let fast = g.locate(&pts);
+        for (i, (p, root)) in golden.iter().enumerate() {
             let l = locate(&g, *p);
+            assert_eq!(fast.label(i), &l, "{stem}: fast ≠ brute force at {p:?}");
             match csgr_oracle::verdict(&g, &names, *p, &l, root) {
                 Verdict::OnSurface | Verdict::Unsupported => aside += 1,
                 v if v.disagrees() => bad.push(format!("{p:?}: {v:?} {:?} {:?}", l.status, l.path)),
