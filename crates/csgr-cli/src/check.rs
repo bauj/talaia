@@ -37,6 +37,9 @@ pub(crate) struct CheckArgs {
     /// check MANY nodes for extrusion).
     #[arg(long)]
     many: bool,
+    /// Pass 1 alone: no edges, no finer lines around what they find.
+    #[arg(long)]
+    no_edges: bool,
     /// Only the volumes of the instances a rule selects (`lv "ECAL*"`, `in path
     /// /World/ITS`; design.md, section 8.1).
     #[arg(long)]
@@ -97,6 +100,7 @@ impl CheckArgs {
             seed: self.seed,
             min_depth: self.depth_min,
             brute: false,
+            edges: !self.no_edges,
         };
         let t = Instant::now();
         let r = g.check(volumes.as_deref(), &opts)?;
@@ -109,6 +113,17 @@ impl CheckArgs {
             t.elapsed().as_secs_f64(),
             self.h,
             self.probes
+        );
+        eprintln!(
+            "passes: lines {:.2} s; edges {:.2} s ({} segments traced, {} seeds); finer lines \
+             {:.2} s ({} lines), {} seeds met by no finer line",
+            r.seconds[0],
+            r.seconds[1],
+            r.edge_segments,
+            r.seeds,
+            r.seconds[2],
+            r.seed_lines,
+            r.unmet.len()
         );
         if !r.unsupported.is_empty() {
             let names: Vec<&str> = r
@@ -149,9 +164,10 @@ impl CheckArgs {
                         .collect::<Vec<_>>()
                         .join(" with ");
                     println!(
-                        "{:<15} {}: {who}",
+                        "{:<15} {}: {who} (by {})",
                         kind_name(p),
-                        g.volumes[p.volume as usize].name
+                        g.volumes[p.volume as usize].name,
+                        p.found_by.name()
                     );
                     print!(
                         "                {:.4} mm thick, reaching {:.4} mm, {:.4e} ± {:.1e} mm3, {} \
@@ -171,7 +187,7 @@ impl CheckArgs {
             }
             Format::Csv => {
                 println!(
-                    "kind,volume,daughters,depth,reach,measured,volume_mm3,sigma,segments,instances,\
+                    "kind,found_by,volume,daughters,depth,reach,measured,volume_mm3,sigma,segments,instances,\
                      x,y,z,world_path,world_x,world_y,world_z,x0,y0,z0,x1,y1,z1"
                 );
                 for p in &listed {
@@ -186,8 +202,9 @@ impl CheckArgs {
                         None => (String::new(), [(); 3].map(|_| String::new())),
                     };
                     println!(
-                        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                         kind_name(p),
+                        p.found_by.name(),
                         csv_field(&g.volumes[p.volume as usize].name),
                         csv_field(&who),
                         p.depth,
@@ -218,6 +235,7 @@ impl CheckArgs {
                     let w = world(p);
                     json!({
                         "kind": kind_name(p),
+                        "found_by": p.found_by.name(),
                         "volume": g.volumes[p.volume as usize].name,
                         "volumes": p.volumes.iter().map(|&v| &g.volumes[v as usize].name).collect::<Vec<_>>(),
                         "daughters": p.chains.iter().map(|c| chain_text(g, c)).collect::<Vec<_>>(),
@@ -246,6 +264,8 @@ impl CheckArgs {
                     "problems": r.problems.iter().map(row).collect::<Vec<_>>(),
                     "many": r.many.iter().map(row).collect::<Vec<_>>(),
                     "below": r.below.len(),
+                    "edges": !self.no_edges,
+                    "unmet": r.unmet.len(),
                     "unsupported": r.unsupported.iter().map(|&v| &g.volumes[v as usize].name).collect::<Vec<_>>(),
                 });
                 println!("{}", serde_json::to_string_pretty(&v).expect("json"));

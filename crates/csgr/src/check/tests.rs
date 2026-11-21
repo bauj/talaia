@@ -383,3 +383,186 @@ fn a_thin_plate_far_out_is_thin_and_reaches_far() {
     assert!((p.reach - 15.0).abs() < 1e-6, "reach {}", p.reach);
     near(p, 15.0 * 20.0 * 1.0);
 }
+
+/// Passes 1 alone and 1–3 on `g` at spacing `h`, everything listed.
+fn both(g: &Geometry, h: f64) -> (Check, Check) {
+    let o = CheckOptions {
+        min_depth: 0.0,
+        ..opts(h)
+    };
+    let lines = g
+        .check(
+            None,
+            &CheckOptions {
+                edges: false,
+                ..o.clone()
+            },
+        )
+        .unwrap();
+    (lines, g.check(None, &o).unwrap())
+}
+
+/// Corners of two cubes 1 mm and 0.1 mm into each other: pass 1 at h = 30 misses them,
+/// the edges find them with their depth and volume.
+#[test]
+fn small_corner_overlaps_are_found_by_the_edges() {
+    for (d, seed) in [(1.0, 1), (0.1, 1), (1.0, 7)] {
+        let (mut b, c) = builder();
+        let s = 20.0 - d;
+        let g = world_of(
+            &mut b,
+            vec![at(c, [0.0; 3], false), at(c, [s, s, s], false)],
+        );
+        let o = CheckOptions {
+            seed,
+            min_depth: 0.0,
+            ..opts(30.0)
+        };
+        let lines = g.check(None, &CheckOptions { edges: false, ..o.clone() }).unwrap();
+        assert!(lines.problems.is_empty() && lines.below.is_empty(), "d {d}");
+        let r = g.check(None, &o).unwrap();
+        assert_eq!(r.problems.len(), 1, "d {d}: {:?} {:?}", r.problems, r.unmet);
+        let p = &r.problems[0];
+        assert_eq!(p.found_by, Pass::Edges);
+        assert_eq!(p.kind, ProblemKind::Overlap { a: 0, b: 1 });
+        // A cube d on a side: d thick (a maximum over sampled middles, so at most d),
+        // d³.
+        assert!(p.depth <= d * (1.0 + 1e-9) && p.depth > 0.85 * d, "d {d}: depth {}", p.depth);
+        near(p, d * d * d);
+        assert!(r.seeds == 1 && r.unmet.is_empty());
+    }
+}
+
+/// A tube's side 0.1 mm into a box's face, along the box: a thin sliver, found by the
+/// tube's surface lines.
+#[test]
+fn a_tube_rim_through_a_face_is_found_by_the_edges() {
+    let (mut b, c) = builder();
+    let (r, dz, h) = (5.0, 10.0, 0.1);
+    let t = b.add_solid(
+        "t",
+        &Solid::Tube {
+            rmin: 0.0,
+            rmax: r,
+            dz,
+            phi: Phi::FULL,
+        },
+    );
+    let tv = vol(&mut b, "t", Some(t), vec![]);
+    let g = world_of(
+        &mut b,
+        vec![at(c, [0.0; 3], false), at(tv, [10.0 + r - h, 0.0, 0.0], false)],
+    );
+    let (_, all) = both(&g, 30.0);
+    assert_eq!(all.problems.len(), 1, "{:?} {:?}", all.problems, all.unmet);
+    let p = &all.problems[0];
+    assert!((p.depth - h).abs() < 0.01 * h, "depth {}", p.depth);
+    // The circular segment h deep, 2 dz long.
+    let seg = r * r * ((r - h) / r).acos() - (r - h) * (2.0 * r * h - h * h).sqrt();
+    near(p, seg * 2.0 * dz);
+}
+
+/// A cube turned 45° about z, its vertical edge 0.2 mm out of the world's +x face: a
+/// prism of triangles 0.2 high, 0.4 wide, 20 long.
+#[test]
+fn a_corner_out_through_the_mother_is_found_by_the_edges() {
+    let (mut b, c) = builder();
+    let (s, k) = (std::f64::consts::FRAC_1_SQRT_2, 10.0 * std::f64::consts::SQRT_2);
+    let turned = Affine::from_local_to_parent(
+        [[s, -s, 0.0], [s, s, 0.0], [0.0, 0.0, 1.0]],
+        [100.0 - k + 0.2, 0.0, 0.0],
+    )
+    .unwrap();
+    let g = world_of(
+        &mut b,
+        vec![Placement {
+            name: "turned".into(),
+            copy_number: 0,
+            volume: c,
+            transform: turned,
+            many: false,
+        }],
+    );
+    let (lines, all) = both(&g, 30.0);
+    assert!(lines.problems.is_empty(), "{:?}", lines.problems);
+    assert_eq!(all.problems.len(), 1, "{:?} {:?}", all.problems, all.unmet);
+    let p = &all.problems[0];
+    assert_eq!(p.kind, ProblemKind::Protrusion { d: 0 });
+    assert_eq!(p.found_by, Pass::Edges);
+    // The inscribed circle of a right isosceles triangle of legs 0.2·√2.
+    let leg = 0.2 * std::f64::consts::SQRT_2;
+    let want = 2.0 * leg - 0.4;
+    assert!(p.depth <= want * (1.0 + 1e-9) && p.depth > 0.85 * want, "depth {} vs {want}", p.depth);
+    near(p, 0.04 * 20.0);
+}
+
+/// Solids sharing an edge or touching along a face: no seed at all.
+#[test]
+fn shared_edges_and_faces_seed_nothing() {
+    let (mut b, c) = builder();
+    let g = world_of(
+        &mut b,
+        vec![
+            at(c, [0.0; 3], false),
+            at(c, [20.0, 20.0, 0.0], false),
+            at(c, [20.0, 0.0, 0.0], false),
+            at(c, [-20.0, 5.0, 3.0], false),
+            at(c, [90.0, 90.0, 90.0], false),
+        ],
+    );
+    let (_, all) = both(&g, 30.0);
+    assert!(all.problems.is_empty(), "{:?}", all.problems);
+    assert_eq!(all.seeds, 0);
+}
+
+/// On random scenes, passes 1–3 keep every problem pass 1 finds.
+#[test]
+fn edges_keep_what_the_lines_find() {
+    let mut added = 0;
+    for seed in 0..30 {
+        let g = testkit::scene(seed);
+        let (lines, all) = both(&g, 2.0);
+        for p in lines.problems.iter().chain(&lines.many).chain(&lines.below) {
+            let same = all
+                .problems
+                .iter()
+                .chain(&all.many)
+                .chain(&all.below)
+                .find(|q| q.volume == p.volume && q.kind == p.kind)
+                .unwrap_or_else(|| panic!("seed {seed}: {:?} lost", p.kind));
+            assert_eq!(same, p, "seed {seed}");
+        }
+        added += all.problems.len() + all.many.len() + all.below.len()
+            - (lines.problems.len() + lines.many.len() + lines.below.len());
+    }
+    assert!(added > 0, "the edges added nothing on 30 scenes at h = 2");
+}
+
+/// One pair overlapping at two corners 34 mm apart (b is a union of two cubes): the
+/// pair's box holds both, and the volumes add up.
+#[test]
+fn far_apart_corners_of_one_pair_add_up() {
+    let (mut b, c) = builder();
+    let small = cube(&mut b, "c10b", 10.0, 10.0, 10.0);
+    let s = 19.0;
+    let two = b.add_solid(
+        "two",
+        &Solid::Boolean {
+            op: crate::solid::BoolOp::Union,
+            a: small,
+            b: small,
+            ta: Affine::translation([-s, -s, -s]),
+            tb: Affine::translation([s, s, s]),
+        },
+    );
+    let tv = vol(&mut b, "two", Some(two), vec![]);
+    let g = world_of(&mut b, vec![at(c, [0.0; 3], false), at(tv, [0.0; 3], false)]);
+    let (lines, all) = both(&g, 30.0);
+    assert!(lines.problems.is_empty() && lines.below.is_empty());
+    assert_eq!(all.problems.len(), 1, "{:?} {:?}", all.problems, all.unmet);
+    let p = &all.problems[0];
+    assert_eq!(p.found_by, Pass::Edges);
+    near(p, 2.0);
+    // Its segments are at both corners.
+    assert!(p.bbox.lo[0] < -8.0 && p.bbox.hi[0] > 8.0, "{:?}", p.bbox);
+}

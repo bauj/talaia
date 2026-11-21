@@ -460,7 +460,7 @@ fn check_finds_the_zoo_protrusion_and_passes_clean_geometries() {
         csv.lines()
             .nth(1)
             .unwrap()
-            .starts_with("protrusion,refl,refld_1[1],")
+            .starts_with("protrusion,lines,refl,refld_1[1],")
     );
     let o = csgr(&["check", &zoo, "--h", "5"]);
     assert!(String::from_utf8_lossy(&o.stdout).contains("protrusion      refl: refld_1[1]"));

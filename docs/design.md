@@ -712,8 +712,8 @@ Fast path versus brute force (llevant's contract, kept):
       depth, reach, volume ± sigma, a point (the centre of the largest ball, in the
       volume's frame and in the world through one instance), the box of its segments and
       the instances it repeats in.
-  - **Planned: edges, then finer lines around what they find** (user decision
-    2026-11-21; milestone 4). Lines miss what is smaller than about a spacing across:
+  - **Built: edges, then finer lines around what they find** (user decision
+    2026-11-21, built 2026-11-22, `csgr::edges`, `csgr::check` passes 2–3; milestone 4). Lines miss what is smaller than about a spacing across:
     at h = 30 mm TGeoChecker finds 2,919 problems on atlas.root that the lines do not,
     small in every direction (`EZ14_6` out of `ES11`: 2.9 mm thick, about 15 × 15 mm,
     under one expected line over all 12 probes at a 60 mm spacing per probe).
@@ -741,14 +741,16 @@ Fast path versus brute force (llevant's contract, kept):
         surface's own lines at the chords' corners (generators of tube and cone sides,
         60 per turn, as TGeoChecker's mesh has).
       - Sphere and ellipsoid: the edges of their cuts (θ, φ, z) as chords, and 60
-        meridians.
+        meridians of 30 chords per half turn (as hype and paraboloid).
       - Booleans and moved solids: their operands' segments carried to the solid's
         frame and clipped to the stretches inside or on the whole solid (a subtraction's
         or an intersection's operand edges can lie outside it). Half-spaces give none;
         unsupported solids give none and keep their notice.
-      A chord is in the closure of a convex section (it lies in the end face), and a
-      chord of a non-convex one is clipped like a boolean's operand edge, so every
-      segment is a set of points of the solid.
+      Segments are kept unclipped in `SolidInfo::edges` (saved FORMAT_VERSION 3) and
+      clipped to the solid's closure when the check runs, for every kind: a chord of an
+      inner radius crosses the hole, a hyperboloid's meridian chord bulges out, a
+      boolean's operand edges can lie outside it. Every segment used is then a set of
+      points of the solid.
     - **Pass 2, edges** (only for pairs pass 1 found nothing for: a pair is one problem,
       and its volume then comes from one spacing): for each pair whose placed boxes meet,
       each solid's segments in the volume's frame are traced against the other solid,
@@ -759,27 +761,70 @@ Fast path versus brute force (llevant's contract, kept):
       or the mother's inside a daughter, is a protrusion seed (TGeoChecker's two
       extrusion loops). Traced exactly, not sampled: nothing between two points is
       skipped.
-    - **Pass 3, finer lines around each seed** (llevant's refining, `START_LINES_ACROSS`):
-      a box around the seed's stretches, padded by their length, clipped to where the
-      pair's boxes meet; there the same lattices as pass 1 at the `h` that puts 8 lines
-      across the box's longest side, halved while no line meets the problem, down to
-      `--h-min` (default h / 64). While the problem's segments reach the box's sides
-      (other than the clip), the box is doubled and traced again, so the region is
-      enclosed and its volume ± sigma, depth, reach and point mean what they mean in
-      pass 1. Seeds no line meets down to `h-min` are thinner than the threshold region
-      can be told apart at: counted as "edges, below the lines", not reported as
-      problems. The threshold still applies to the depth, so a sliver reaching far but
+    - **Pass 3, finer lines around each seed** (llevant's refining): one box per pair
+      around the seed's stretches (a stretch: the piece of a segment inside the other
+      solid, or out of the mother), padded by the longest stretch (at least 1e-3 mm),
+      clipped to where the pair's boxes meet. There the same lattices as pass 1, at the
+      spacing that puts 8 lines across the box's longest side (llevant's
+      `START_LINES_ACROSS`; at most h / 2), halved while no line meets the problem,
+      down to 32 lines across (llevant's `UNMET_LINES_ACROSS`). No fixed `--h-min`, as
+      first planned: the spacing follows the box, so a small problem in a small box is
+      met at a fine spacing for the same cost as a large one. While the problem's
+      segments reach the box's sides (other than the clip's), those sides are pushed
+      out by the box's size and the lines traced again (at most 2²² lines a seed), so
+      the region is enclosed and its volume ± sigma, depth, reach and point mean what
+      they mean in pass 1. Seeds no line meets by then are counted (`Check::unmet`,
+      "seeds met by no finer line"), not reported: what they hold is far smaller than
+      their box. The threshold still applies to the depth, so a sliver reaching far but
       thinner than 1e-3 mm stays ROOT-only, on purpose (TGeoChecker thresholds a
       distance like the reach).
-    - Each problem says which pass found it (`lines` or `edges`). `--no-edges` runs pass
-      1 alone.
+    - **Tried and dropped: a box per stretch** (2026-11-22, user decision). On ATLAS at
+      h = 100, 4,706 of 12,041 seeds had boxes over 1 m (stretches metres apart, up to
+      25 m) and took 48 % of pass 3. A box per stretch, merged where they meet, each with
+      its own spacing, removed those, but cost more: pass 3 23.4 s and 41 M lines
+      against 12.8 s and 28 M (each small box costs at least 8 × 8 lines × 12 probes per
+      try, up to three tries), for 6 more of ROOT's problems found (7,403 against
+      7,397). Growth was not the cost: 12,032 of 12,041 boxes never grew.
+    - Each problem says which pass found it (`lines` or `edges`, CSV and JSON
+      `found_by`). `--no-edges` runs pass 1 alone. The CLI prints each pass's time.
+    - **Results** (2026-11-22, 12 threads, one session; TGeoChecker `CheckOverlaps(1e-4
+      cm)` matched by kind, mother and node names):
+
+      | | ATLAS h = 30, lines | ATLAS h = 30 + edges | **ATLAS h = 100 + edges** | ATLAS h = 100, lines |
+      |---|---|---|---|---|
+      | time (pass 1 / 2 / 3) | 48.4 s | 86.1 s (47.9 / 0.8 / 36.3) | **27.0 s** (12.4 / 1.0 / 12.8) | 12.7 s |
+      | memory | 783 MB | 818 MB | 497 MB | 450 MB |
+      | found by both | 4,617 | 7,371 | **7,397** | 2,357 |
+      | ROOT only | 2,919 | 165 (all < 0.085 mm) | **139** (all < 0.072 mm) | 5,179 |
+      | csgr only (all overlaps) | 92 | 171 | 160 | 76 |
+
+      TGeoChecker: 7,536 in 1.9 s. Coarse lines and edges find more of ROOT's problems
+      than fine lines and edges, in a third of the time: **h = 100 is the suggested
+      spacing with edges.** Pass 2 is cheap (10–11 M segments in about 1 s); pass 3 is
+      most of the edges' cost. d0 at h = 30: 32.2 s against 29.7 s for the lines alone,
+      both 730 → 751, ROOT only 55 → 34 (30 of them at ROOT's threshold, none ≥ 1 mm).
+      alice2 at h = 30: 85.9 s against 71.0 s, both 19 and ROOT only 4 (≤ 0.02 mm)
+      unchanged, csgr only 59 → 180. The 121 overlaps the edges add on alice2 all
+      involve solids inside assemblies (`TPC_ENDCAP_1/TPC_SECT_2/TPC_IROC_1/TPC_IRF1_1`
+      with `TPC_Strip_1`: 68), median 0.1 mm deep; ROOT's `Contains` confirms all 201
+      points. TGeoChecker walks into assemblies (`TGeoChecker.cxx`, 6.40.02, lines
+      1743–1909); it misses these because its points on edges are sparse:
+      `GetPointsOnSegments(1000)` spreads 1,000 points over all of a solid's edges, so
+      about 83 per edge of a para, centimetres apart on a 1.7 × 1.7 × 2.5 m pgon.
+      Replayed on the TPC pair: no point inside at 1,000, 4 of the strip's inside the
+      para at 10,000 (1.95 mm deep; csgr's reach 1.91 mm).
+    - Open: a pair pass 1 meets with a single line keeps pass 1's poor measure (a test
+      corner 0.41 mm deep came out 0.04 mm, volume ± 100 %), since pass 2 skips pairs
+      pass 1 found; refining pairs met by few segments would fix it.
     - Tests: planted faults pass 1 misses at h = 30 (a cube's corner 1 mm and 0.1 mm into
-      another cube's face, a tube's rim through a box's face, a daughter's corner out
-      through a tilted mother face), found by pass 2 with their true depth and volume
-      within 5 sigma; touching solids and solids sharing an edge give nothing; on the
-      random scenes, passes 1–3 find all pass 1 finds, and every point is inside what it
-      names; then ATLAS, d0 and alice2 against TGeoChecker, timed as pass 1, 12 threads,
-      and the ROOT-only problems left sorted by cause.
+      another cube's, a tube's side 0.1 mm into a box's face, a turned cube's edge 0.2 mm
+      out of its mother, one pair overlapping at two corners 34 mm apart), found by the
+      edges with their depth within 15 % (a maximum over sampled middles, so never
+      above the truth) and their volume within 5 sigma; touching solids and solids
+      sharing an edge seed nothing; on 30 random scenes passes 1–3 keep every problem
+      pass 1 finds, fast equals brute force, and every point is inside what it names.
+      Inverting pass 2's inside test fails two of them. Still to do: sort the ROOT-only
+      problems left by cause.
 - Later: volumes per volume or material (llevant's line-based estimator with an honest
   sigma), and fingerprints to diff two versions of a geometry.
 
@@ -1944,7 +1989,7 @@ Visualising it is one of the project's goals.
    2026-11-20, section 7 "Placed boxes"); then
    overlaps and protrusions along lines (done 2026-11-21, over whole boxes; a proof by
    boxes run first was tried and dropped, section 7); then edges and finer lines around
-   what they find, for problems smaller than a spacing (planned, section 7); the two thresholds; comparison with TGeoChecker and Geant4 on planted faults. This comes before
+   what they find, for problems smaller than a spacing (done 2026-11-22, section 7); the two thresholds; comparison with TGeoChecker and Geant4 on planted faults. This comes before
    3D because it is the tool's strongest claim.
 5. **3D:** CPU first hits and shading, then the GPU port (compact state, stackless BVH,
    inlining).

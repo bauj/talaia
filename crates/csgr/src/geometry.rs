@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use crate::bbox::Aabb;
 use crate::expr::{self, Expr, Tri};
+use crate::edges::{self, Segment};
 use crate::hull::Hull;
 use crate::instance::Instances;
 use crate::locate::{GridMode, Search};
@@ -34,6 +35,9 @@ pub struct SolidInfo {
     /// What it lies within the convex hull of, in its frame, when known
     /// ([`crate::hull`]): its box in any frame without bounding its program.
     pub hull: Option<Hull>,
+    /// Segments on its edges and surfaces, in its frame ([`crate::edges`]), not yet
+    /// clipped to it: the check's second pass.
+    pub edges: Vec<Segment>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -238,7 +242,10 @@ impl Builder {
             Ok(()) => {
                 self.push_solid(name.into(), Some((expr, start..end)), bbox, None);
                 let hull = self.hull(s);
-                self.solids.last_mut().expect("just pushed").hull = hull;
+                let edges = self.edges(s);
+                let last = self.solids.last_mut().expect("just pushed");
+                last.hull = hull;
+                last.edges = edges;
             }
             Err(e) => {
                 self.code.truncate(start as usize);
@@ -266,6 +273,7 @@ impl Builder {
             bbox,
             unsupported,
             hull: None,
+            edges: Vec::new(),
         });
     }
 
@@ -280,6 +288,20 @@ impl Builder {
                 BoolOp::Intersection => of(*a, ta).or_else(|| of(*b, tb)),
             },
             _ => Hull::of(s),
+        }
+    }
+
+    /// A lowered solid's segments: from its parameters, or its operands' carried over.
+    fn edges(&self, s: &Solid) -> Vec<Segment> {
+        let of = |i: u32, t: &Affine| edges::moved(&self.solids[i as usize].edges, t);
+        match s {
+            Solid::Transformed { solid, transform } => of(*solid, transform),
+            Solid::Boolean { a, b, ta, tb, .. } => {
+                let mut e = of(*a, ta);
+                e.extend(of(*b, tb));
+                e
+            }
+            _ => edges::of(s).unwrap_or_default(),
         }
     }
 

@@ -101,6 +101,8 @@ pub struct CheckOptions {
     pub min_depth: f64,
     /// Every daughter a candidate on every line, the reference for tests.
     pub brute: bool,
+    /// Passes 2 and 3: edges, then finer lines around what they find.
+    pub edges: bool,
 }
 
 impl CheckOptions {
@@ -111,6 +113,7 @@ impl CheckOptions {
             seed: 1,
             min_depth: REPORT_DEPTH,
             brute: false,
+            edges: true,
         }
     }
 }
@@ -125,9 +128,43 @@ pub enum ProblemKind {
     Protrusion { d: u32 },
 }
 
+/// The pass that found a problem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pass {
+    /// The lattices over the daughters' boxes (pass 1).
+    Lines,
+    /// A solid's edge inside the other (or out of the mother), then finer lines around
+    /// it (passes 2 and 3).
+    Edges,
+}
+
+impl Pass {
+    pub fn name(self) -> &'static str {
+        match self {
+            Pass::Lines => "lines",
+            Pass::Edges => "edges",
+        }
+    }
+}
+
+/// An edge found inside the other solid (or out of the mother) where no finer line met
+/// the problem: smaller than its box can be told apart at ([`UNMET_LINES_ACROSS`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unmet {
+    pub volume: u32,
+    pub kind: ProblemKind,
+    pub many: bool,
+    /// The middle of the longest stretch of edge found, in the volume's frame.
+    pub point: Vec3,
+    /// The longest stretch of edge found, mm.
+    pub length: f64,
+}
+
 /// One problem of one volume.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Problem {
+    /// The pass that found it.
+    pub found_by: Pass,
     /// The volume checked (the first of [`Problem::volumes`]).
     pub volume: u32,
     /// Every volume checked as this one: they share their daughters and solid.
@@ -182,6 +219,16 @@ pub struct Check {
     pub pieces: u64,
     /// Volumes where an unsupported solid left stretches undecided.
     pub unsupported: Vec<u32>,
+    /// Pass 2: segments of edges traced, and the problems they seeded (pairs pass 1
+    /// found nothing for).
+    pub edge_segments: u64,
+    pub seeds: usize,
+    /// Pass 3: lattice lines tried around the seeds.
+    pub seed_lines: u64,
+    /// Seeds no finer line met.
+    pub unmet: Vec<Unmet>,
+    /// Wall time of passes 1, 2 and 3, s.
+    pub seconds: [f64; 3],
 }
 
 /// One volume (or group) to check.
@@ -195,6 +242,23 @@ struct Job<'g> {
     boxes: Vec<Aabb>,
     ids: Vec<u32>,
     grid: VolumeGrid,
+}
+
+/// Where lines go: the union of `boxes[ids]`, on `grid`'s lattices.
+struct Region<'a> {
+    boxes: &'a [Aabb],
+    ids: &'a [u32],
+    grid: &'a VolumeGrid,
+}
+
+impl Job<'_> {
+    fn region(&self) -> Region<'_> {
+        Region {
+            boxes: &self.boxes,
+            ids: &self.ids,
+            grid: &self.grid,
+        }
+    }
 }
 
 /// A task: rows of one probe of one job.
@@ -329,6 +393,7 @@ impl Geometry {
                 opts.min_depth
             ));
         }
+        let t1 = std::time::Instant::now();
         let jobs = self.check_jobs(volumes, opts);
         // Tasks: bands of rows of each probe of each job.
         let mut tasks = Vec::new();
@@ -362,7 +427,10 @@ impl Geometry {
                 .par_iter()
                 .map_init(
                     || (Tracer::new(self, opts.brute, Depth::All), Buf::default()),
-                    |(tr, b), t| run_task(self, tr, b, &jobs[t.job], t),
+                    |(tr, b), t| {
+                        let job = &jobs[t.job];
+                        run_task(self, tr, b, job, &job.region(), t.probe, t.rows)
+                    },
                 )
                 .collect();
             for (t, out) in wave.iter().zip(&outs) {
@@ -382,89 +450,22 @@ impl Geometry {
         }
         let ids = self.instance_ids();
         let up = placed_from(self);
-        let problems: Vec<Problem> = order
+        let mut problems: Vec<Problem> = order
             .par_iter()
             .map(|key| {
                 let (lens, acc) = &sums[key];
                 let job = &jobs[key.0];
                 let s = job.grid.spacing();
-                let by_probe: Vec<f64> = lens.iter().map(|&l| l as f64 / FIXED * s * s).collect();
-                let n = by_probe.len() as f64;
-                let mean = by_probe.iter().sum::<f64>() / n;
-                let ss: f64 = by_probe.iter().map(|v| (v - mean) * (v - mean)).sum();
-                let lvl = job.level;
-                let chain = |e: u32| lvl.chain(&lvl.entries[e as usize]).to_vec();
-                let chains = match key.1 {
-                    ProblemKind::Overlap { a, b } => vec![chain(a), chain(b)],
-                    ProblemKind::Protrusion { d } => vec![chain(d)],
-                };
-                let instances = job
-                    .volumes
-                    .iter()
-                    .map(|&v| ids.of_volume(v).map_or(0, |r| r.end - r.start))
-                    .sum();
-                let dist = |w: usize, at: Vec3| {
-                    let (solid, t) = solid_of(job, key.1, w);
-                    self.distance_to_surface(solid, t, at)
-                };
-                // The depth: twice the largest distance to the boundary; the best guesses,
-                // then the longest segments first, while one could still be thicker.
-                let mut best: Option<(f64, Vec3)> = None;
-                let guesses = acc.guesses.iter().map(|g| (g.cand, false));
-                for (m, prune) in guesses.chain(acc.mids.iter().map(|&m| (m, true))) {
-                    if prune && best.is_some_and(|b| b.0 >= m.len) {
-                        break;
-                    }
-                    if let (Some(d0), Some(d1)) = (dist(0, m.at), dist(1, m.at)) {
-                        let d = (2.0 * d0.min(d1)).min(m.len);
-                        if best.is_none_or(|b| d > b.0) {
-                            best = Some((d, m.at));
-                        }
-                    }
-                }
-                let measured = best.is_some();
-                let top = acc.mids.first().expect("a problem has a segment");
-                let (depth, point) = best.unwrap_or((top.len, top.at));
-                // The reach: the likeliest ends, then by bound while one could still
-                // reach farther.
-                let mut reach: f64 = 0.0;
-                let likely = acc.likely.iter().map(|&e| (e, false));
-                for (e, prune) in likely.chain(acc.ends.iter().map(|&e| (e, true))) {
-                    if prune && reach >= e.len {
-                        break;
-                    }
-                    if let Some(d) = dist(e.other, e.at) {
-                        reach = reach.max(d.min(e.len));
-                    }
-                }
-                let world = up(job.volumes[0]).map(|path| {
-                    let t = path_transform(self, &path);
-                    let w = t.apply_inv(point);
-                    (path, w)
-                });
-                Problem {
-                    volume: job.volumes[0],
-                    volumes: job.volumes.clone(),
-                    kind: key.1,
-                    many: match key.1 {
-                        ProblemKind::Protrusion { d } => lvl.entries[d as usize].many,
-                        ProblemKind::Overlap { .. } => false,
-                    },
-                    chains,
-                    depth,
-                    reach,
-                    measured,
-                    estimate: mean,
-                    sigma: (ss / (n - 1.0) / n).sqrt(),
-                    by_probe,
-                    segments: acc.segments,
-                    point,
-                    world,
-                    bbox: acc.bbox,
-                    instances,
-                }
+                let by_probe = lens.iter().map(|&l| l as f64 / FIXED * s * s).collect();
+                self.measure(job, key.1, by_probe, acc, Pass::Lines, ids, &up)
             })
             .collect();
+        check.seconds[0] = t1.elapsed().as_secs_f64();
+        if opts.edges {
+            let found: std::collections::HashSet<(usize, ProblemKind)> =
+                order.iter().copied().collect();
+            self.check_edges(&jobs, &found, opts, &mut check, &mut problems, ids, &up);
+        }
         for p in problems {
             if p.depth >= opts.min_depth {
                 if p.many {
@@ -492,6 +493,95 @@ impl Geometry {
             .map(|(j, _)| j.volumes[0])
             .collect();
         Ok(check)
+    }
+
+    /// A problem's measures from its volume per probe and what its segments kept.
+    #[allow(clippy::too_many_arguments)]
+    fn measure(
+        &self,
+        job: &Job<'_>,
+        kind: ProblemKind,
+        by_probe: Vec<f64>,
+        acc: &Acc,
+        found_by: Pass,
+        ids: &crate::instance::Instances,
+        up: &(impl Fn(u32) -> Option<Vec<u32>> + Sync),
+    ) -> Problem {
+        let n = by_probe.len() as f64;
+        let mean = by_probe.iter().sum::<f64>() / n;
+        let ss: f64 = by_probe.iter().map(|v| (v - mean) * (v - mean)).sum();
+        let lvl = job.level;
+        let chain = |e: u32| lvl.chain(&lvl.entries[e as usize]).to_vec();
+        let chains = match kind {
+            ProblemKind::Overlap { a, b } => vec![chain(a), chain(b)],
+            ProblemKind::Protrusion { d } => vec![chain(d)],
+        };
+        let instances = job
+            .volumes
+            .iter()
+            .map(|&v| ids.of_volume(v).map_or(0, |r| r.end - r.start))
+            .sum();
+        let dist = |w: usize, at: Vec3| {
+            let (solid, t) = solid_of(job, kind, w);
+            self.distance_to_surface(solid, t, at)
+        };
+        // The depth: twice the largest distance to the boundary; the best guesses,
+        // then the longest segments first, while one could still be thicker.
+        let mut best: Option<(f64, Vec3)> = None;
+        let guesses = acc.guesses.iter().map(|g| (g.cand, false));
+        for (m, prune) in guesses.chain(acc.mids.iter().map(|&m| (m, true))) {
+            if prune && best.is_some_and(|b| b.0 >= m.len) {
+                break;
+            }
+            if let (Some(d0), Some(d1)) = (dist(0, m.at), dist(1, m.at)) {
+                let d = (2.0 * d0.min(d1)).min(m.len);
+                if best.is_none_or(|b| d > b.0) {
+                    best = Some((d, m.at));
+                }
+            }
+        }
+        let measured = best.is_some();
+        let top = acc.mids.first().expect("a problem has a segment");
+        let (depth, point) = best.unwrap_or((top.len, top.at));
+        // The reach: the likeliest ends, then by bound while one could still
+        // reach farther.
+        let mut reach: f64 = 0.0;
+        let likely = acc.likely.iter().map(|&e| (e, false));
+        for (e, prune) in likely.chain(acc.ends.iter().map(|&e| (e, true))) {
+            if prune && reach >= e.len {
+                break;
+            }
+            if let Some(d) = dist(e.other, e.at) {
+                reach = reach.max(d.min(e.len));
+            }
+        }
+        let world = up(job.volumes[0]).map(|path| {
+            let t = path_transform(self, &path);
+            let w = t.apply_inv(point);
+            (path, w)
+        });
+        Problem {
+            found_by,
+            volume: job.volumes[0],
+            volumes: job.volumes.clone(),
+            kind,
+            many: match kind {
+                ProblemKind::Protrusion { d } => lvl.entries[d as usize].many,
+                ProblemKind::Overlap { .. } => false,
+            },
+            chains,
+            depth,
+            reach,
+            measured,
+            estimate: mean,
+            sigma: (ss / (n - 1.0) / n).sqrt(),
+            by_probe,
+            segments: acc.segments,
+            point,
+            world,
+            bbox: acc.bbox,
+            instances,
+        }
     }
 
     /// The volumes to check, grouped by (solid, daughters), each with its grid.
@@ -728,12 +818,20 @@ struct Open {
     t1: f64,
 }
 
-fn run_task(g: &Geometry, tr: &mut Tracer<'_>, b: &mut Buf, job: &Job<'_>, t: &Task) -> TaskOut {
+fn run_task(
+    g: &Geometry,
+    tr: &mut Tracer<'_>,
+    b: &mut Buf,
+    job: &Job<'_>,
+    region: &Region<'_>,
+    probe: usize,
+    rows: (i64, i64),
+) -> TaskOut {
     let mut out = TaskOut::default();
-    let l: Lattice = job.grid.lattice(t.probe);
+    let l: Lattice = region.grid.lattice(probe);
     let mut lines = Vec::new();
-    union_pieces(&job.grid, &l, &job.boxes, &job.ids, t.rows, &mut lines);
-    out.lines = (t.rows.1 - t.rows.0).max(0) as u64 * (l.kb.1 - l.kb.0).max(0) as u64;
+    union_pieces(region.grid, &l, region.boxes, region.ids, rows, &mut lines);
+    out.lines = (rows.1 - rows.0).max(0) as u64 * (l.kb.1 - l.kb.0).max(0) as u64;
     out.pieces = lines.len() as u64;
     let lvl = job.level;
     let mut found: HashMap<ProblemKind, usize> = HashMap::new();
@@ -986,6 +1084,9 @@ fn placed_from(g: &Geometry) -> impl Fn(u32) -> Option<Vec<u32>> + Sync + '_ {
         Some(path)
     }
 }
+
+mod edges;
+pub use edges::{START_LINES_ACROSS, UNMET_LINES_ACROSS};
 
 #[cfg(test)]
 mod tests;
