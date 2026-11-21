@@ -712,6 +712,74 @@ Fast path versus brute force (llevant's contract, kept):
       depth, reach, volume ± sigma, a point (the centre of the largest ball, in the
       volume's frame and in the world through one instance), the box of its segments and
       the instances it repeats in.
+  - **Planned: edges, then finer lines around what they find** (user decision
+    2026-11-21; milestone 4). Lines miss what is smaller than about a spacing across:
+    at h = 30 mm TGeoChecker finds 2,919 problems on atlas.root that the lines do not,
+    small in every direction (`EZ14_6` out of `ES11`: 2.9 mm thick, about 15 × 15 mm,
+    under one expected line over all 12 probes at a 60 mm spacing per probe).
+    TGeoChecker finds them from points on its meshes' edges and corners.
+    - **Why edges.** Lines in a band around the surfaces would not save anything: a
+      line's cost is its crossings and a region needs lines by its projected area, which
+      a thin band around a solid shares with the solid. At zero thickness the band is the
+      surface (TGeoChecker's and Geant4's points), which needs a point density set by the
+      smallest problem wanted. One step further are the edges, and for flat faces they
+      are enough: the overlap of two convex polyhedra is a convex polyhedron, each of
+      whose corners is a corner of one inside the other or an edge of one through a face
+      of the other, so some edge of one runs through the inside of the other, however
+      small the overlap. Non-convex flat solids are unions of convex pieces, so the same
+      holds. Smooth curved surfaces crossing with no edge near (two tube sides making a
+      thin lens) have no such guarantee: the lines on curved surfaces below help, finer
+      lines settle them. Twisted arb8 faces are curved in this sense.
+    - **Edge segments** (`csgr::edges`, per solid kind, in the solid's frame): segments
+      lying in the solid's closure (the solid with its surface).
+      - Box, arb8 (trd, para, trap): the 12 edges.
+      - Polycone, polyhedra, xtru, genericPolycone: the edges of each section and
+        between sections.
+      - Tube, cone, cutTube, eltube, elcone, torus, hype, paraboloid: chords of every
+        circle or ellipse at their ends and section changes, 60 per full turn as
+        TGeoChecker (`SetNsegments(60)`), the straight edges of φ cuts, and the
+        surface's own lines at the chords' corners (generators of tube and cone sides,
+        60 per turn, as TGeoChecker's mesh has).
+      - Sphere and ellipsoid: the edges of their cuts (θ, φ, z) as chords, and 60
+        meridians.
+      - Booleans and moved solids: their operands' segments carried to the solid's
+        frame and clipped to the stretches inside or on the whole solid (a subtraction's
+        or an intersection's operand edges can lie outside it). Half-spaces give none;
+        unsupported solids give none and keep their notice.
+      A chord is in the closure of a convex section (it lies in the end face), and a
+      chord of a non-convex one is clipped like a boolean's operand edge, so every
+      segment is a set of points of the solid.
+    - **Pass 2, edges** (only for pairs pass 1 found nothing for: a pair is one problem,
+      and its volume then comes from one spacing): for each pair whose placed boxes meet,
+      each solid's segments in the volume's frame are traced against the other solid,
+      each daughter's against the mother's solid and the mother's against each daughter.
+      A stretch of a's segment strictly inside b (beyond the tolerance) is an overlap
+      seed: points of a's closure inside b's interior, so a's interior next to them is
+      inside b too, and the overlap has volume. A daughter's stretch outside the mother,
+      or the mother's inside a daughter, is a protrusion seed (TGeoChecker's two
+      extrusion loops). Traced exactly, not sampled: nothing between two points is
+      skipped.
+    - **Pass 3, finer lines around each seed** (llevant's refining, `START_LINES_ACROSS`):
+      a box around the seed's stretches, padded by their length, clipped to where the
+      pair's boxes meet; there the same lattices as pass 1 at the `h` that puts 8 lines
+      across the box's longest side, halved while no line meets the problem, down to
+      `--h-min` (default h / 64). While the problem's segments reach the box's sides
+      (other than the clip), the box is doubled and traced again, so the region is
+      enclosed and its volume ± sigma, depth, reach and point mean what they mean in
+      pass 1. Seeds no line meets down to `h-min` are thinner than the threshold region
+      can be told apart at: counted as "edges, below the lines", not reported as
+      problems. The threshold still applies to the depth, so a sliver reaching far but
+      thinner than 1e-3 mm stays ROOT-only, on purpose (TGeoChecker thresholds a
+      distance like the reach).
+    - Each problem says which pass found it (`lines` or `edges`). `--no-edges` runs pass
+      1 alone.
+    - Tests: planted faults pass 1 misses at h = 30 (a cube's corner 1 mm and 0.1 mm into
+      another cube's face, a tube's rim through a box's face, a daughter's corner out
+      through a tilted mother face), found by pass 2 with their true depth and volume
+      within 5 sigma; touching solids and solids sharing an edge give nothing; on the
+      random scenes, passes 1–3 find all pass 1 finds, and every point is inside what it
+      names; then ATLAS, d0 and alice2 against TGeoChecker, timed as pass 1, 12 threads,
+      and the ROOT-only problems left sorted by cause.
 - Later: volumes per volume or material (llevant's line-based estimator with an honest
   sigma), and fingerprints to diff two versions of a geometry.
 
@@ -1875,7 +1943,8 @@ Visualising it is one of the project's goals.
 4. **Checks:** first, tight boxes of placed instances (llevant's `placed_boxes`; done
    2026-11-20, section 7 "Placed boxes"); then
    overlaps and protrusions along lines (done 2026-11-21, over whole boxes; a proof by
-   boxes run first was tried and dropped, section 7); the two thresholds; comparison with TGeoChecker and Geant4 on planted faults. This comes before
+   boxes run first was tried and dropped, section 7); then edges and finer lines around
+   what they find, for problems smaller than a spacing (planned, section 7); the two thresholds; comparison with TGeoChecker and Geant4 on planted faults. This comes before
    3D because it is the tool's strongest claim.
 5. **3D:** CPU first hits and shading, then the GPU port (compact state, stackless BVH,
    inlining).
