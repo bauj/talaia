@@ -785,8 +785,39 @@ Fast path versus brute force (llevant's contract, kept):
       against 12.8 s and 28 M (each small box costs at least 8 × 8 lines × 12 probes per
       try, up to three tries), for 6 more of ROOT's problems found (7,403 against
       7,397). Growth was not the cost: 12,032 of 12,041 boxes never grew.
-    - Each problem says which pass found it (`lines` or `edges`, CSV and JSON
-      `found_by`). `--no-edges` runs pass 1 alone. The CLI prints each pass's time.
+    - Each problem says which pass found it (`lines`, `edges`, or `edges-alone` under
+      `--edge-reach`; CSV and JSON `found_by`). `--no-edges` runs pass 1 alone. The CLI
+      prints each pass's time; the JSON lists the seeds no finer line met (`unmet`: kind,
+      volume, daughters, point, length of the longest stretch).
+    - **Built as an option: reach from the edges** (`--edge-reach`,
+      `CheckOptions::edge_reach`, 2026-11-22, task #40; off by default, whether it
+      becomes the default is task #42). Each seed's reach is also measured from its
+      stretches of edge (`Problem::edge_reach`: the farthest a point of them lies inside
+      the other solid, out of the mother for a protrusion), but only where that decides
+      the report: on ATLAS, measuring every seed cost 52 s (7.6 M distance calls, 92 % on
+      seeds already reported), measuring only where it decides 0.55 M calls, about 4 s.
+      Seeds no finer line meets are reported as `edges-alone` (reach measured, depth and
+      volume not). A problem is reported when its depth **or** its reach is at least the
+      threshold, and pass-1 pairs measured below the threshold both ways also go through
+      passes 2–3, their results merged (the deeper measure, the larger reach). Two false
+      seeds found on the way are fixed for the default too: the mother's segments are
+      clipped to its boundary (`contains` says Surface on a polycone's inner section
+      planes: 18 on ATLAS), and an edge point needs its own solid's inside next to it
+      (boolean seams, a box edge along a subtracted surface: 398 on alice2, ROOT
+      confirms none).
+
+      | h = 100 (both / ROOT only / csgr only) | default | `--edge-reach` | + shallow pairs through edges |
+      |---|---|---|---|
+      | ATLAS | 20.4 s, 7,397 / 139 / 160 | 23.9 s, 7,535 / 1 / 160 | 26.3 s, 7,535 / 1 / 160 |
+      | d0 | 12.0 s, 4,215 / 294 / 130 | 13.0 s, 4,470 / 39 / 193 | 22.3 s, 4,483 / 26 / 215 |
+      | alice2 | 17.6 s, 19 / 4 / 171 | 19.6 s, same | 28.1 s, same |
+
+      (Matched per ROOT row; d0 repeats names, so its numbers differ from the table
+      below.) The d0 ROOT-only left are understood: 22 exactly at 1e-3 mm, 4 from the
+      tube SSW7, whose Rmin exceeds its Rmax (empty; TGeoChecker meshes it anyway). Open
+      (task #41): keep, drop or cheapen sending the shallow pairs through the edges,
+      +~10 s on d0 and alice2. Checks were set aside here for milestone 5; why csgr is
+      slower than TGeoChecker (26 s against 1.9 s) is written down in task #42.
     - **Results** (2026-11-22, 12 threads, one session; TGeoChecker `CheckOverlaps(1e-4
       cm)` matched by kind, mother and node names):
 

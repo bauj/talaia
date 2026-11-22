@@ -24,7 +24,13 @@ fn tube_points_lie_on_its_surfaces() {
         start: 0.3,
         delta: 1.2,
     };
-    let e = of(&Solid::Tube { rmin, rmax, dz, phi }).unwrap();
+    let e = of(&Solid::Tube {
+        rmin,
+        rmax,
+        dz,
+        phi,
+    })
+    .unwrap();
     assert!(!e.is_empty());
     for s in &e {
         for p in s {
@@ -60,10 +66,10 @@ fn polyhedra_corners_are_at_the_apothem_over_the_cosine() {
     })
     .unwrap();
     let r = 1.0 / (std::f64::consts::PI / 4.0).cos();
-    assert!(e.iter().flatten().any(|p| (p[0].hypot(p[1]) - r).abs() < 1e-12));
     assert!(
         e.iter()
             .flatten()
-            .all(|p| p[0].hypot(p[1]) <= r + 1e-12)
+            .any(|p| (p[0].hypot(p[1]) - r).abs() < 1e-12)
     );
+    assert!(e.iter().flatten().all(|p| p[0].hypot(p[1]) <= r + 1e-12));
 }

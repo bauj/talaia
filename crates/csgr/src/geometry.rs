@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::bbox::Aabb;
-use crate::expr::{self, Expr, Tri};
 use crate::edges::{self, Segment};
+use crate::expr::{self, Expr, Tri};
 use crate::hull::Hull;
 use crate::instance::Instances;
 use crate::locate::{GridMode, Search};

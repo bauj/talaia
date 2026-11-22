@@ -5,7 +5,8 @@
 //!   closure) are traced exactly against the other solid of a pair: a stretch strictly
 //!   inside the other is an overlap seed (a's closure inside b's interior, so a's interior
 //!   next to it is inside b too); a daughter's stretch strictly outside the mother, or the
-//!   mother's strictly inside a daughter, a protrusion seed.
+//!   mother's strictly inside a daughter (the mother's segments clipped to its surface: one
+//!   between two of its sections runs inside it), a protrusion seed.
 //! - **Pass 3, finer lines.** Around each seed, the lattices of pass 1 over a box padded
 //!   by the seed's longest stretch and clipped to where the pair's boxes meet, at the
 //!   spacing that puts [`START_LINES_ACROSS`] lines across it (llevant's rule for small
@@ -33,6 +34,59 @@ const SEED_LINE_BUDGET: u64 = 1 << 22;
 /// Stretches of edge shorter than this (mm) are not seeds: noise at a surface.
 const MIN_STRETCH: f64 = 1e-6;
 
+/// How far (in tolerances) [`Geometry::on_boundary`] looks for the outside.
+const NUDGE: f64 = 100.0;
+
+/// Parts a surface stretch of a mother's segment is cut into, each tested for the
+/// boundary.
+const BOUNDARY_PARTS: usize = 8;
+
+/// Stretches a seed keeps for its reach from the edges ([`CheckOptions::edge_reach`]):
+/// those that could reach farthest.
+pub const EDGE_REACH_STRETCHES: usize = 64;
+
+/// Points tried evenly along a stretch, then steps of a golden-section search around
+/// the farthest.
+const STRETCH_SAMPLES: usize = 7;
+const STRETCH_STEPS: usize = 12;
+
+/// A stretch of edge inside the other solid (out of the mother), kept for the reach.
+#[derive(Clone, Copy, Debug)]
+struct Stretch {
+    p0: Vec3,
+    p1: Vec3,
+    /// The solid it is inside (out of): 0 or 1, as [`solid_of`] numbers them.
+    other: usize,
+    /// Whether each end is on the other's surface (else it is the end of the segment,
+    /// a corner, inside the other).
+    on: [bool; 2],
+    /// No point of it lies farther inside than this: the distance along it to an end on
+    /// the other's surface (infinite when neither end is).
+    bound: f64,
+}
+
+impl Stretch {
+    fn len(&self) -> f64 {
+        norm(sub(self.p1, self.p0))
+    }
+
+    /// The bound at `t` (0 to 1) from the ends on the other's surface.
+    fn bound_at(&self, t: f64) -> f64 {
+        let l = self.len();
+        let a = if self.on[0] { t * l } else { f64::INFINITY };
+        let b = if self.on[1] {
+            (1.0 - t) * l
+        } else {
+            f64::INFINITY
+        };
+        a.min(b)
+    }
+
+    fn at(&self, t: f64) -> Vec3 {
+        add(self.p0, scale(sub(self.p1, self.p0), t))
+    }
+}
+
 /// A problem pass 2 found and pass 3 is to measure.
 struct Seed {
     job: usize,
@@ -42,16 +96,24 @@ struct Seed {
     /// The longest stretch and its middle.
     longest: f64,
     point: Vec3,
+    /// The stretches that could reach farthest, by bound, at most
+    /// [`EDGE_REACH_STRETCHES`].
+    stretches: Vec<Stretch>,
 }
 
 impl Seed {
-    fn grow(&mut self, p0: Vec3, p1: Vec3) {
-        self.bbox.grow_point(p0);
-        self.bbox.grow_point(p1);
-        let len = norm(sub(p1, p0));
+    fn grow(&mut self, st: Stretch) {
+        self.bbox.grow_point(st.p0);
+        self.bbox.grow_point(st.p1);
+        let len = st.len();
         if len > self.longest {
             self.longest = len;
-            self.point = scale(add(p0, p1), 0.5);
+            self.point = scale(add(st.p0, st.p1), 0.5);
+        }
+        let i = self.stretches.partition_point(|x| x.bound >= st.bound);
+        if i < EDGE_REACH_STRETCHES {
+            self.stretches.insert(i, st);
+            self.stretches.truncate(EDGE_REACH_STRETCHES);
         }
     }
 }
@@ -149,9 +211,45 @@ impl Geometry {
         }
     }
 
+    /// Whether `q` (in solid `s`'s frame), which `contains` puts on its surface, is on its
+    /// boundary: some point [`NUDGE`] tolerances away along an axis is outside. A face
+    /// two pieces of a union share (a polycone's section plane) reads as surface too,
+    /// with the solid on both sides.
+    fn on_boundary(&self, s: u32, q: Vec3) -> bool {
+        let e = NUDGE * self.tolerance;
+        (0..3).any(|i| {
+            [e, -e].iter().any(|&d| {
+                let mut p = q;
+                p[i] += d;
+                self.contains(s, p) == Contains::Outside
+            })
+        })
+    }
+
+    /// Whether the inside of solid `s` is within [`NUDGE`] tolerances of `p` (the volume's
+    /// frame, `to_local` mapping it to the solid's), in one of [`DEPTH_RAYS`] directions.
+    /// A point `contains` puts on the surface can have nothing of the solid next to it: a
+    /// box's edge along which a subtracted solid's surface runs, the box's material cut
+    /// away on both sides.
+    fn next_to_inside(&self, s: u32, to_local: &Affine, p: Vec3) -> bool {
+        let e = NUDGE * self.tolerance;
+        let q = to_local.apply(p);
+        super::directions()
+            .iter()
+            .any(|d| self.contains(s, add(q, scale(*d, e))) == Contains::Inside)
+    }
+
     /// A solid's segments in the volume's frame (`to_local` maps it to the solid's),
-    /// clipped to the solid's closure.
-    fn clipped_edges(&self, leaves: &Leaves, s: u32, to_local: &Affine) -> Vec<Segment> {
+    /// clipped to the solid's closure, or to its boundary alone (`surface`): a segment
+    /// between two sections of a polycone, or of a union's operands, can run inside it
+    /// (tested at the middles of [`BOUNDARY_PARTS`] parts of each stretch on a surface).
+    fn clipped_edges(
+        &self,
+        leaves: &Leaves,
+        s: u32,
+        to_local: &Affine,
+        surface: bool,
+    ) -> Vec<Segment> {
         let info = &self.solids[s as usize];
         if info.unsupported.is_some() {
             return Vec::new();
@@ -162,9 +260,35 @@ impl Geometry {
             let (p0, p1) = (to_local.apply_inv(seg[0]), to_local.apply_inv(seg[1]));
             self.classify(leaves, s, to_local, p0, p1, &mut st);
             let at = |t: f64| add(p0, scale(sub(p1, p0), t));
+            if surface {
+                // Surface stretches cut in parts, each kept where on the boundary.
+                let mut parts = Vec::new();
+                for &(a, b, what) in &st {
+                    if what != Contains::Surface {
+                        parts.push((a, b, what));
+                        continue;
+                    }
+                    for k in 0..BOUNDARY_PARTS {
+                        let n = BOUNDARY_PARTS as f64;
+                        let (u, v) = (a + (b - a) * k as f64 / n, a + (b - a) * (k + 1) as f64 / n);
+                        let q = to_local.apply(at(0.5 * (u + v)));
+                        let w = if self.on_boundary(s, q) {
+                            Contains::Surface
+                        } else {
+                            Contains::Inside
+                        };
+                        parts.push((u, v, w));
+                    }
+                }
+                st = parts;
+            }
             let mut open: Option<(f64, f64)> = None;
             for &(a, b, what) in &st {
-                let keep = matches!(what, Contains::Inside | Contains::Surface);
+                let keep = match what {
+                    Contains::Surface => true,
+                    Contains::Inside => !surface,
+                    _ => false,
+                };
                 match (&mut open, keep) {
                     (Some(o), true) if o.1 == a => o.1 = b,
                     (_, true) => {
@@ -187,15 +311,16 @@ impl Geometry {
         out
     }
 
-    /// The stretches of `segs` (those whose box meets `within`) where solid `s` says
-    /// `want`, beyond the tolerance, into `seed`; returns the segments traced.
+    /// The stretches of `segs` (those whose box meets `within`) where solid `s` (the
+    /// problem's solid `other`) says `want`, beyond the tolerance, into `seed`; returns
+    /// the segments traced.
     #[allow(clippy::too_many_arguments)]
     fn seed_from(
         &self,
         leaves: &Leaves,
         segs: &[Segment],
         within: &Aabb,
-        s: u32,
+        (s, other): (u32, usize),
         to_local: &Affine,
         want: Contains,
         seed: &mut Option<Seed>,
@@ -215,7 +340,20 @@ impl Geometry {
                     continue;
                 }
                 let at = |t: f64| add(seg[0], scale(sub(seg[1], seg[0]), t));
-                seed.get_or_insert_with(&make).grow(at(a), at(b));
+                let on = [a > 0.0, b < 1.0];
+                let len = (b - a) * full;
+                let bound = match on {
+                    [true, true] => 0.5 * len,
+                    [true, false] | [false, true] => len,
+                    [false, false] => f64::INFINITY,
+                };
+                seed.get_or_insert_with(&make).grow(Stretch {
+                    p0: at(a),
+                    p1: at(b),
+                    other,
+                    on,
+                    bound,
+                });
             }
         }
         traced
@@ -235,7 +373,8 @@ impl Geometry {
         let get = |e: u32, segs: &mut Vec<Option<Vec<Segment>>>| {
             if segs[e as usize].is_none() {
                 let s = lvl.entries[e as usize].solid;
-                segs[e as usize] = Some(self.clipped_edges(leaves, s, &job.to_local[e as usize]));
+                segs[e as usize] =
+                    Some(self.clipped_edges(leaves, s, &job.to_local[e as usize], false));
             }
         };
         let blank = |kind| {
@@ -245,6 +384,7 @@ impl Geometry {
                 bbox: Aabb::EMPTY,
                 longest: 0.0,
                 point: [0.0; 3],
+                stretches: Vec::new(),
             }
         };
         let mut seeds = Vec::new();
@@ -282,13 +422,13 @@ impl Geometry {
             get(b, &mut segs);
             let within = job.boxes[a as usize].intersect(&job.boxes[b as usize]);
             let mut seed = None;
-            for (x, y) in [(a, b), (b, a)] {
+            for (x, y, other) in [(a, b, 1), (b, a, 0)] {
                 let sy = lvl.entries[y as usize].solid;
                 traced += self.seed_from(
                     leaves,
                     segs[x as usize].as_deref().expect("made"),
                     &within,
-                    sy,
+                    (sy, other),
                     &job.to_local[y as usize],
                     Contains::Inside,
                     &mut seed,
@@ -298,8 +438,10 @@ impl Geometry {
             seeds.extend(seed);
         }
         // Protrusions: each daughter's segments out of the mother, the mother's inside it.
+        // The mother's only where they lie on its surface: a daughter around a segment
+        // inside the mother (between two of its sections) can be wholly inside it.
         if let Some(m) = job.mother {
-            let mother_segs = self.clipped_edges(leaves, m, &Affine::IDENTITY);
+            let mother_segs = self.clipped_edges(leaves, m, &Affine::IDENTITY, true);
             let mbox = self.solids[m as usize].bbox;
             for &d in &job.ids {
                 let kind = ProblemKind::Protrusion { d };
@@ -313,7 +455,7 @@ impl Geometry {
                     leaves,
                     segs[d as usize].as_deref().expect("made"),
                     &Aabb::INFINITE,
-                    m,
+                    (m, 1),
                     &Affine::IDENTITY,
                     Contains::Outside,
                     &mut seed,
@@ -324,7 +466,7 @@ impl Geometry {
                         leaves,
                         &mother_segs,
                         &dbox,
-                        lvl.entries[d as usize].solid,
+                        (lvl.entries[d as usize].solid, 0),
                         &job.to_local[d as usize],
                         Contains::Inside,
                         &mut seed,
@@ -400,16 +542,24 @@ impl Geometry {
             (lens, acc, s) = trace(&bx, h, tr, buf, &mut lines);
         }
         if acc.segments == 0 {
-            let many = match sd.kind {
-                ProblemKind::Protrusion { d } => job.level.entries[d as usize].many,
-                ProblemKind::Overlap { .. } => false,
-            };
+            if opts.edge_reach {
+                let (reach, point) = self.edge_reach(job, sd);
+                let p = Problem {
+                    reach,
+                    edge_reach: reach,
+                    bbox: sd.bbox,
+                    by_probe: vec![0.0; opts.probes],
+                    ..self.problem_at(job, sd.kind, Pass::EdgesAlone, point, ids, up)
+                };
+                return (lines, Ok(p));
+            }
             return (
                 lines,
                 Err(Unmet {
                     volume: job.volumes[0],
                     kind: sd.kind,
-                    many,
+                    chains: chains_of(job, sd.kind),
+                    many: many_of(job, sd.kind),
                     point: sd.point,
                     length: sd.longest,
                 }),
@@ -439,8 +589,91 @@ impl Geometry {
             (lens, acc, s) = r;
         }
         let by_probe = lens.iter().map(|&l| l as f64 / FIXED * s * s).collect();
-        let p = self.measure(job, sd.kind, by_probe, &acc, Pass::Edges, ids, up);
+        let mut p = self.measure(job, sd.kind, by_probe, &acc, Pass::Edges, ids, up);
+        // Only where it decides the report: what the lines measured is below the
+        // threshold both ways.
+        if opts.edge_reach && p.depth < opts.min_depth && p.reach < opts.min_depth {
+            let (reach, _) = self.edge_reach(job, sd);
+            p.edge_reach = reach;
+            p.reach = p.reach.max(reach);
+        }
         (lines, Ok(p))
+    }
+
+    /// The farthest a point of a seed's stretches lies inside the other solid (out of the
+    /// mother), and that point: stretches by bound while one could reach farther; along
+    /// each, evenly spread points, then a golden-section search around the farthest.
+    fn edge_reach(&self, job: &Job<'_>, sd: &Seed) -> (f64, Vec3) {
+        let mut best = (0.0, sd.point);
+        for st in &sd.stretches {
+            if best.0 >= st.bound {
+                break;
+            }
+            let (solid, t) = solid_of(job, sd.kind, st.other);
+            // A point of a's edge counts only with a's inside next to it (so that inside is
+            // in b, or out of the mother). A mother's edge is on its boundary already
+            // (clipped so), and what is next to it outside the mother is in the daughter.
+            let own = 1 - st.other;
+            let mother_edge = matches!(sd.kind, ProblemKind::Protrusion { .. }) && own == 1;
+            let (own_solid, own_t) = solid_of(job, sd.kind, own);
+            let f = |u: f64| {
+                let p = st.at(u);
+                if !mother_edge && !self.next_to_inside(own_solid, own_t, p) {
+                    return 0.0;
+                }
+                self.distance_to_surface(solid, t, p)
+                    .map_or(0.0, |d| d.min(st.bound_at(u)))
+            };
+            let mut tried: Vec<(f64, f64)> = Vec::new();
+            for (k, on) in st.on.iter().enumerate() {
+                // An end inside the other (a corner) can be the farthest.
+                if !on {
+                    tried.push((k as f64, f(k as f64)));
+                }
+            }
+            let n = STRETCH_SAMPLES as f64 + 1.0;
+            for k in 1..=STRETCH_SAMPLES {
+                let u = k as f64 / n;
+                tried.push((u, f(u)));
+            }
+            let &(u0, d0) = tried
+                .iter()
+                .max_by(|x, y| x.1.total_cmp(&y.1).then(y.0.total_cmp(&x.0)))
+                .expect("points tried");
+            let (mut bu, mut bd) = (u0, d0);
+            // Golden-section search over the samples' neighbours.
+            let (mut lo, mut hi) = ((u0 - 1.0 / n).max(0.0), (u0 + 1.0 / n).min(1.0));
+            let r = 0.5 * (5f64.sqrt() - 1.0);
+            let (mut x1, mut x2) = (hi - r * (hi - lo), lo + r * (hi - lo));
+            let (mut f1, mut f2) = (f(x1), f(x2));
+            for _ in 0..STRETCH_STEPS {
+                for (x, fx) in [(x1, f1), (x2, f2)] {
+                    if fx > bd {
+                        (bu, bd) = (x, fx);
+                    }
+                }
+                if f1 >= f2 {
+                    hi = x2;
+                    (x2, f2) = (x1, f1);
+                    x1 = hi - r * (hi - lo);
+                    f1 = f(x1);
+                } else {
+                    lo = x1;
+                    (x1, f1) = (x2, f2);
+                    x2 = lo + r * (hi - lo);
+                    f2 = f(x2);
+                }
+            }
+            for (x, fx) in [(x1, f1), (x2, f2)] {
+                if fx > bd {
+                    (bu, bd) = (x, fx);
+                }
+            }
+            if bd > best.0 {
+                best = (bd, st.at(bu));
+            }
+        }
+        best
     }
 
     /// Passes 2 and 3 over every job, for the pairs pass 1 found nothing for.
@@ -487,3 +720,4 @@ impl Geometry {
         check.seconds[2] = t3.elapsed().as_secs_f64();
     }
 }
+

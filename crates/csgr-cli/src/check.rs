@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use csgr::check::{CheckOptions, Problem, ProblemKind, REPORT_DEPTH};
+use csgr::check::{CheckOptions, Pass, Problem, ProblemKind, REPORT_DEPTH};
 use csgr::{Geometry, Vec3};
 use csgr_scene::Rule;
 use csgr_scene::bounds::for_each_instance;
@@ -40,6 +40,11 @@ pub(crate) struct CheckArgs {
     /// Pass 1 alone: no edges, no finer lines around what they find.
     #[arg(long)]
     no_edges: bool,
+    /// With the edges: also measure each reach from the stretches of edge found, report
+    /// what no finer line meets (`edges-alone`: reach measured, depth and volume not),
+    /// and report a problem when its depth or its reach is at least --depth-min.
+    #[arg(long, conflicts_with = "no_edges")]
+    edge_reach: bool,
     /// Only the volumes of the instances a rule selects (`lv "ECAL*"`, `in path
     /// /World/ITS`; design.md, section 8.1).
     #[arg(long)]
@@ -101,6 +106,7 @@ impl CheckArgs {
             min_depth: self.depth_min,
             brute: false,
             edges: !self.no_edges,
+            edge_reach: self.edge_reach,
         };
         let t = Instant::now();
         let r = g.check(volumes.as_deref(), &opts)?;
@@ -124,6 +130,12 @@ impl CheckArgs {
             r.seconds[2],
             r.seed_lines,
             r.unmet.len()
+                + r.problems
+                    .iter()
+                    .chain(&r.many)
+                    .chain(&r.below)
+                    .filter(|p| p.found_by == Pass::EdgesAlone)
+                    .count()
         );
         if !r.unsupported.is_empty() {
             let names: Vec<&str> = r
@@ -144,17 +156,19 @@ impl CheckArgs {
         match self.format {
             Format::Text => {
                 println!(
-                    "{} problems at least {} mm thick, and {} protrusions of MANY daughters \
-                     ({}); {} thinner, not listed (--depth-min 0 lists them)",
+                    "{} problems at least {} mm {}, and {} protrusions of MANY daughters \
+                     ({}); {} {}, not listed (--depth-min 0 lists them)",
                     r.problems.len(),
                     self.depth_min,
+                    if self.edge_reach { "thick or reaching" } else { "thick" },
                     r.many.len(),
                     if self.many {
                         "counted as problems"
                     } else {
                         "listed last, not counted as problems: --many counts them"
                     },
-                    r.below.len()
+                    r.below.len(),
+                    if self.edge_reach { "less" } else { "thinner" },
                 );
                 for p in &listed {
                     let who = p
@@ -169,16 +183,26 @@ impl CheckArgs {
                         g.volumes[p.volume as usize].name,
                         p.found_by.name()
                     );
-                    print!(
-                        "                {:.4} mm thick, reaching {:.4} mm, {:.4e} ± {:.1e} mm3, {} \
-                         instances, at {}",
-                        p.depth,
-                        p.reach,
-                        p.estimate,
-                        p.sigma,
-                        p.instances,
-                        fmt3(p.point)
-                    );
+                    if p.found_by == Pass::EdgesAlone {
+                        print!(
+                            "                reaching {:.4} mm (no finer line met it: thickness \
+                             and volume not measured), {} instances, at {}",
+                            p.reach,
+                            p.instances,
+                            fmt3(p.point)
+                        );
+                    } else {
+                        print!(
+                            "                {:.4} mm thick, reaching {:.4} mm, {:.4e} ± {:.1e} \
+                             mm3, {} instances, at {}",
+                            p.depth,
+                            p.reach,
+                            p.estimate,
+                            p.sigma,
+                            p.instances,
+                            fmt3(p.point)
+                        );
+                    }
                     match world(p) {
                         Some((path, w)) => println!(" = {} in {}", fmt3(w), g.path_text(&path)),
                         None => println!(),
@@ -188,7 +212,7 @@ impl CheckArgs {
             Format::Csv => {
                 println!(
                     "kind,found_by,volume,daughters,depth,reach,measured,volume_mm3,sigma,segments,instances,\
-                     x,y,z,world_path,world_x,world_y,world_z,x0,y0,z0,x1,y1,z1"
+                     x,y,z,world_path,world_x,world_y,world_z,x0,y0,z0,x1,y1,z1,edge_reach"
                 );
                 for p in &listed {
                     let who = p
@@ -202,7 +226,7 @@ impl CheckArgs {
                         None => (String::new(), [(); 3].map(|_| String::new())),
                     };
                     println!(
-                        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                         kind_name(p),
                         p.found_by.name(),
                         csv_field(&g.volumes[p.volume as usize].name),
@@ -226,13 +250,16 @@ impl CheckArgs {
                         p.bbox.lo[2],
                         p.bbox.hi[0],
                         p.bbox.hi[1],
-                        p.bbox.hi[2]
+                        p.bbox.hi[2],
+                        p.edge_reach
                     );
                 }
             }
             Format::Json => {
                 let row = |p: &Problem| -> Value {
                     let w = world(p);
+                    let alone = p.found_by == Pass::EdgesAlone;
+                    let unless = |x: f64| if alone { Value::Null } else { json!(x) };
                     json!({
                         "kind": kind_name(p),
                         "found_by": p.found_by.name(),
@@ -240,11 +267,12 @@ impl CheckArgs {
                         "volumes": p.volumes.iter().map(|&v| &g.volumes[v as usize].name).collect::<Vec<_>>(),
                         "daughters": p.chains.iter().map(|c| chain_text(g, c)).collect::<Vec<_>>(),
                         "many": p.chains.iter().map(|c| c.iter().any(|&q| g.placements[q as usize].many)).collect::<Vec<_>>(),
-                        "depth": p.depth,
+                        "depth": unless(p.depth),
                         "reach": p.reach,
+                        "edge_reach": p.edge_reach,
                         "measured": p.measured,
-                        "volume_mm3": p.estimate,
-                        "sigma": p.sigma,
+                        "volume_mm3": unless(p.estimate),
+                        "sigma": unless(p.sigma),
                         "segments": p.segments,
                         "instances": p.instances,
                         "point": p.point,
@@ -265,7 +293,18 @@ impl CheckArgs {
                     "many": r.many.iter().map(row).collect::<Vec<_>>(),
                     "below": r.below.len(),
                     "edges": !self.no_edges,
-                    "unmet": r.unmet.len(),
+                    "edge_reach": self.edge_reach,
+                    "unmet": r.unmet.iter().map(|u| json!({
+                        "kind": match u.kind {
+                            ProblemKind::Overlap { .. } => "overlap",
+                            ProblemKind::Protrusion { .. } if u.many => "many-protrusion",
+                            ProblemKind::Protrusion { .. } => "protrusion",
+                        },
+                        "volume": g.volumes[u.volume as usize].name,
+                        "daughters": u.chains.iter().map(|c| chain_text(g, c)).collect::<Vec<_>>(),
+                        "point": u.point,
+                        "length": u.length,
+                    })).collect::<Vec<_>>(),
                     "unsupported": r.unsupported.iter().map(|&v| &g.volumes[v as usize].name).collect::<Vec<_>>(),
                 });
                 println!("{}", serde_json::to_string_pretty(&v).expect("json"));

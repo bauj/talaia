@@ -103,6 +103,11 @@ pub struct CheckOptions {
     pub brute: bool,
     /// Passes 2 and 3: edges, then finer lines around what they find.
     pub edges: bool,
+    /// With the edges: each seed's reach also measured from its stretches of edge
+    /// ([`Problem::edge_reach`]), seeds no finer line meets reported as
+    /// [`Pass::EdgesAlone`], and a problem reported when its depth **or** its reach is at
+    /// least the threshold (task #40, an option until measured).
+    pub edge_reach: bool,
 }
 
 impl CheckOptions {
@@ -114,6 +119,7 @@ impl CheckOptions {
             min_depth: REPORT_DEPTH,
             brute: false,
             edges: true,
+            edge_reach: false,
         }
     }
 }
@@ -136,6 +142,10 @@ pub enum Pass {
     /// A solid's edge inside the other (or out of the mother), then finer lines around
     /// it (passes 2 and 3).
     Edges,
+    /// A solid's edge inside the other (or out of the mother) that no finer line met
+    /// ([`CheckOptions::edge_reach`]): its reach is measured from the edge, its depth and
+    /// volume are not (0).
+    EdgesAlone,
 }
 
 impl Pass {
@@ -143,6 +153,7 @@ impl Pass {
         match self {
             Pass::Lines => "lines",
             Pass::Edges => "edges",
+            Pass::EdgesAlone => "edges-alone",
         }
     }
 }
@@ -153,6 +164,8 @@ impl Pass {
 pub struct Unmet {
     pub volume: u32,
     pub kind: ProblemKind,
+    /// The placements from the volume to each daughter involved, as [`Problem::chains`].
+    pub chains: Vec<Vec<u32>>,
     pub many: bool,
     /// The middle of the longest stretch of edge found, in the volume's frame.
     pub point: Vec3,
@@ -178,8 +191,13 @@ pub struct Problem {
     /// The region's thickness, mm.
     pub depth: f64,
     /// How far one solid's surface reaches into the other (out of the volume's solid
-    /// for a protrusion), mm; 0 when no segment end lay on one solid alone.
+    /// for a protrusion), mm; 0 when no segment end lay on one solid alone. With
+    /// [`CheckOptions::edge_reach`], the larger of that and [`Problem::edge_reach`].
     pub reach: f64,
+    /// With [`CheckOptions::edge_reach`], for a problem the edges found: the farthest a
+    /// point of its stretches of edge lies inside the other solid (out of the mother),
+    /// mm; 0 otherwise.
+    pub edge_reach: f64,
     /// Whether the depth was measured by rays; `false` when an unsupported solid or no
     /// ray hit prevented it, and the depth is the largest segment length along the
     /// normals.
@@ -462,12 +480,24 @@ impl Geometry {
             .collect();
         check.seconds[0] = t1.elapsed().as_secs_f64();
         if opts.edges {
-            let found: std::collections::HashSet<(usize, ProblemKind)> =
-                order.iter().copied().collect();
+            // With `edge_reach`, the pairs pass 1 measured below the threshold both ways go
+            // through the edges too: pass 1 may have met a thin layer of them, or a few
+            // lines, and missed where they reach farthest.
+            let reported = |p: &Problem| p.depth >= opts.min_depth || p.reach >= opts.min_depth;
+            let found: std::collections::HashSet<(usize, ProblemKind)> = order
+                .iter()
+                .zip(&problems)
+                .filter(|(_, p)| !opts.edge_reach || reported(p))
+                .map(|(k, _)| *k)
+                .collect();
+            let first = problems.len();
             self.check_edges(&jobs, &found, opts, &mut check, &mut problems, ids, &up);
+            if opts.edge_reach {
+                problems = merge_passes(problems, first);
+            }
         }
         for p in problems {
-            if p.depth >= opts.min_depth {
+            if p.depth >= opts.min_depth || (opts.edge_reach && p.reach >= opts.min_depth) {
                 if p.many {
                     check.many.push(p);
                 } else {
@@ -510,17 +540,6 @@ impl Geometry {
         let n = by_probe.len() as f64;
         let mean = by_probe.iter().sum::<f64>() / n;
         let ss: f64 = by_probe.iter().map(|v| (v - mean) * (v - mean)).sum();
-        let lvl = job.level;
-        let chain = |e: u32| lvl.chain(&lvl.entries[e as usize]).to_vec();
-        let chains = match kind {
-            ProblemKind::Overlap { a, b } => vec![chain(a), chain(b)],
-            ProblemKind::Protrusion { d } => vec![chain(d)],
-        };
-        let instances = job
-            .volumes
-            .iter()
-            .map(|&v| ids.of_volume(v).map_or(0, |r| r.end - r.start))
-            .sum();
         let dist = |w: usize, at: Vec3| {
             let (solid, t) = solid_of(job, kind, w);
             self.distance_to_surface(solid, t, at)
@@ -555,6 +574,35 @@ impl Geometry {
                 reach = reach.max(d.min(e.len));
             }
         }
+        Problem {
+            depth,
+            reach,
+            measured,
+            estimate: mean,
+            sigma: (ss / (n - 1.0) / n).sqrt(),
+            by_probe,
+            segments: acc.segments,
+            bbox: acc.bbox,
+            ..self.problem_at(job, kind, found_by, point, ids, up)
+        }
+    }
+
+    /// A problem of `kind` in `job` at `point`, with nothing measured yet: its volumes,
+    /// chains, instances and world point.
+    fn problem_at(
+        &self,
+        job: &Job<'_>,
+        kind: ProblemKind,
+        found_by: Pass,
+        point: Vec3,
+        ids: &crate::instance::Instances,
+        up: &(impl Fn(u32) -> Option<Vec<u32>> + Sync),
+    ) -> Problem {
+        let instances = job
+            .volumes
+            .iter()
+            .map(|&v| ids.of_volume(v).map_or(0, |r| r.end - r.start))
+            .sum();
         let world = up(job.volumes[0]).map(|path| {
             let t = path_transform(self, &path);
             let w = t.apply_inv(point);
@@ -565,21 +613,19 @@ impl Geometry {
             volume: job.volumes[0],
             volumes: job.volumes.clone(),
             kind,
-            many: match kind {
-                ProblemKind::Protrusion { d } => lvl.entries[d as usize].many,
-                ProblemKind::Overlap { .. } => false,
-            },
-            chains,
-            depth,
-            reach,
-            measured,
-            estimate: mean,
-            sigma: (ss / (n - 1.0) / n).sqrt(),
-            by_probe,
-            segments: acc.segments,
+            many: many_of(job, kind),
+            chains: chains_of(job, kind),
+            depth: 0.0,
+            reach: 0.0,
+            edge_reach: 0.0,
+            measured: false,
+            estimate: 0.0,
+            sigma: 0.0,
+            by_probe: Vec::new(),
+            segments: 0,
             point,
             world,
-            bbox: acc.bbox,
+            bbox: Aabb::EMPTY,
             instances,
         }
     }
@@ -808,6 +854,50 @@ fn solid_of<'j>(job: &'j Job<'_>, kind: ProblemKind, which: usize) -> (u32, &'j 
         (ProblemKind::Overlap { b, .. }, _) => entry(b),
         (ProblemKind::Protrusion { d }, 0) => entry(d),
         (ProblemKind::Protrusion { .. }, _) => (job.mother.expect("a mother"), &IDENTITY),
+    }
+}
+
+/// Problems `first..` (passes 2–3) merged into `..first` (pass 1) where both are of one
+/// pair: the deeper one's depth, volume and point (pass 1's on a tie), the larger reach.
+fn merge_passes(mut problems: Vec<Problem>, first: usize) -> Vec<Problem> {
+    let later = problems.split_off(first);
+    let at: HashMap<(u32, ProblemKind), usize> = problems
+        .iter()
+        .enumerate()
+        .map(|(i, p)| ((p.volume, p.kind), i))
+        .collect();
+    for q in later {
+        let Some(&i) = at.get(&(q.volume, q.kind)) else {
+            problems.push(q);
+            continue;
+        };
+        let p = &mut problems[i];
+        let (reach, edge_reach) = (p.reach.max(q.reach), p.edge_reach.max(q.edge_reach));
+        if q.depth > p.depth {
+            *p = q;
+        }
+        p.reach = reach;
+        p.edge_reach = edge_reach;
+    }
+    problems
+}
+
+/// The placements from the volume to each daughter of a problem, as
+/// [`Problem::chains`].
+fn chains_of(job: &Job<'_>, kind: ProblemKind) -> Vec<Vec<u32>> {
+    let lvl = job.level;
+    let chain = |e: u32| lvl.chain(&lvl.entries[e as usize]).to_vec();
+    match kind {
+        ProblemKind::Overlap { a, b } => vec![chain(a), chain(b)],
+        ProblemKind::Protrusion { d } => vec![chain(d)],
+    }
+}
+
+/// A protrusion of a daughter placed MANY.
+fn many_of(job: &Job<'_>, kind: ProblemKind) -> bool {
+    match kind {
+        ProblemKind::Protrusion { d } => job.level.entries[d as usize].many,
+        ProblemKind::Overlap { .. } => false,
     }
 }
 

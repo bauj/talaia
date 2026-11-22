@@ -34,7 +34,9 @@ fn angles(phi: &Phi) -> Vec<f64> {
         (phi.start, phi.delta)
     };
     let k = ((TURN_CHORDS as f64 * delta / TAU).ceil() as usize).max(1);
-    (0..=k).map(|i| start + delta * i as f64 / k as f64).collect()
+    (0..=k)
+        .map(|i| start + delta * i as f64 / k as f64)
+        .collect()
 }
 
 /// A polyline through `pts`: its segments.
@@ -96,7 +98,16 @@ impl Rings<'_> {
 
 /// A tube's or cone's (or a section's) segments between `z0` and `z1`, radii at each.
 #[allow(clippy::too_many_arguments)]
-fn frustum(out: &mut Vec<Segment>, rg: &Rings<'_>, rmin0: f64, rmax0: f64, z0: f64, rmin1: f64, rmax1: f64, z1: f64) {
+fn frustum(
+    out: &mut Vec<Segment>,
+    rg: &Rings<'_>,
+    rmin0: f64,
+    rmax0: f64,
+    z0: f64,
+    rmin1: f64,
+    rmax1: f64,
+    z1: f64,
+) {
     rg.stack(out, &[(rmax0, z0), (rmax1, z1)]);
     if rmin0 > 0.0 || rmin1 > 0.0 {
         rg.stack(out, &[(rmin0, z0), (rmin1, z1)]);
@@ -110,7 +121,9 @@ fn frustum(out: &mut Vec<Segment>, rg: &Rings<'_>, rmin0: f64, rmax0: f64, z0: f
 /// along it (chords), and the rings at its two ends.
 fn meridians(out: &mut Vec<Segment>, a: &[f64], t0: f64, t1: f64, f: impl Fn(f64) -> (f64, f64)) {
     let k = ((MERIDIAN_CHORDS as f64 * (t1 - t0).abs() / PI).ceil() as usize).max(1);
-    let ts: Vec<f64> = (0..=k).map(|i| t0 + (t1 - t0) * i as f64 / k as f64).collect();
+    let ts: Vec<f64> = (0..=k)
+        .map(|i| t0 + (t1 - t0) * i as f64 / k as f64)
+        .collect();
     for &phi in a {
         let (c, s) = (phi.cos(), phi.sin());
         let pts: Vec<Vec3> = ts
@@ -150,7 +163,13 @@ pub fn of(s: &Solid) -> Option<Vec<Segment>> {
             }
         }
         Solid::Arb8 { vertices, dz } => {
-            let v = |k: usize| [vertices[k][0], vertices[k][1], if k < 4 { -dz } else { *dz }];
+            let v = |k: usize| {
+                [
+                    vertices[k][0],
+                    vertices[k][1],
+                    if k < 4 { -dz } else { *dz },
+                ]
+            };
             for i in 0..4 {
                 let j = (i + 1) % 4;
                 for (p, q) in [(v(i), v(j)), (v(i + 4), v(j + 4)), (v(i), v(i + 4))] {
@@ -160,9 +179,17 @@ pub fn of(s: &Solid) -> Option<Vec<Segment>> {
                 }
             }
         }
-        Solid::Tube { rmin, rmax, dz, phi } => {
+        Solid::Tube {
+            rmin,
+            rmax,
+            dz,
+            phi,
+        } => {
             let a = angles(phi);
-            let rg = Rings { a: &a, full: phi.is_full() };
+            let rg = Rings {
+                a: &a,
+                full: phi.is_full(),
+            };
             frustum(&mut out, &rg, *rmin, *rmax, -dz, *rmin, *rmax, *dz);
         }
         Solid::Cone {
@@ -174,7 +201,10 @@ pub fn of(s: &Solid) -> Option<Vec<Segment>> {
             phi,
         } => {
             let a = angles(phi);
-            let rg = Rings { a: &a, full: phi.is_full() };
+            let rg = Rings {
+                a: &a,
+                full: phi.is_full(),
+            };
             frustum(&mut out, &rg, *rmin1, *rmax1, -dz, *rmin2, *rmax2, *dz);
         }
         Solid::CutTube {
@@ -238,7 +268,9 @@ pub fn of(s: &Solid) -> Option<Vec<Segment>> {
             } else {
                 vec![a[0], *a.last().expect("angles")]
             };
-            let pt = |r: f64, t: f64, p: f64| [r * t.sin() * p.cos(), r * t.sin() * p.sin(), r * t.cos()];
+            let pt = |r: f64, t: f64, p: f64| {
+                [r * t.sin() * p.cos(), r * t.sin() * p.sin(), r * t.cos()]
+            };
             for &t in &cut_t {
                 for &p in &a {
                     out.push([pt(*rmin, t, p), pt(*rmax, t, p)]);
@@ -250,9 +282,17 @@ pub fn of(s: &Solid) -> Option<Vec<Segment>> {
                 }
             }
         }
-        Solid::Torus { rmin, rmax, rtor, phi } => {
+        Solid::Torus {
+            rmin,
+            rmax,
+            rtor,
+            phi,
+        } => {
             let a = angles(phi);
-            let rg = Rings { a: &a, full: phi.is_full() };
+            let rg = Rings {
+                a: &a,
+                full: phi.is_full(),
+            };
             // Rings along φ at angles α of the tube's section; circles of the section at
             // each φ corner.
             let k = TURN_CHORDS / 4;
@@ -288,14 +328,22 @@ pub fn of(s: &Solid) -> Option<Vec<Segment>> {
             polyline(&mut out, &hi);
             out.extend(lo.iter().zip(&hi).map(|(p, q)| [*p, *q]));
         }
-        Solid::Ellipsoid { ax, by, cz, zlo, zhi } => {
+        Solid::Ellipsoid {
+            ax,
+            by,
+            cz,
+            zlo,
+            zhi,
+        } => {
             // Meridians of the unit sphere scaled; θ limited by the cuts.
             let cz = *cz;
-            let tz = |z: Option<f64>, dflt: f64| z.map_or(dflt, |z| (z / cz).clamp(-1.0, 1.0).acos());
+            let tz =
+                |z: Option<f64>, dflt: f64| z.map_or(dflt, |z| (z / cz).clamp(-1.0, 1.0).acos());
             let (t0, t1) = (tz(*zhi, 0.0), tz(*zlo, PI));
             let a = angles(&Phi::FULL);
             let k = ((MERIDIAN_CHORDS as f64 * (t1 - t0).abs() / PI).ceil() as usize).max(1);
-            let pt = |t: f64, p: f64| [ax * t.sin() * p.cos(), by * t.sin() * p.sin(), cz * t.cos()];
+            let pt =
+                |t: f64, p: f64| [ax * t.sin() * p.cos(), by * t.sin() * p.sin(), cz * t.cos()];
             for &p in &a {
                 let pts: Vec<Vec3> = (0..=k)
                     .map(|i| pt(t0 + (t1 - t0) * i as f64 / k as f64, p))
@@ -311,7 +359,10 @@ pub fn of(s: &Solid) -> Option<Vec<Segment>> {
         }
         Solid::Polycone { phi, planes } => {
             let a = angles(phi);
-            let rg = Rings { a: &a, full: phi.is_full() };
+            let rg = Rings {
+                a: &a,
+                full: phi.is_full(),
+            };
             for w in planes.windows(2) {
                 let (p, q) = (w[0], w[1]);
                 frustum(&mut out, &rg, p.rmin, p.rmax, p.z, q.rmin, q.rmax, q.z);
@@ -328,17 +379,34 @@ pub fn of(s: &Solid) -> Option<Vec<Segment>> {
             if c <= 1e-6 {
                 return None;
             }
-            let a: Vec<f64> = (0..=n).map(|i| start + delta * i as f64 / n as f64).collect();
-            let rg = Rings { a: &a, full: phi.is_full() };
+            let a: Vec<f64> = (0..=n)
+                .map(|i| start + delta * i as f64 / n as f64)
+                .collect();
+            let rg = Rings {
+                a: &a,
+                full: phi.is_full(),
+            };
             // Radii are apothems: the corners are at r / cos(half a side).
             for w in planes.windows(2) {
                 let (p, q) = (w[0], w[1]);
-                frustum(&mut out, &rg, p.rmin / c, p.rmax / c, p.z, q.rmin / c, q.rmax / c, q.z);
+                frustum(
+                    &mut out,
+                    &rg,
+                    p.rmin / c,
+                    p.rmax / c,
+                    p.z,
+                    q.rmin / c,
+                    q.rmax / c,
+                    q.z,
+                );
             }
         }
         Solid::GenericPolycone { phi, points } => {
             let a = angles(phi);
-            let rg = Rings { a: &a, full: phi.is_full() };
+            let rg = Rings {
+                a: &a,
+                full: phi.is_full(),
+            };
             let n = points.len();
             for i in 0..n {
                 let (p, q) = (points[i], points[(i + 1) % n]);
@@ -357,7 +425,11 @@ pub fn of(s: &Solid) -> Option<Vec<Segment>> {
         }
         Solid::Xtru { polygon, sections } => {
             let at = |x: &crate::solid::XSection, v: &[f64; 2]| {
-                [x.offset[0] + x.scale * v[0], x.offset[1] + x.scale * v[1], x.z]
+                [
+                    x.offset[0] + x.scale * v[0],
+                    x.offset[1] + x.scale * v[1],
+                    x.z,
+                ]
             };
             let n = polygon.len();
             for (k, x) in sections.iter().enumerate() {

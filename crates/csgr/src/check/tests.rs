@@ -418,7 +418,15 @@ fn small_corner_overlaps_are_found_by_the_edges() {
             min_depth: 0.0,
             ..opts(30.0)
         };
-        let lines = g.check(None, &CheckOptions { edges: false, ..o.clone() }).unwrap();
+        let lines = g
+            .check(
+                None,
+                &CheckOptions {
+                    edges: false,
+                    ..o.clone()
+                },
+            )
+            .unwrap();
         assert!(lines.problems.is_empty() && lines.below.is_empty(), "d {d}");
         let r = g.check(None, &o).unwrap();
         assert_eq!(r.problems.len(), 1, "d {d}: {:?} {:?}", r.problems, r.unmet);
@@ -427,7 +435,11 @@ fn small_corner_overlaps_are_found_by_the_edges() {
         assert_eq!(p.kind, ProblemKind::Overlap { a: 0, b: 1 });
         // A cube d on a side: d thick (a maximum over sampled middles, so at most d),
         // d³.
-        assert!(p.depth <= d * (1.0 + 1e-9) && p.depth > 0.85 * d, "d {d}: depth {}", p.depth);
+        assert!(
+            p.depth <= d * (1.0 + 1e-9) && p.depth > 0.85 * d,
+            "d {d}: depth {}",
+            p.depth
+        );
         near(p, d * d * d);
         assert!(r.seeds == 1 && r.unmet.is_empty());
     }
@@ -451,7 +463,10 @@ fn a_tube_rim_through_a_face_is_found_by_the_edges() {
     let tv = vol(&mut b, "t", Some(t), vec![]);
     let g = world_of(
         &mut b,
-        vec![at(c, [0.0; 3], false), at(tv, [10.0 + r - h, 0.0, 0.0], false)],
+        vec![
+            at(c, [0.0; 3], false),
+            at(tv, [10.0 + r - h, 0.0, 0.0], false),
+        ],
     );
     let (_, all) = both(&g, 30.0);
     assert_eq!(all.problems.len(), 1, "{:?} {:?}", all.problems, all.unmet);
@@ -467,7 +482,10 @@ fn a_tube_rim_through_a_face_is_found_by_the_edges() {
 #[test]
 fn a_corner_out_through_the_mother_is_found_by_the_edges() {
     let (mut b, c) = builder();
-    let (s, k) = (std::f64::consts::FRAC_1_SQRT_2, 10.0 * std::f64::consts::SQRT_2);
+    let (s, k) = (
+        std::f64::consts::FRAC_1_SQRT_2,
+        10.0 * std::f64::consts::SQRT_2,
+    );
     let turned = Affine::from_local_to_parent(
         [[s, -s, 0.0], [s, s, 0.0], [0.0, 0.0, 1.0]],
         [100.0 - k + 0.2, 0.0, 0.0],
@@ -492,7 +510,11 @@ fn a_corner_out_through_the_mother_is_found_by_the_edges() {
     // The inscribed circle of a right isosceles triangle of legs 0.2·√2.
     let leg = 0.2 * std::f64::consts::SQRT_2;
     let want = 2.0 * leg - 0.4;
-    assert!(p.depth <= want * (1.0 + 1e-9) && p.depth > 0.85 * want, "depth {} vs {want}", p.depth);
+    assert!(
+        p.depth <= want * (1.0 + 1e-9) && p.depth > 0.85 * want,
+        "depth {} vs {want}",
+        p.depth
+    );
     near(p, 0.04 * 20.0);
 }
 
@@ -556,7 +578,10 @@ fn far_apart_corners_of_one_pair_add_up() {
         },
     );
     let tv = vol(&mut b, "two", Some(two), vec![]);
-    let g = world_of(&mut b, vec![at(c, [0.0; 3], false), at(tv, [0.0; 3], false)]);
+    let g = world_of(
+        &mut b,
+        vec![at(c, [0.0; 3], false), at(tv, [0.0; 3], false)],
+    );
     let (lines, all) = both(&g, 30.0);
     assert!(lines.problems.is_empty() && lines.below.is_empty());
     assert_eq!(all.problems.len(), 1, "{:?} {:?}", all.problems, all.unmet);
@@ -565,4 +590,182 @@ fn far_apart_corners_of_one_pair_add_up() {
     near(p, 2.0);
     // Its segments are at both corners.
     assert!(p.bbox.lo[0] < -8.0 && p.bbox.hi[0] > 8.0, "{:?}", p.bbox);
+}
+
+/// A polycone mother with a section plane at z = 0 (same radii on both sides): the
+/// chords of its outer circle there (60 per turn) run inside it, their middles at
+/// 50·cos 3° = 49.93 mm from the axis, so a tube daughter of radius 49.95 holds them.
+/// They are no surface of the mother: no seed.
+#[test]
+fn a_mother_segment_inside_it_seeds_nothing() {
+    let mut b = Builder::new();
+    b.add_material("m");
+    let plane = |z: f64| crate::solid::ZPlane {
+        z,
+        rmin: 0.0,
+        rmax: 50.0,
+    };
+    let m = b.add_solid(
+        "pcon",
+        &Solid::Polycone {
+            phi: Phi::FULL,
+            planes: vec![plane(-10.0), plane(0.0), plane(0.0), plane(10.0)],
+        },
+    );
+    let t = b.add_solid(
+        "t",
+        &Solid::Tube {
+            rmin: 0.0,
+            rmax: 49.95,
+            dz: 9.0,
+            phi: Phi::FULL,
+        },
+    );
+    let tv = vol(&mut b, "t", Some(t), vec![]);
+    let world = vol(&mut b, "pcon", Some(m), vec![at(tv, [0.0; 3], false)]);
+    let g = b.build(world).unwrap();
+    let o = CheckOptions {
+        edge_reach: true,
+        min_depth: 0.0,
+        ..opts(30.0)
+    };
+    let r = g.check(None, &o).unwrap();
+    assert_eq!(r.seeds, 0);
+    assert!(r.problems.is_empty() && r.below.is_empty(), "{:?}", r.below);
+}
+
+/// A turned cube's edge 1e-4 mm out of the world's +x face: a prism too thin for any
+/// finer line. Without `edge_reach` an unmet seed; with it, reported by its reach from
+/// the edge, its depth and volume not measured.
+#[test]
+fn an_edge_no_line_meets_is_reported_by_its_reach() {
+    let (mut b, c) = builder();
+    let (s, k) = (
+        std::f64::consts::FRAC_1_SQRT_2,
+        10.0 * std::f64::consts::SQRT_2,
+    );
+    let out = 1e-4;
+    let turned = Affine::from_local_to_parent(
+        [[s, -s, 0.0], [s, s, 0.0], [0.0, 0.0, 1.0]],
+        [100.0 - k + out, 0.0, 0.0],
+    )
+    .unwrap();
+    let g = world_of(
+        &mut b,
+        vec![Placement {
+            name: "turned".into(),
+            copy_number: 0,
+            volume: c,
+            transform: turned,
+            many: false,
+        }],
+    );
+    let o = CheckOptions {
+        min_depth: 0.0,
+        ..opts(30.0)
+    };
+    let plain = g.check(None, &o).unwrap();
+    assert!(plain.problems.is_empty() && plain.below.is_empty());
+    assert_eq!(plain.unmet.len(), 1);
+    let r = g
+        .check(
+            None,
+            &CheckOptions {
+                edge_reach: true,
+                ..o.clone()
+            },
+        )
+        .unwrap();
+    assert!(r.unmet.is_empty());
+    assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+    let p = &r.problems[0];
+    assert_eq!(p.found_by, Pass::EdgesAlone);
+    assert_eq!(p.kind, ProblemKind::Protrusion { d: 0 });
+    assert!((p.reach - out).abs() < 1e-3 * out, "reach {}", p.reach);
+    assert_eq!((p.depth, p.estimate, p.segments), (0.0, 0.0, 0));
+    // At the threshold 1e-3 mm: below it, by its reach.
+    let r = g
+        .check(
+            None,
+            &CheckOptions {
+                edge_reach: true,
+                ..opts(30.0)
+            },
+        )
+        .unwrap();
+    assert!(r.problems.is_empty() && r.below.len() == 1);
+}
+
+/// With `edge_reach`, on random scenes at the default threshold: no problem is lost, none
+/// gets shallower or reaches less far, and the seeds no finer line met are added.
+#[test]
+fn edge_reach_only_adds() {
+    for seed in 0..30 {
+        let g = testkit::scene(seed);
+        let o = opts(2.0);
+        let plain = g.check(None, &o).unwrap();
+        let er = g.check(None, &CheckOptions { edge_reach: true, ..o.clone() }).unwrap();
+        let all = |c: &Check| -> Vec<Problem> {
+            c.problems.iter().chain(&c.many).chain(&c.below).cloned().collect()
+        };
+        let (a, b) = (all(&plain), all(&er));
+        for p in &a {
+            let q = b
+                .iter()
+                .find(|q| q.volume == p.volume && q.kind == p.kind)
+                .unwrap_or_else(|| panic!("seed {seed}: {:?} lost", p.kind));
+            assert!(q.depth >= p.depth && q.reach >= p.reach, "seed {seed}: {p:?} {q:?}");
+        }
+        assert_eq!(b.len(), a.len() + plain.unmet.len(), "seed {seed}");
+        assert!(er.unmet.is_empty());
+    }
+}
+
+/// Two cubes meeting in a thin wedge: b's face turned max/20 rad about z, 0 deep in a at
+/// y = −10 and `max` at y = 10. Pass 1 meets it where it is thin and measures it below
+/// the threshold; with `edge_reach` the pair goes through the edges too, and b's edge
+/// at y = 10 reaches `max`.
+#[test]
+fn a_wedge_pass_1_meets_thinly_is_measured_by_the_edges() {
+    let max: f64 = 1.2e-3;
+    let tilt = max / 20.0;
+    let (mut b, c) = builder();
+    let (sn, cs) = (tilt.sin(), tilt.cos());
+    // b's −x face through (10 − max/2, 0, 0), its normal turned by `tilt`.
+    let x0 = 10.0 - 0.5 * max + 10.0 * cs;
+    let turned = Affine::from_local_to_parent(
+        [[cs, -sn, 0.0], [sn, cs, 0.0], [0.0, 0.0, 1.0]],
+        [x0, 0.0, 0.0],
+    )
+    .unwrap();
+    let g = world_of(
+        &mut b,
+        vec![
+            at(c, [0.0; 3], false),
+            Placement {
+                name: "turned".into(),
+                copy_number: 0,
+                volume: c,
+                transform: turned,
+                many: false,
+            },
+        ],
+    );
+    for seed in [1, 2, 3] {
+        let o = CheckOptions { seed, ..opts(30.0) };
+        let plain = g.check(None, &o).unwrap();
+        let kind = ProblemKind::Overlap { a: 0, b: 1 };
+        let p = plain.below.iter().find(|p| p.kind == kind);
+        let Some(p) = p.filter(|p| p.found_by == Pass::Lines) else {
+            continue; // pass 1 did not meet it thinly with this seed
+        };
+        assert!(plain.problems.is_empty() && p.reach < max * 0.9, "seed {seed}: {p:?}");
+        let er = g.check(None, &CheckOptions { edge_reach: true, ..o }).unwrap();
+        assert_eq!(er.problems.len(), 1, "seed {seed}: {:?}", er.below);
+        let q = &er.problems[0];
+        assert_eq!(q.kind, kind);
+        assert!((q.reach - max).abs() < 0.02 * max, "seed {seed}: reach {} vs {max}", q.reach);
+        return;
+    }
+    panic!("pass 1 met the wedge thinly with none of the seeds");
 }

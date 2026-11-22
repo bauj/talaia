@@ -10,9 +10,9 @@
 pub mod bbox;
 pub mod bvh;
 pub mod check;
+pub mod edges;
 pub mod expr;
 pub mod geometry;
-pub mod edges;
 pub mod hull;
 pub mod instance;
 mod intern;
