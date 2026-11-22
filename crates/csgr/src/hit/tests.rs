@@ -391,3 +391,70 @@ fn bad_visibility_is_refused() {
     vis.drawn.pop();
     assert!(g.first_hits(&rays(1, 3), &vis).is_err());
 }
+
+/// Windows start where a ray enters the world's box, widened by the overlap: for a
+/// solid world its solid's box, for an assembly world the box of what it holds. A ray
+/// starting inside keeps its start; one missing the box hits nothing.
+#[test]
+fn rays_are_traced_within_the_world_box() {
+    let mut b = Builder::new();
+    let m = b.add_material("m");
+    let c = cube(&mut b, "c", 10.0);
+    let cv = vol(&mut b, "c", c, m, vec![]);
+    let w = cube(&mut b, "w", 100.0);
+    let world = vol(&mut b, "w", w, m, vec![at(cv, [50.0, 0.0, 0.0])]);
+    let g = b.build(world).unwrap();
+    let span = |g: &Geometry, o: Vec3, d: Vec3| g.world_span(&Line::new(o, d, 0.0, 1e6));
+    let (a, z) = span(&g, [-1e5, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+    assert!((a - (1e5 - 101.0)).abs() < 1e-6 && (z - (1e5 + 101.0)).abs() < 1e-6);
+    let (a, _) = span(&g, [0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+    assert_eq!(a, 0.0);
+    assert!(span(&g, [-1e5, 200.0, 0.0], [1.0, 0.0, 0.0]).is_none());
+
+    let mut b = Builder::new();
+    let m = b.add_material("m");
+    let c = cube(&mut b, "c", 10.0);
+    let cv = vol(&mut b, "c", c, m, vec![]);
+    let placements = b.add_placements(vec![at(cv, [50.0, 0.0, 0.0])]);
+    let world = b.add_volume(Volume {
+        name: "w".into(),
+        kind: VolumeKind::Assembly,
+        placements,
+    });
+    let g = b.build(world).unwrap();
+    let (a, z) = span(&g, [-1e5, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+    assert!(a > 1e5 + 30.0 && a <= 1e5 + 39.0, "{a}");
+    assert!((1e5 + 61.0..1e5 + 70.0).contains(&z), "{z}");
+    let r = Line::new([-1e5, 0.0, 0.0], [1.0, 0.0, 0.0], 0.0, 1e6);
+    let h = g.first_hits(&[r], &Visibility::all(&g)).unwrap();
+    assert!((h.t[0] - (1e5 + 40.0)).abs() < 1e-6, "{}", h.t[0]);
+}
+
+/// From 100 m away, so that the windows before the world's box would be many: hits
+/// are still the first visible segment of brute force.
+#[test]
+fn hits_from_far_away_are_those_of_brute_force() {
+    let mut hit = 0;
+    for seed in 0..20 {
+        let g = scene(seed);
+        let rs: Vec<Line> = rays(seed, 100)
+            .into_iter()
+            .map(|r| {
+                let origin = sub(r.origin, scale(r.dir, 1e5));
+                Line::new(origin, r.dir, 0.0, 1e5 + 600.0)
+            })
+            .collect();
+        let vis = Visibility::all(&g);
+        let h = g.first_hits(&rs, &vis).unwrap();
+        for (i, ray) in rs.iter().enumerate() {
+            let want = brute_hit(&g, ray, &vis);
+            assert!(
+                agree(&g, &h, i, want.clone()),
+                "seed {seed} ray {i}: {:?} vs {want:?}",
+                h.label(i)
+            );
+            hit += h.label(i).is_some() as usize;
+        }
+    }
+    assert!(hit > 200, "{hit} hits");
+}

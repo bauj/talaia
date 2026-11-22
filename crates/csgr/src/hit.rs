@@ -6,15 +6,18 @@
 //! visible segment: the hit is where that segment starts. Each window is traced whole,
 //! so the hit is the first visible segment `trace` gives (up to the tolerance where a
 //! crossing falls next to a window's end, which windows overlapping by
-//! [`WINDOW_OVERLAP`] keep away from the hit).
+//! [`WINDOW_OVERLAP`] keep away from the hit). The windows start where the ray enters
+//! the world's box ([`Geometry::world_span`]), not at its start: an eye far away would
+//! otherwise reach the geometry only in a long window, traced whole.
 
 use std::collections::HashMap;
 
 use rayon::prelude::*;
 
+use crate::bbox::Aabb;
 use crate::geometry::{Geometry, Material, VolumeKind};
 use crate::locate::{STATUSES, decode};
-use crate::reference::{Depth, Label, Status, path_transform};
+use crate::reference::{Depth, Label, MAX_DEPTH, Status, path_transform};
 use crate::surface::Side;
 use crate::trace::{Line, NO_SURFACE, Tracer, check_lines, chunk_len};
 use crate::vec3::{Vec3, dot, norm, scale};
@@ -301,11 +304,12 @@ impl Geometry {
         r: &Line,
         vis: &Visibility<'_>,
     ) -> Option<Found> {
-        let mut start = r.t_min;
-        let mut done = r.t_min;
+        let (t_min, t_max) = self.world_span(r)?;
+        let mut start = t_min;
+        let mut done = t_min;
         let mut w = FIRST_WINDOW;
         loop {
-            let end = (done + w).min(r.t_max);
+            let end = (done + w).min(t_max);
             let line = Line {
                 t_min: start,
                 t_max: end,
@@ -333,13 +337,44 @@ impl Geometry {
                 }
                 prev = Some(s.key);
             }
-            if end >= r.t_max {
+            if end >= t_max {
                 return None;
             }
             done = end;
-            start = (end - WINDOW_OVERLAP).max(r.t_min);
+            start = (end - WINDOW_OVERLAP).max(t_min);
             w *= 2.0;
         }
+    }
+
+    /// The part of `r` within the world's box (for an assembly world, the box of what it
+    /// holds), widened by [`WINDOW_OVERLAP`]; `None` when the ray misses the box. Out of
+    /// the box the ray is outside the world, which never shows. The whole ray when there
+    /// is no finite box, or when an assembly world nests too deep (too-deep nesting
+    /// shows all along the ray).
+    pub(crate) fn world_span(&self, r: &Line) -> Option<(f64, f64)> {
+        let whole = Some((r.t_min, r.t_max));
+        let bbox = match self.volumes[self.world as usize].kind {
+            VolumeKind::Solid { solid, .. } => self.solids[solid as usize].bbox,
+            VolumeKind::Assembly => {
+                // An assembly holding nothing shows nothing.
+                let lvl = self.search.level_of(self.world)?;
+                if !lvl.always.is_empty() || lvl.nest as usize > MAX_DEPTH {
+                    return whole;
+                }
+                lvl.boxes.iter().fold(Aabb::EMPTY, |a, b| a.union(b))
+            }
+        };
+        if bbox.is_empty() {
+            return None;
+        }
+        if !bbox.is_finite() {
+            return whole;
+        }
+        let bbox = Aabb {
+            lo: bbox.lo.map(|x| x - WINDOW_OVERLAP),
+            hi: bbox.hi.map(|x| x + WINDOW_OVERLAP),
+        };
+        bbox.ray_range(r.origin, r.dir, r.t_min, r.t_max)
     }
 
     /// The unit normal of shape `s` at `t` along `r`, in the world frame, facing the
