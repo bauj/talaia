@@ -1199,7 +1199,29 @@ Taken from llevant's viewer, adapted to volumes and placements:
   on the GPU or the CPU (`--backend auto|gpu|cpu`, section 7.2).
   - Level shown, cutaways (planes and boxes), ghosts.
   - Realistic shading.
-  - Reprojection while the camera moves.
+  - **While the camera moves** (milestone 6, after llevant's viewer:
+    `docs/internals/rendering.md` "The viewer", decisions 0006 and 0013; read them
+    again before building it). Every pixel stays a ray: the CSG is never turned into
+    triangles, since tessellation loses thin features and exact trimmed meshes of
+    10⁶ solids are a project of their own (llevant's reason). Instead:
+    - **previews at a reduced scale**: while the camera moves, the whole view is traced
+      at a lower resolution, sized by a scheduler (llevant `view3d/budget.rs`) from a
+      cost `fixed + per_ray · rays` measured on the last previews, so a preview fits a
+      frame; it is upscaled, each upscaled pixel taking the distance along its own ray
+      to the tangent plane of its low-resolution hit;
+    - **reprojection** every frame (decision 0006): the hits shown are moved to where
+      the camera now is and shaded from there, the nearest winning, holes filled from
+      a neighbour, so the window never waits for a trace; new traces replace them as
+      they land;
+    - **full resolution when the camera stops**, in one batch whose blocks go from the
+      centre out and show as they land;
+    - one batch at a time, stale batches given up (decision 0013), and each preview
+      ray's work bounded (a ray that gives up takes a near neighbour's hit);
+    - overlays (picks, pins, the check's results on top) drawn every frame over the
+      traced image, so they stay at the window's frame rate.
+    - On the CPU backend the same scheme holds, previews permissive (section 7.2).
+      ATLAS's CPU figures so far (section 12, milestone 5: 1.6·10⁵ to 1.4·10⁶ rays/s on
+      12 threads) mean small previews on the CPU; the GPU is what makes moving smooth.
   - Screenshots.
 - **Picking:** a click selects the volume there, exactly (CPU). Box selection. With Alt, the
   surface there instead (which solid face).
