@@ -565,10 +565,23 @@ Statuses of a point (at the deepest level reached, with the full path):
 | `Unsupported` | a solid that would decide the point is unsupported |
 | `TooDeep` | nesting beyond the limit (cycle, absurd input) |
 
-**Descent at an overlap.** Labels report `Overlap`, but views must still draw something.
-Renders and first hits descend into the **first placement in definition order**, the same
-choice as MANY rule 3. The overlap is shown by an overlay, not by the colour of the volume
-drawn.
+**Overlaps in views** (decided 2026-11-22, user, as llevant's renders; this replaces
+"descend into the first placement and show it by an overlay"). Labels report `Overlap`.
+- **On the CPU** (slices, `csgr render`, `first_hits`, the viewer's CPU backend), an
+  overlap is drawn where it is met, as its own pattern: llevant's magenta stripes fixed
+  to the image's pixels, which no volume colour can be mistaken for. A ray stops at the
+  first overlap it meets in front of anything visible.
+- **On the GPU**, rays cannot see overlaps (llevant's `find_cell` takes the first
+  candidate whose program is true, `cells.wgsl`). They descend into the **first
+  placement in definition order**, the same choice as MANY rule 3. CPU and GPU images
+  therefore differ where an overlap is seen; the GPU-against-CPU tests leave those rays
+  out (section 11).
+- **The check's results drawn on top** (milestone 6, viewer), as llevant's "problems
+  found, on top": the boxes and points of the overlaps and protrusions the last check
+  found, through whatever hides them, whatever the backend. Off by default.
+
+Task #39 asked whether llevant's GPU 3D view shows overlaps. Its rays do not; its view
+shows them through the CPU backend and through that overlay.
 
 **Protrusions**, the part of a daughter outside its mother, are not part of point
 classification: views clip each daughter to its mother, as navigation does. They are found
@@ -637,7 +650,11 @@ Fast path versus brute force (llevant's contract, kept):
 - `locate(points)` → labels (numpy columns in Python).
 - `trace(lines, depth)` → segments. `depth` is either all levels or level n (like ROOT's
   `SetVisLevel` and MCNP's `LEVEL n`).
-- `first_hits(camera, visibility)`, for 3D views: the first visible volume along each ray.
+- `first_hits(lines, visibility)`, for 3D views: the first visible volume along each ray
+  (llevant `hit.rs`, `engine.md` "First hits"; plan in section 12, milestone 5).
+  - Per ray: where it enters its first visible segment, `t`, label, the surface there
+    and its unit normal in the world frame, facing the ray. On-surface stretches never
+    show. Overlaps, unsupported solids and too-deep nesting stop the ray (section 6).
   - Visibility: hide or ghost volumes, placements or materials by name pattern; level limit;
     cutaways (clip planes and boxes); air and vacuum hidden by default (by material).
   - llevant's growing windows from the ray origin are kept.
@@ -1602,7 +1619,8 @@ The crate prefix `csgr` is a proposal.
   booleans, placements, assemblies and MANY flags).
 - **Between queries:** points along each segment classify to its label; first hits are the
   first visible segments.
-- **GPU against CPU** ray by ray (MANY rule 4 excepted); viewer images against CLI renders.
+- **GPU against CPU** ray by ray (MANY rule 4 and rays meeting an overlap excepted,
+  section 6); viewer images against CLI renders.
 - **Checker:** planted faults found with their depth and volume; fast candidates and
   brute force give the same problems on random scenes; ROOT's `Contains` confirms the
   points reported; comparison with TGeoChecker and Geant4 `CheckOverlaps`.
@@ -2003,6 +2021,64 @@ Visualising it is one of the project's goals.
     overshoot). 128 kept.
   - Memory: tasks are folded in waves of 4,096, 726 MB at h = 30 mm (1.43 GB folding all
     at the end), the same results.
+
+**Milestone 5, plan** (2026-11-22). Read first: llevant `docs/internals/rendering.md`
+(whole), `engine.md` "Queries" (first hits) and "Views", decisions 0001 and 0007. The CPU
+part comes first, the GPU port after it on top of the same answers.
+
+- **Camera and cutaways** (`csgr::view`, from llevant `view.rs`):
+  - `Camera`: pinhole (eye, target, up, vertical field of view) or orthographic (the
+    view's height); `fit` to a box; the origin, direction and point of each pixel's ray.
+  - `Cutaway`: a union of convex regions, each an intersection of half-spaces: a plane, a
+    wedge about an axis (one region up to a half-turn, two beyond), a box kept or
+    removed. `kept` gives the parts of a ray outside it, each with the normal of the cut
+    face it starts on.
+- **Visibility** (`csgr::view::Visibility`), llevant's two kinds of rules, by volume and
+  material instead of cell and universe:
+  - **containers**: volumes and placements hidden with everything inside them, from
+    `--hide` and `--isolate` rules (`csgr-scene` rules, section 8.1). Isolating keeps the
+    volumes selected, what they hold, and the mothers above them, without which rays
+    would not reach them.
+  - **contents**: a volume's own material made see-through, its daughters still drawn.
+    Air and vacuum by default (`--show-air` draws them): materials of known density
+    under 0.01 g/cm³, and, without a density (a NIST reference), `G4_AIR`, `G4_Galactic`
+    and the other NIST gases. The world's own material is always see-through.
+  - a level limit (`--level n`, as slices: the label cut after n + 1 placements, a
+    volume at that level drawn solid).
+  - Flags are per volume and per material, never per instance (section 9, "GPU").
+  - Ghosts and see-through veils come with the viewer (milestone 6).
+- **First hits** (`csgr::hit`, from llevant `hit.rs`): windows of doubling length from the
+  ray's start (160 mm first, llevant's 16 cm), each traced with `trace_to` at the
+  visibility's level, until a visible segment is met. Built in two steps, measured in
+  between, so no speed-up is assumed before it is timed:
+  1. trace each window whole and take its first visible segment: exact by construction,
+     the reference for the tests;
+  2. then, if ATLAS renders need it, llevant's pruning: daughters of hidden volumes not
+     entered, and the search stopped at the first hit. It must give the same hits.
+  - The normal: the gradient of the hit surface's shape, carried to the world frame by
+    the inverse transpose of its placement path's transform, normalised, turned to face
+    the ray. A hit at the start of a cutaway part inside a visible volume takes the cut
+    face's normal.
+- **Images** (`csgr-render`, from llevant `colours` and `shading`): colours by volume,
+  material, instance or depth, as slices; flat shading, each colour darkened by the
+  angle between ray and normal (llevant `shade`); overlaps and unsupported solids as the
+  problem stripes. Realistic looks (llevant `materials` and `shading`: GGX, Lambert, key
+  and fill lights, sky, ACES) come after the material composition is flattened
+  (section 4), as a next step of this milestone.
+- **`csgr render`** (section 7.3): `--from`, `--at`, `--up`, `--fov`, `--ortho`, `--size`,
+  `--hide`, `--isolate`, `--show-air`, `--level`, `--clip`, `--wedge`, `--box`,
+  `--remove-box`, `--colour`, `-o`. Without `--from`, llevant's default direction
+  (−0.6, −0.7, 0.4); framed on the bounds of what is shown (an isolated selection's
+  placed boxes, `csgr bbox`). It prints how many pixels show problems, as llevant does.
+- **Tests**, as llevant's `tests/views.rs`: against brute force, no point of the kept
+  parts before a hit is visible and the hit is the first visible segment of
+  `reference::trace` (`traces_agree`); cutaways, isolating, the level, air hidden; a
+  planted overlap shows its stripes; random scenes.
+- **Timings on ATLAS** (atlas.root and the GDML): a 1920 × 1080 render, 1 and 12
+  threads, whole and isolated, against llevant's CPU figure (6·10⁵ rays/s on 96
+  threads).
+- **Then the GPU** (`csgr-gpu`, section 9 "GPU"): the export, the shader port with
+  per-level state kept small, sliced dispatches, checked against the CPU ray by ray.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.
