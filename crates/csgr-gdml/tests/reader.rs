@@ -1458,3 +1458,68 @@ fn material_errors() {
         assert!((7..=8).contains(&line), "{message}: line {line}");
     }
 }
+
+/// Compositions flattened into element mass fractions (design.md, section 4): atom
+/// counts by molar mass, isotopes by abundance, fractions of elements and of earlier
+/// materials. Unknown when only a density, or a fractional Z, is given, and for whatever
+/// is made of an unknown material; the engine's materials carry the result.
+#[test]
+fn compositions_flatten_to_element_mass_fractions() {
+    let materials = r#"
+  <isotope name="U235" Z="92" N="235"><atom type="A" value="235.01"/></isotope>
+  <isotope name="U238" Z="92" N="238"><atom value="238.03" unit="g/mole"/></isotope>
+  <element name="enriched" formula="U"><fraction ref="U235" n="0.9"/><fraction ref="U238" n="0.1"/></element>
+  <element name="H" formula="H" Z="1"><atom value="1.008"/></element>
+  <element name="O" formula="O" Z="8"><atom value="16"/></element>
+  <material name="Water"><D value="1"/><composite ref="H" n="2"/><composite ref="O" n="1"/></material>
+  <material name="Mix"><D value="1"/><fraction ref="Water" n="0.25"/><fraction ref="O" n="0.75"/></material>
+  <material name="UO2"><D value="10.9"/><composite ref="enriched" n="1"/><composite ref="O" n="2"/></material>
+  <material name="Fe" Z="26"><D value="7.874"/><atom value="55.845"/></material>
+  <material name="AvgAir" Z="7.3"><D value="0.0012"/><atom value="14.61"/></material>
+  <material name="Bare"><D value="2"/></material>
+  <material name="OnBare"><D value="2"/><fraction ref="Bare" n="0.5"/><fraction ref="Fe" n="0.5"/></material>"#;
+    let volumes =
+        r#"  <volume name="v1"><materialref ref="Mix"/><solidref ref="WorldBox"/></volume>"#;
+    let doc = read(&with_materials("", materials, volumes));
+    let flat = csgr_gdml::build::flatten_materials(&doc);
+    let of = |name: &str| {
+        let k = doc.materials.iter().position(|m| m.name == name).unwrap();
+        flat[k].clone()
+    };
+    let near = |got: &[(u32, f64)], want: &[(u32, f64)]| {
+        got.len() == want.len()
+            && got
+                .iter()
+                .zip(want)
+                .all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-4)
+    };
+    let h = 2.016 / 18.016;
+    assert!(
+        near(&of("Water"), &[(1, h), (8, 1.0 - h)]),
+        "{:?}",
+        of("Water")
+    );
+    let mix_h = 0.25 * h;
+    assert!(
+        near(&of("Mix"), &[(1, mix_h), (8, 1.0 - mix_h)]),
+        "{:?}",
+        of("Mix")
+    );
+    let u = 0.9 * 235.01 + 0.1 * 238.03;
+    assert!(
+        near(&of("UO2"), &[(8, 32.0 / (u + 32.0)), (92, u / (u + 32.0))]),
+        "{:?}",
+        of("UO2")
+    );
+    assert_eq!(of("Fe"), vec![(26, 1.0)]);
+    for unknown in ["AvgAir", "Bare", "OnBare"] {
+        assert!(of(unknown).is_empty(), "{unknown}: {:?}", of(unknown));
+    }
+    let (g, _) = csgr_gdml::build(&doc).unwrap();
+    let m = g.materials.iter().find(|m| m.name == "Mix").unwrap();
+    assert!(
+        near(&m.elements, &[(1, mix_h), (8, 1.0 - mix_h)]),
+        "{:?}",
+        m.elements
+    );
+}

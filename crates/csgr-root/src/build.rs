@@ -368,6 +368,25 @@ pub fn build(doc: &Document) -> Result<(Geometry, Vec<BuildNotice>), String> {
         .map(|m| {
             let id = b.add_material(&m.name);
             b.set_density(id, Some(m.density));
+            // A mixture by its elements' mass fractions, else its own Z (design.md,
+            // section 4). Z 0 is ROOT's vacuum, and a fractional Z an average over
+            // elements the file does not give: no composition.
+            let whole = |z: f64| {
+                let n = z.round();
+                ((1.0..=118.0).contains(&n) && (z - n).abs() < 1e-3).then_some(n as u32)
+            };
+            if m.elements.is_empty() {
+                if let Some(z) = whole(m.z) {
+                    b.set_elements(id, [(z, 1.0)]);
+                }
+            } else if let Some(e) = m
+                .elements
+                .iter()
+                .map(|e| whole(e.z).map(|z| (z, e.w)))
+                .collect::<Option<Vec<_>>>()
+            {
+                b.set_elements(id, e);
+            }
             id
         })
         .collect();

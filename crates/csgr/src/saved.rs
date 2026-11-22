@@ -28,7 +28,7 @@ const MAGIC: &[u8; 8] = b"csgr\0geo";
 
 /// Version of the layout [`Geometry::save`] writes (the header and the sections; what
 /// is inside them is tied to [`ENGINE_HASH`]).
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 
 /// Digest of this build of the engine: its source, version and dependency versions
 /// (`build.rs`). Saved geometries carry it, and one saved by a build with another

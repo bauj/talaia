@@ -84,6 +84,10 @@ pub struct Material {
     pub name: String,
     /// g/cm3; `None` when the input does not give it (a NIST name GDML only refers to).
     pub density: Option<f64>,
+    /// What it is made of, flattened by the readers (design.md, section 4): element mass
+    /// fractions `(Z, fraction)`, by ascending Z, summing to 1. Empty when the input does
+    /// not say (a NIST name, a density alone).
+    pub elements: Vec<(u32, f64)>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -408,10 +412,18 @@ impl Builder {
         self.materials[m as usize].density = density;
     }
 
+    /// Set material `m`'s composition from element masses `(Z, mass)` in any order and
+    /// scale: merged by Z and normalised. Empty (unknown) when no mass is positive and
+    /// finite, or a Z is out of 1..=118.
+    pub fn set_elements(&mut self, m: u32, masses: impl IntoIterator<Item = (u32, f64)>) {
+        self.materials[m as usize].elements = element_fractions(masses);
+    }
+
     pub fn add_material(&mut self, name: impl Into<String>) -> u32 {
         self.materials.push(Material {
             name: name.into(),
             density: None,
+            elements: Vec::new(),
         });
         (self.materials.len() - 1) as u32
     }
@@ -493,4 +505,35 @@ impl Builder {
         g.search = Search::build(&g, GridMode::Auto);
         Ok(g)
     }
+}
+
+/// Element masses `(Z, mass)` merged by Z, normalised to sum to 1, by ascending Z; empty
+/// when they cannot be: no positive finite mass, a negative or non-finite one, or a Z out
+/// of 1..=118 (see [`Builder::set_elements`]).
+pub fn element_fractions(masses: impl IntoIterator<Item = (u32, f64)>) -> Vec<(u32, f64)> {
+    let mut v: Vec<(u32, f64)> = Vec::new();
+    for (z, w) in masses {
+        if !(1..=118).contains(&z) || !w.is_finite() || w < 0.0 {
+            return Vec::new();
+        }
+        if w > 0.0 {
+            v.push((z, w));
+        }
+    }
+    v.sort_by_key(|e| e.0);
+    v.dedup_by(|b, a| {
+        let same = a.0 == b.0;
+        if same {
+            a.1 += b.1;
+        }
+        same
+    });
+    let total: f64 = v.iter().map(|e| e.1).sum();
+    if !(total > 0.0 && total.is_finite()) {
+        return Vec::new();
+    }
+    for e in &mut v {
+        e.1 /= total;
+    }
+    v
 }

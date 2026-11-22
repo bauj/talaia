@@ -121,3 +121,35 @@ fn a_torus_with_rmin_above_rmax_is_empty_with_a_notice() {
         assert_eq!((l.status, l.path.len()), (Status::Inside, 0), "{p:?}");
     }
 }
+
+/// Compositions (design.md, section 4): a mixture by its elements' mass fractions, a
+/// plain material by its Z; nothing for ROOT's vacuum (Z 0) or a fractional Z, an
+/// average over elements the file does not give.
+#[test]
+fn compositions_become_element_mass_fractions() {
+    let text = doc(TOP, &world("")).replace(
+        r#""elements":[]}]"#,
+        r#""elements":[]},
+          {"name":"Water","density":1,"a":18,"z":10,"state":0,"temperature":293.15,
+           "elements":[{"name":"H","z":1,"a":1.008,"w":0.1119},{"name":"O","z":8,"a":16,"w":0.8881}]},
+          {"name":"Vac","density":1e-25,"a":0,"z":0,"state":0,"temperature":0,"elements":[]},
+          {"name":"AIR","density":0.0012,"a":14.61,"z":7.3,"state":0,"temperature":0,"elements":[]}]"#,
+    );
+    let d = csgr_root::read_str(&text).unwrap();
+    let (g, _) = csgr_root::build(&d).unwrap();
+    let of = |name: &str| {
+        &g.materials
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap()
+            .elements
+    };
+    assert_eq!(of("Al"), &vec![(13, 1.0)]);
+    let w = of("Water");
+    assert_eq!(w.len(), 2);
+    assert!(
+        (w[0].1 - 0.1119).abs() < 1e-12 && w[0].0 == 1 && w[1].0 == 8,
+        "{w:?}"
+    );
+    assert!(of("Vac").is_empty() && of("AIR").is_empty());
+}

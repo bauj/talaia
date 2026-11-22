@@ -319,6 +319,16 @@ Material   { name, density (g/cm3), composition: Vec<(element or isotope, mass f
   (atom counts, mass fractions of elements or of other materials), so that write-back
   leaves unchanged materials as they were. The engine flattens it into the mass fractions
   of elements above when it builds its material table.
+  - **Built** (2026-11-23): `Material::elements`, `(Z, mass fraction)` by ascending Z,
+    summing to 1. GDML: `<fraction>`s of elements and of earlier materials (scaled by
+    the fraction), `<composite>` atom counts by the elements' molar masses (an element of
+    `<fraction>`s of isotopes takes their abundance-weighted molar mass), `Z` with
+    `<atom>`. ROOT: a mixture's element weights, else the material's Z.
+  - Empty, meaning unknown, for a density alone, a NIST name the file only refers to, a
+    component whose own composition is unknown, ROOT's vacuum (Z 0), and a fractional Z.
+    A fractional Z is an average over elements the file does not give: ROOT writes
+    `AIR` with Z 7.3, and rounding would read foams and rubber as single elements (5
+    such materials in `atlas.root`).
 - **Shapes are built once per solid, in the solid's own frame.** A logical volume placed
   10 000 times is compiled once (instancing). Placement transforms are applied to the ray
   at trace time, as llevant does for fills.
@@ -1934,7 +1944,7 @@ Visualising it is one of the project's goals.
     tests.
 - **Density and instance ids in labels** (2026-11-20):
   - Materials carry their density, `None` for a name the GDML file only refers to (a
-    NIST material). Composition is not flattened yet (section 4).
+    NIST material). Composition was flattened later (section 4, 2026-11-23).
   - Instance ids follow llevant's `instance.rs` (`csgr::instance`). A volume's
     instances are `base(v) .. base(v + 1)`, one block per site. A site is a (mother,
     placement) pair, because division cells share their daughters.

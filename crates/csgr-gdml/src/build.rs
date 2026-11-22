@@ -13,7 +13,7 @@ use csgr::Affine;
 use csgr::geometry::{self, Builder, Geometry};
 use csgr::solid::{self as es, Phi, Solid as ESolid, XSection};
 
-use crate::model::{BoolOp, Document, Shape, VolumeKind};
+use crate::model::{BoolOp, Component, Composition, Document, ElementKind, Shape, VolumeKind};
 
 /// What building found that does not stop it: solids that could not be lowered (each
 /// decides points as unsupported where its box holds them).
@@ -42,11 +42,21 @@ pub fn build<'a>(doc: &'a Document) -> Result<(Geometry, Vec<BuildNotice>), Stri
         .iter()
         .map(|m| (m.name.as_str(), m.density))
         .collect();
+    let flat = flatten_materials(doc);
+    let elements: HashMap<&str, &[(u32, f64)]> = doc
+        .materials
+        .iter()
+        .zip(&flat)
+        .map(|(m, e)| (m.name.as_str(), e.as_slice()))
+        .collect();
     let mut materials: HashMap<&str, u32> = HashMap::new();
     let mut material = |b: &mut Builder, name: &'a str| -> u32 {
         *materials.entry(name).or_insert_with(|| {
             let m = b.add_material(name);
             b.set_density(m, density.get(name).copied());
+            if let Some(e) = elements.get(name) {
+                b.set_elements(m, e.iter().copied());
+            }
             m
         })
     };
@@ -420,4 +430,71 @@ fn zplanes(p: &[crate::model::ZPlane]) -> Vec<es::ZPlane> {
             rmax: p.rmax,
         })
         .collect()
+}
+
+/// Each material's element mass fractions (design.md, section 4), in document order:
+/// `<fraction>`s of elements and of earlier materials, `<composite>` atom counts by the
+/// elements' molar masses, `Z` with `<atom>`. Empty when the composition is unknown, or
+/// names an element or material whose own is.
+pub fn flatten_materials(doc: &Document) -> Vec<Vec<(u32, f64)>> {
+    let mut flat: Vec<Vec<(u32, f64)>> = Vec::with_capacity(doc.materials.len());
+    for m in &doc.materials {
+        let masses: Option<Vec<(u32, f64)>> = match &m.composition {
+            Composition::Simple { z, .. } => atomic_number(*z).map(|z| vec![(z, 1.0)]),
+            Composition::Fractions(parts) => {
+                let mut v = Vec::new();
+                let mut known = true;
+                for &(c, w) in parts {
+                    match c {
+                        Component::Element(e) => match element_za(doc, e) {
+                            Some((z, _)) => v.push((z, w)),
+                            None => known = false,
+                        },
+                        Component::Material(k) => match flat.get(k) {
+                            Some(sub) if !sub.is_empty() => {
+                                v.extend(sub.iter().map(|&(z, f)| (z, w * f)))
+                            }
+                            _ => known = false,
+                        },
+                    }
+                }
+                known.then_some(v)
+            }
+            Composition::Atoms(atoms) => atoms
+                .iter()
+                .map(|&(e, n)| element_za(doc, e).map(|(z, a)| (z, f64::from(n) * a)))
+                .collect(),
+            Composition::Unknown => None,
+        };
+        flat.push(masses.map_or_else(Vec::new, geometry::element_fractions));
+    }
+    flat
+}
+
+/// The atomic number `z` names, if it is one: a whole number from 1 to 118. A fractional
+/// Z is an average over a mixture whose elements the file does not give (ROOT writes
+/// them, `AIR` with Z 7.3): its composition is unknown.
+pub fn atomic_number(z: f64) -> Option<u32> {
+    let n = z.round();
+    ((1.0..=118.0).contains(&n) && (z - n).abs() < 1e-3).then_some(n as u32)
+}
+
+/// An element's atomic number and molar mass (g/mole): its own, or from its isotopes,
+/// their abundances being atom fractions.
+fn element_za(doc: &Document, e: usize) -> Option<(u32, f64)> {
+    let el = doc.elements.get(e)?;
+    match &el.kind {
+        ElementKind::Simple { a } => Some((atomic_number(el.z?)?, *a)),
+        ElementKind::Isotopes(list) => {
+            let first = doc.isotopes.get(list.first()?.0)?;
+            let z = atomic_number(el.z.unwrap_or(first.z))?;
+            let (mut sum, mut mass) = (0.0, 0.0);
+            for &(i, ab) in list {
+                let iso = doc.isotopes.get(i)?;
+                sum += ab;
+                mass += ab * iso.a;
+            }
+            (sum > 0.0).then(|| (z, mass / sum))
+        }
+    }
 }
