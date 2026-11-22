@@ -246,6 +246,10 @@ pub(crate) struct Buf {
     active: Vec<usize>,
     pieces: Vec<Piece>,
     sets: Vec<u32>,
+    /// The snapped ends in order, each once, with their surfaces (from [`snap`]).
+    reps: Vec<(f64, u32)>,
+    /// [`sweep`]'s candidates of one stretch.
+    set: Vec<u32>,
 }
 
 /// A segment of the current line; its label is `Tracer::keys[key.0..key.1]`.
@@ -263,7 +267,16 @@ pub(crate) struct Tracer<'g> {
     brute: bool,
     /// The path length at which tracing stops ([`Depth::cut`]).
     cut: usize,
-    bufs: Vec<Buf>,
+    /// One buffer per depth, boxed so that taking one out and back moves a pointer.
+    bufs: Vec<Option<Box<Buf>>>,
+    /// [`Tracer::top`]'s pieces.
+    top_pieces: Vec<(f64, f64, u32, u32, Option<RunKind>)>,
+    /// Buffers for MANY stretches: lists of parts, parts, and [`Tracer::deepest`]'s own.
+    part_lists: Vec<Vec<Vec<Seg>>>,
+    parts: Vec<Vec<Seg>>,
+    cuts: Vec<(f64, u32)>,
+    at: Vec<usize>,
+    key: Vec<u32>,
     /// Placements of the current path.
     path: Vec<u32>,
     keys: Vec<u32>,
@@ -294,6 +307,12 @@ impl<'g> Tracer<'g> {
             brute,
             cut: depth.cut(),
             bufs: Vec::new(),
+            top_pieces: Vec::new(),
+            part_lists: Vec::new(),
+            parts: Vec::new(),
+            cuts: Vec::new(),
+            at: Vec::new(),
+            key: Vec::new(),
             path: Vec::new(),
             keys: Vec::new(),
             chains: Vec::new(),
@@ -330,11 +349,16 @@ impl<'g> Tracer<'g> {
         &self.keys
     }
 
-    fn buf(&mut self, depth: usize) -> Buf {
+    /// Depth `depth`'s buffers, until given back with [`Tracer::give`].
+    fn buf(&mut self, depth: usize) -> Box<Buf> {
         if self.bufs.len() <= depth {
-            self.bufs.resize_with(depth + 1, Buf::default);
+            self.bufs.resize_with(depth + 1, || None);
         }
-        mem::take(&mut self.bufs[depth])
+        self.bufs[depth].take().unwrap_or_default()
+    }
+
+    fn give(&mut self, depth: usize, b: Box<Buf>) {
+        self.bufs[depth] = Some(b);
     }
 
     /// The world solid over the line: outside, on its surface, unsupported, or inside
@@ -354,10 +378,11 @@ impl<'g> Tracer<'g> {
         }
         snap(&mut b, ta, tb, NO_SURFACE, NO_SURFACE, g.tolerance);
         // One candidate: runs never overlap.
-        let mut pieces: Vec<(f64, f64, u32, u32, Option<RunKind>)> = Vec::new();
+        let mut pieces = mem::take(&mut self.top_pieces);
+        pieces.clear();
         b.runs.sort_by(|x, y| x.t0.total_cmp(&y.t0));
         let mut next = 0;
-        for w in reps(&b.clusters).windows(2) {
+        for w in b.reps.windows(2) {
             let ((x, sx), (y, sy)) = (w[0], w[1]);
             if !(y > x) {
                 continue;
@@ -378,8 +403,8 @@ impl<'g> Tracer<'g> {
                 _ => pieces.push((x, y, sx, sy, kind)),
             }
         }
-        self.bufs[0] = b;
-        for (t0, t1, s0, s1, kind) in pieces {
+        self.give(0, b);
+        for &(t0, t1, s0, s1, kind) in &pieces {
             if self.stopped {
                 break;
             }
@@ -392,6 +417,7 @@ impl<'g> Tracer<'g> {
                 None => self.emit(out, t0, t1, s0, s1, Status::Outside, false),
             }
         }
+        self.top_pieces = pieces;
     }
 
     /// Trace `[ta, tb]` of the line, inside volume `v` (in its frame `fr`) at the end of
@@ -429,11 +455,9 @@ impl<'g> Tracer<'g> {
         }
         snap(&mut b, ta, tb, sa, sb, g.tolerance);
         sweep(&mut b, lvl);
-        let pieces = mem::take(&mut b.pieces);
-        let sets = mem::take(&mut b.sets);
-        let cands = mem::take(&mut b.cands);
-        self.bufs[depth] = b;
-        for p in &pieces {
+        // Deeper levels use deeper buffers: `b` stays out while they are traced.
+        let (pieces, sets, cands) = (&b.pieces, &b.sets, &b.cands);
+        for p in pieces {
             if self.stopped {
                 break;
             }
@@ -448,15 +472,18 @@ impl<'g> Tracer<'g> {
                     // Full depth, so the deepest full path wins; cut after.
                     let cut = mem::replace(&mut self.cut, usize::MAX);
                     let stopping = mem::replace(&mut self.stopping, false);
-                    let mut parts: Vec<Vec<Seg>> = Vec::with_capacity(set.len());
+                    let mut parts = self.part_lists.pop().unwrap_or_default();
                     for &ci in set {
-                        let mut part = Vec::new();
+                        let mut part = self.parts.pop().unwrap_or_default();
+                        part.clear();
                         self.enter(chain(ci), &cands[ci as usize], p, depth, &mut part);
                         parts.push(part);
                     }
                     self.cut = cut;
                     self.stopping = stopping;
                     self.deepest(&parts, out);
+                    self.parts.append(&mut parts);
+                    self.part_lists.push(parts);
                 }
                 What::Mother if bounded => {
                     self.emit(out, p.t0, p.t1, p.s0, p.s1, Status::Inside, false)
@@ -478,11 +505,7 @@ impl<'g> Tracer<'g> {
                 }
             }
         }
-        // Give the buffers back for the next line.
-        let b = &mut self.bufs[depth];
-        b.pieces = pieces;
-        b.sets = sets;
-        b.cands = cands;
+        self.give(depth, b);
     }
 
     /// Trace piece `p` inside candidate `c` reached through `chain`.
@@ -514,14 +537,20 @@ impl<'g> Tracer<'g> {
     /// definition order), where several hold the line the deepest path wins, the first
     /// on a tie.
     fn deepest(&mut self, parts: &[Vec<Seg>], out: &mut Vec<Seg>) {
-        let mut cuts: Vec<(f64, u32)> = parts
-            .iter()
-            .flatten()
-            .flat_map(|s| [(s.t0, s.s0), (s.t1, s.s1)])
-            .collect();
+        let (mut cuts, mut at, mut key) = (
+            mem::take(&mut self.cuts),
+            mem::take(&mut self.at),
+            mem::take(&mut self.key),
+        );
+        cuts.clear();
+        for s in parts.iter().flatten() {
+            cuts.push((s.t0, s.s0));
+            cuts.push((s.t1, s.s1));
+        }
         cuts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         cuts.dedup_by(|b, a| a.0 == b.0);
-        let mut at = vec![0usize; parts.len()];
+        at.clear();
+        at.resize(parts.len(), 0);
         for w in cuts.windows(2) {
             let ((x, sx), (y, sy)) = (w[0], w[1]);
             let mut best: Option<Seg> = None;
@@ -538,21 +567,24 @@ impl<'g> Tracer<'g> {
                 }
             }
             let s = best.expect("MANY parts cover their piece");
-            let mut key = self.keys[s.key.0..s.key.1].to_vec();
+            key.clear();
+            key.extend_from_slice(&self.keys[s.key.0..s.key.1]);
             // The key: status, path length, path, involved.
             let path = &key[2..2 + key[1] as usize];
             if let Some(k) = cut_len(self.g, path, self.cut) {
                 let inside = STATUSES.iter().position(|&s| s == Status::Inside).unwrap();
-                let mut cut = vec![inside as u32, k as u32];
-                cut.extend_from_slice(&path[..k]);
-                cut.push(0);
-                key = cut;
+                // The cut path, then the cut key in its place.
+                key.truncate(2 + k);
+                key[0] = inside as u32;
+                key[1] = k as u32;
+                key.push(0);
             }
             self.push(out, x, y, sx, sy, &key);
             if self.stopped {
                 break;
             }
         }
+        (self.cuts, self.at, self.key) = (cuts, at, key);
     }
 
     /// Append a segment with status `status` on `self.path` (and `self.chains` as the
@@ -815,7 +847,7 @@ impl Tracer<'_> {
 /// The snapped ends of [`Tracer::level_runs`] in order, each once, with the surface
 /// named there.
 pub(crate) fn level_stretches(b: &Buf) -> Vec<(f64, u32)> {
-    reps(&b.clusters)
+    b.reps.clone()
 }
 
 /// How far beyond a solid's box candidates' ranges reach (mm, plus a relative part):
@@ -904,13 +936,9 @@ fn snap(b: &mut Buf, ta: f64, tb: f64, sa: u32, sb: u32, tol: f64) {
         r.t1 = find(r.t1).rep;
     }
     b.runs.retain(|r| r.t0 < r.t1);
-}
-
-/// The cluster positions in order, each once, with their surfaces.
-fn reps(clusters: &[Cluster]) -> Vec<(f64, u32)> {
-    let mut v: Vec<(f64, u32)> = clusters.iter().map(|c| (c.rep, c.surface)).collect();
-    v.dedup_by(|b, a| a.0 == b.0);
-    v
+    b.reps.clear();
+    b.reps.extend(b.clusters.iter().map(|c| (c.rep, c.surface)));
+    b.reps.dedup_by(|b, a| a.0 == b.0);
 }
 
 /// Turn runs into pieces, deciding each stretch as section 6 decides a point.
@@ -921,8 +949,8 @@ fn sweep(b: &mut Buf, lvl: &Level) {
         .sort_by(|x, y| x.t0.total_cmp(&y.t0).then(x.cand.cmp(&y.cand)));
     b.active.clear();
     let mut next = 0;
-    let mut set: Vec<u32> = Vec::new();
-    for w in reps(&b.clusters).windows(2) {
+    let mut set = mem::take(&mut b.set);
+    for w in b.reps.windows(2) {
         let ((x, sx), (y, sy)) = (w[0], w[1]);
         if !(y > x) {
             continue;
@@ -991,6 +1019,7 @@ fn sweep(b: &mut Buf, lvl: &Level) {
             set: (start, b.sets.len()),
         });
     }
+    b.set = set;
 }
 
 /// The segments of one chunk of lines.
