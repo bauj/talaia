@@ -296,3 +296,36 @@ fn placed_boxes_are_tight_and_clipped_to_their_mothers() {
         "clipped to its envelope: {held:?}"
     );
 }
+
+/// A rule asked of each path, as views ask it, selects what the walk selects.
+#[test]
+fn paths_are_selected_as_the_walk_selects() {
+    let g = scene();
+    let all = "all".parse::<Rule>().unwrap().compile(&g).unwrap();
+    let mut paths = Vec::new();
+    for_each_instance(&g, &all, |p, _, _| paths.push(p.to_vec()));
+    for rule in [
+        "all",
+        "lv World",
+        "lv leaf",
+        "pv slab*",
+        "mat lead",
+        "path /World/asm_pv[1]/*",
+        "path /W*/*/leaf_pv[2]",
+        "in path /World/asm_pv[1]",
+        "lv leaf & !path /*/*/leaf_pv[0]",
+        "in lv asm & mat iron",
+        "not in lv asm",
+        "in (in pv asm_pv & lv leaf)",
+    ] {
+        let m = rule.parse::<Rule>().unwrap().compile(&g).unwrap();
+        let mut want = Vec::new();
+        for_each_instance(&g, &m, |p, _, _| want.push(p.to_vec()));
+        let got: Vec<Vec<u32>> = paths
+            .iter()
+            .filter(|p| m.selects_path(&g, p))
+            .cloned()
+            .collect();
+        assert_eq!(got, want, "{rule}");
+    }
+}

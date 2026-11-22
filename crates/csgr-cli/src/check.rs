@@ -160,7 +160,11 @@ impl CheckArgs {
                      ({}); {} {}, not listed (--depth-min 0 lists them)",
                     r.problems.len(),
                     self.depth_min,
-                    if self.edge_reach { "thick or reaching" } else { "thick" },
+                    if self.edge_reach {
+                        "thick or reaching"
+                    } else {
+                        "thick"
+                    },
                     r.many.len(),
                     if self.many {
                         "counted as problems"

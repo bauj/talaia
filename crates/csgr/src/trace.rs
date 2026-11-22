@@ -132,7 +132,7 @@ const LINE_CHUNK: usize = 64;
 
 /// Lines per task for a batch of `n`: small batches (an image's rows) still give every
 /// thread several tasks. Results do not depend on it.
-fn chunk_len(n: usize) -> usize {
+pub(crate) fn chunk_len(n: usize) -> usize {
     (n / (8 * rayon::current_num_threads())).clamp(1, LINE_CHUNK)
 }
 
@@ -250,12 +250,12 @@ pub(crate) struct Buf {
 
 /// A segment of the current line; its label is `Tracer::keys[key.0..key.1]`.
 #[derive(Clone, Copy, Debug)]
-struct Seg {
-    t0: f64,
-    t1: f64,
-    s0: u32,
-    s1: u32,
-    key: (usize, usize),
+pub(crate) struct Seg {
+    pub(crate) t0: f64,
+    pub(crate) t1: f64,
+    pub(crate) s0: u32,
+    pub(crate) s1: u32,
+    pub(crate) key: (usize, usize),
 }
 
 pub(crate) struct Tracer<'g> {
@@ -288,8 +288,8 @@ impl<'g> Tracer<'g> {
         }
     }
 
-    /// Trace `l` into `out`.
-    fn line(&mut self, l: &Line, out: &mut Vec<Seg>) {
+    /// Trace `l` into `out`; each segment's label is in [`Tracer::keys`].
+    pub(crate) fn line(&mut self, l: &Line, out: &mut Vec<Seg>) {
         self.keys.clear();
         self.path.clear();
         out.clear();
@@ -305,6 +305,11 @@ impl<'g> Tracer<'g> {
                 g.world, fr, l.t_min, l.t_max, NO_SURFACE, NO_SURFACE, 0, false, out,
             ),
         }
+    }
+
+    /// The encoded labels of the segments of the last [`Tracer::line`].
+    pub(crate) fn keys(&self) -> &[u32] {
+        &self.keys
     }
 
     fn buf(&mut self, depth: usize) -> Buf {
@@ -965,7 +970,7 @@ struct Part {
 }
 
 /// Every line has a finite, ordered range and a unit direction.
-fn check_lines(lines: &[Line]) -> Result<(), String> {
+pub(crate) fn check_lines(lines: &[Line]) -> Result<(), String> {
     let ok = |l: &Line| {
         l.t_min.is_finite()
             && l.t_max.is_finite()

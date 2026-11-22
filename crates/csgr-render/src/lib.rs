@@ -6,6 +6,7 @@
 //!
 //! - [`colours`]: a colour per label by volume, material or depth ([`colours::Paint`]),
 //!   patterns for problems, and images of slices with outlines;
+//! - [`render`]: images of 3D views, each pixel's first hit shaded flat;
 //! - [`png`]: PNG files.
 //!
 //! Images are a function of the engine's answers and of a `Paint` the caller owns; the
@@ -13,3 +14,4 @@
 
 pub mod colours;
 pub mod png;
+pub mod render;

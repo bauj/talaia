@@ -2026,26 +2026,32 @@ Visualising it is one of the project's goals.
 (whole), `engine.md` "Queries" (first hits) and "Views", decisions 0001 and 0007. The CPU
 part comes first, the GPU port after it on top of the same answers.
 
-- **Camera and cutaways** (`csgr::view`, from llevant `view.rs`):
+- **Camera and cutaways** (`csgr::view`, from llevant `view.rs`; built 2026-11-22):
   - `Camera`: pinhole (eye, target, up, vertical field of view) or orthographic (the
     view's height); `fit` to a box; the origin, direction and point of each pixel's ray.
   - `Cutaway`: a union of convex regions, each an intersection of half-spaces: a plane, a
     wedge about an axis (one region up to a half-turn, two beyond), a box kept or
     removed. `kept` gives the parts of a ray outside it, each with the normal of the cut
     face it starts on.
-- **Visibility** (`csgr::view::Visibility`), llevant's two kinds of rules, by volume and
-  material instead of cell and universe:
-  - **containers**: volumes and placements hidden with everything inside them, from
-    `--hide` and `--isolate` rules (`csgr-scene` rules, section 8.1). Isolating keeps the
-    volumes selected, what they hold, and the mothers above them, without which rays
-    would not reach them.
-  - **contents**: a volume's own material made see-through, its daughters still drawn.
-    Air and vacuum by default (`--show-air` draws them): materials of known density
-    under 0.01 g/cm³, and, without a density (a NIST reference), `G4_AIR`, `G4_Galactic`
-    and the other NIST gases. The world's own material is always see-through.
+- **Visibility** (`csgr::hit::Visibility`; built 2026-11-22, changed from the plan):
+  - **per volume**, whether its own material is drawn (`drawn`). A volume not drawn is
+    see-through, its daughters still drawn. Air and vacuum are not drawn by default
+    (`--show-air` draws them): materials of known density under 0.01 g/cm³, and,
+    without a density (a NIST reference), `G4_AIR`, `G4_Galactic` and the other NIST
+    gases. The world's own material is never drawn.
+  - **per instance**, from rules (section 8.1): `--hide` (repeatable) and `--isolate`.
+    Rules select instances along paths (`path`, `in`), which flags per volume or
+    placement cannot hold, so on the CPU each rule is asked of the path of every
+    segment a ray meets (`Matcher::selects_path`), and no table is stored. Hiding an
+    instance leaves its daughters drawn unless the rule selects them too (`in lv X`
+    hides X and all it holds). Isolating draws only `in` the rule: the mothers above
+    are see-through, so rays reach what is isolated. *For the GPU port:* rules that
+    depend only on the placement and volume become flags; rules with `path` or `in`
+    need a decision then.
+  - **problems**: shown whatever is hidden, as llevant draws them; with `--isolate`,
+    only those of what is isolated (`problems_of`).
   - a level limit (`--level n`, as slices: the label cut after n + 1 placements, a
-    volume at that level drawn solid).
-  - Flags are per volume and per material, never per instance (section 9, "GPU").
+    volume at that level drawn solid whatever its material).
   - Ghosts and see-through veils come with the viewer (milestone 6).
 - **First hits** (`csgr::hit`, from llevant `hit.rs`): windows of doubling length from the
   ray's start (160 mm first, llevant's 16 cm), each traced with `trace_to` at the
@@ -2065,11 +2071,13 @@ part comes first, the GPU port after it on top of the same answers.
   problem stripes. Realistic looks (llevant `materials` and `shading`: GGX, Lambert, key
   and fill lights, sky, ACES) come after the material composition is flattened
   (section 4), as a next step of this milestone.
-- **`csgr render`** (section 7.3): `--from`, `--at`, `--up`, `--fov`, `--ortho`, `--size`,
-  `--hide`, `--isolate`, `--show-air`, `--level`, `--clip`, `--wedge`, `--box`,
-  `--remove-box`, `--colour`, `-o`. Without `--from`, llevant's default direction
-  (−0.6, −0.7, 0.4); framed on the bounds of what is shown (an isolated selection's
-  placed boxes, `csgr bbox`). It prints how many pixels show problems, as llevant does.
+- **`csgr render`** (section 7.3), llevant's arguments: `--eye` and `--target`, or
+  `--from` (from the framed box's centre towards the eye; llevant's default
+  −0.6, −0.7, 0.4), `--region`, `--size WxH`, `--fov`, `--ortho`, `--up`, `--clip`,
+  `--wedge`, `--box`, `--remove-box`, `--hide`, `--isolate`, `--show-air`, `--level`,
+  `--colour`, `-o`. Framed on the world's daughters' placed boxes (a world solid is
+  often far larger than what it holds), or on the instances isolated (`csgr bbox`). It
+  prints the time, rays per second, and how many pixels show problems.
 - **Tests**, as llevant's `tests/views.rs`: against brute force, no point of the kept
   parts before a hit is visible and the hit is the first visible segment of
   `reference::trace` (`traces_agree`); cutaways, isolating, the level, air hidden; a
@@ -2077,6 +2085,11 @@ part comes first, the GPU port after it on top of the same answers.
 - **Timings on ATLAS** (atlas.root and the GDML): a 1920 × 1080 render, 1 and 12
   threads, whole and isolated, against llevant's CPU figure (6·10⁵ rays/s on 96
   threads).
+  - First figures (2026-11-22, step 1: windows traced whole, 12 threads, release, the
+    default view from −0.6, −0.7, 0.4): atlas.root whole 13.4 s (1.6·10⁵ rays/s), cut
+    in half by `--clip 0,0,0,0,-1,0` 1.5 s (1.4·10⁶ rays/s); the GDML whole 3.3 s, its
+    rays stopping early at the overlaps the lost MANY flags make (182,477 problem
+    pixels). Where the 13.4 s go is not measured yet: profile before building step 2.
 - **Then the GPU** (`csgr-gpu`, section 9 "GPU"): the export, the shader port with
   per-level state kept small, sliced dispatches, checked against the CPU ray by ray.
 

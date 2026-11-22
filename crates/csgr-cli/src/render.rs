@@ -1,0 +1,296 @@
+//! `render`: a 3D view, the first visible volume along each pixel's ray, shaded flat
+//! (design.md, section 12, milestone 5). On the CPU, exact; after llevant's `render`.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use csgr::hit::Visibility;
+use csgr::vec3::{norm, scale};
+use csgr::{Aabb, Camera, Clip, Cutaway, Geometry};
+use csgr_render::colours::Paint;
+use csgr_render::png::write_png;
+use csgr_render::render::{problem_pixels, render_rgb};
+use csgr_scene::Rule;
+use csgr_scene::bounds::{for_each_placed, union_box};
+use csgr_scene::rule::Matcher;
+
+use crate::args::Colour;
+use crate::common::{fmt_point, load, numbers, region, vec3};
+
+/// `render --from` when it is not given (llevant's).
+const DEFAULT_FROM: [f64; 3] = [-0.6, -0.7, 0.4];
+
+#[derive(clap::Args)]
+pub(crate) struct RenderArgs {
+    /// The geometry: a .gdml file or a .csgr.json export.
+    input: PathBuf,
+    /// Eye position x,y,z in mm (with --target; default: fit the region).
+    #[arg(
+        help_heading = "Camera",
+        long,
+        allow_hyphen_values = true,
+        requires = "target"
+    )]
+    eye: Option<String>,
+    /// The point looked at, x,y,z in mm (with --eye).
+    #[arg(help_heading = "Camera", long, allow_hyphen_values = true)]
+    target: Option<String>,
+    /// Direction from the region's centre towards the eye, when fitting (default
+    /// -0.6,-0.7,0.4).
+    #[arg(help_heading = "Camera", long, allow_hyphen_values = true)]
+    from: Option<String>,
+    /// Box to frame, x0,y0,z0,x1,y1,z1 in mm (default: around what --isolate selects,
+    /// or the world's daughters).
+    #[arg(help_heading = "Camera", long, allow_hyphen_values = true)]
+    region: Option<String>,
+    /// Image size WxH in pixels.
+    #[arg(help_heading = "Camera", long, default_value = "1000x1000")]
+    size: String,
+    /// Vertical field of view in degrees (with --eye).
+    #[arg(help_heading = "Camera", long, default_value_t = 30.0)]
+    fov: f64,
+    /// See it straight on: an orthographic view this many mm high.
+    #[arg(help_heading = "Camera", long)]
+    ortho: Option<f64>,
+    /// The image's up direction x,y,z (with --eye; default z, or y when looking along z).
+    #[arg(help_heading = "Camera", long, allow_hyphen_values = true)]
+    up: Option<String>,
+    /// Cut away the half-space in front of a plane: px,py,pz,nx,ny,nz (mm; the normal
+    /// points into the part removed). May be repeated.
+    #[arg(help_heading = "Cuts", long, allow_hyphen_values = true)]
+    clip: Vec<String>,
+    /// Cut away a wedge about an axis: px,py,pz,ax,ay,az,from,to (the axis through p
+    /// along a; angles in degrees, right-handed about the axis, from x, or from y for an
+    /// axis along x). May be repeated.
+    #[arg(help_heading = "Cuts", long, allow_hyphen_values = true)]
+    wedge: Vec<String>,
+    /// Keep only what is inside a box: x0,y0,z0,x1,y1,z1.
+    #[arg(help_heading = "Cuts", long = "box", allow_hyphen_values = true)]
+    keep_box: Option<String>,
+    /// Cut away what is inside a box: x0,y0,z0,x1,y1,z1. May be repeated.
+    #[arg(help_heading = "Cuts", long, allow_hyphen_values = true)]
+    remove_box: Vec<String>,
+    /// Hide the instances a rule selects (`lv "ECAL*"`, `mat G4_Fe`; `in lv X` hides X
+    /// and everything inside it; design.md, section 8.1). Their daughters stay unless
+    /// the rule selects them too. May be repeated.
+    #[arg(help_heading = "Hiding", long)]
+    hide: Vec<String>,
+    /// Show only the instances a rule selects and what they hold; only their overlaps
+    /// are drawn. The view is framed on them (`csgr bbox` gives the box).
+    #[arg(help_heading = "Hiding", long)]
+    isolate: Option<String>,
+    /// Draw air and vacuum too (see-through by default: under 0.01 g/cm3, or NIST gases).
+    #[arg(help_heading = "Hiding", long)]
+    show_air: bool,
+    /// Stop at this level of the hierarchy (0: the world's daughters), as ROOT's
+    /// SetVisLevel: a volume at that level is drawn solid, nothing below it.
+    #[arg(help_heading = "Hiding", long)]
+    level: Option<u32>,
+    /// What the colours show.
+    #[arg(long, value_enum, default_value = "volume")]
+    colour: Colour,
+    /// The PNG image to write.
+    #[arg(short, long)]
+    output: PathBuf,
+}
+
+fn parse_rule(text: &str, what: &str, g: &Geometry) -> Result<Matcher, String> {
+    let rule: Rule = text.parse().map_err(|e| format!("{what} `{text}`: {e}"))?;
+    rule.compile(g).map_err(|e| format!("{what} `{rule}`: {e}"))
+}
+
+fn parse_box(s: &str, what: &str) -> Result<Aabb, String> {
+    let v = numbers(s, 6, what)?;
+    let b = Aabb {
+        lo: [v[0], v[1], v[2]],
+        hi: [v[3], v[4], v[5]],
+    };
+    if (0..3).any(|i| !(b.lo[i] < b.hi[i])) {
+        return Err(format!("{what}: empty box `{s}`"));
+    }
+    Ok(b)
+}
+
+fn parse_size(s: &str) -> Result<(usize, usize), String> {
+    let (w, h) = s
+        .split_once(['x', 'X'])
+        .ok_or_else(|| format!("--size: expected WxH, got `{s}`"))?;
+    let p = |x: &str| x.trim().parse::<usize>().ok().filter(|&n| n > 0);
+    match (p(w), p(h)) {
+        (Some(w), Some(h)) => Ok((w, h)),
+        _ => Err(format!("--size: expected WxH, got `{s}`")),
+    }
+}
+
+/// The box around the world's daughters, where they are placed: what a view frames by
+/// default (a world solid is often far larger than what it holds).
+fn contents_box(g: &Geometry) -> Option<Aabb> {
+    let clip = g.bounds();
+    let boxes: Vec<Aabb> = g
+        .placements_of(g.world)
+        .iter()
+        .map(|p| g.placed_volume_box(p.volume, &p.transform, &clip).global)
+        .collect();
+    union_box(&boxes).filter(|b| !b.is_empty() && b.is_finite())
+}
+
+impl RenderArgs {
+    pub(crate) fn run(self, open: &crate::common::Open) -> Result<u8, String> {
+        let (width, height) = parse_size(&self.size)?;
+        let l = load(&self.input, open)?;
+        let g = &l.geometry;
+        let hide: Vec<Matcher> = self
+            .hide
+            .iter()
+            .map(|r| parse_rule(r, "--hide", g))
+            .collect::<Result<_, _>>()?;
+        // Isolating keeps what the rule selects and everything inside it.
+        let isolate = match &self.isolate {
+            Some(r) => {
+                let rule: Rule = r.parse().map_err(|e| format!("--isolate `{r}`: {e}"))?;
+                let m = rule
+                    .clone()
+                    .compile(g)
+                    .map_err(|e| format!("--isolate `{rule}`: {e}"))?;
+                let inside = Rule::Inside(Box::new(rule))
+                    .compile(g)
+                    .map_err(|e| format!("--isolate: {e}"))?;
+                Some((m, inside))
+            }
+            None => None,
+        };
+        // The box framed.
+        let framed = match (&self.region, &isolate) {
+            (Some(_), _) => region(g, &self.region)?,
+            (None, Some((m, _))) => {
+                let mut b = Aabb::EMPTY;
+                let mut n = 0usize;
+                for_each_placed(g, m, |_, _, _, placed| {
+                    b = b.union(&placed.global);
+                    n += 1;
+                });
+                if b.is_empty() || !b.is_finite() {
+                    return Err("--isolate selects nothing that has a box".into());
+                }
+                eprintln!(
+                    "framed {n} instances isolated: {} .. {} mm",
+                    fmt_point(b.lo),
+                    fmt_point(b.hi)
+                );
+                b
+            }
+            (None, None) => match contents_box(g) {
+                Some(b) => b,
+                None => region(g, &None)?,
+            },
+        };
+        let mut cam = match (&self.eye, &self.target) {
+            (Some(e), Some(t)) => {
+                let (eye, target) = (vec3(e, "--eye")?, vec3(t, "--target")?);
+                let d = csgr::vec3::sub(target, eye);
+                let up = match &self.up {
+                    Some(u) => vec3(u, "--up")?,
+                    None if d[2].abs() > 0.99 * norm(d) => [0.0, 1.0, 0.0],
+                    None => [0.0, 0.0, 1.0],
+                };
+                // Far enough to cross the framed box from the eye.
+                let reach = norm(csgr::vec3::sub(framed.center(), eye))
+                    + norm(csgr::vec3::sub(framed.hi, framed.lo));
+                Camera {
+                    eye,
+                    target,
+                    up,
+                    fov_deg: self.fov,
+                    width,
+                    height,
+                    reach,
+                    cut: Cutaway::none(),
+                    ortho: None,
+                }
+            }
+            _ => {
+                let from = match &self.from {
+                    Some(f) => vec3(f, "--from")?,
+                    None => DEFAULT_FROM,
+                };
+                if norm(from) == 0.0 {
+                    return Err("--from: a zero direction".into());
+                }
+                Camera::fit(&framed, scale(from, -1.0), width, height)
+            }
+        };
+        cam.ortho = self.ortho;
+        let mut cut = Cutaway::none();
+        for c in &self.clip {
+            let v = numbers(c, 6, "--clip")?;
+            cut = cut.union(Cutaway::plane(Clip {
+                point: [v[0], v[1], v[2]],
+                normal: [v[3], v[4], v[5]],
+            }));
+        }
+        for w in &self.wedge {
+            let v = numbers(w, 8, "--wedge")?;
+            let axis = [v[3], v[4], v[5]];
+            let zero = if axis[0].abs() > 0.9 * norm(axis) {
+                [0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            cut = cut.union(Cutaway::wedge([v[0], v[1], v[2]], axis, zero, v[6], v[7]));
+        }
+        if let Some(b) = &self.keep_box {
+            cut = cut.union(Cutaway::keep_box(&parse_box(b, "--box")?));
+        }
+        for b in &self.remove_box {
+            cut = cut.union(Cutaway::remove_box(&parse_box(b, "--remove-box")?));
+        }
+        cam.cut = cut;
+        cam.check().map_err(|e| format!("camera: {e}"))?;
+
+        let drawn = |path: &[u32]| {
+            !hide.iter().any(|m| m.selects_path(g, path))
+                && isolate
+                    .as_ref()
+                    .is_none_or(|(_, inside)| inside.selects_path(g, path))
+        };
+        let problems_of = |path: &[u32]| {
+            isolate
+                .as_ref()
+                .is_none_or(|(_, inside)| inside.selects_path(g, path))
+        };
+        let mut vis = if self.show_air {
+            Visibility::all(g)
+        } else {
+            Visibility::solid(g)
+        };
+        vis.level = self.level;
+        if !hide.is_empty() || isolate.is_some() {
+            vis.instances = Some(&drawn);
+        }
+        if isolate.is_some() {
+            vis.problems_of = Some(&problems_of);
+        }
+        let t = Instant::now();
+        let hits = g.render(&cam, &vis)?;
+        let secs = t.elapsed().as_secs_f64();
+        let rays = width * height;
+        eprintln!(
+            "rendered {width}×{height} in {:.2} s ({:.2e} rays/s, {} threads)",
+            secs,
+            rays as f64 / secs,
+            rayon::current_num_threads()
+        );
+        let paint = Paint::new(g, self.colour.into());
+        let img = render_rgb(&paint, &hits, &cam);
+        write_png(&self.output, width, height, &img)?;
+        let problems = problem_pixels(&hits);
+        if problems > 0 {
+            eprintln!(
+                "{problems} pixels show problems (overlaps, unsupported solids, nesting too \
+                 deep): striped magenta; `csgr check` lists them"
+            );
+        }
+        eprintln!("wrote {}", self.output.display());
+        Ok(0)
+    }
+}

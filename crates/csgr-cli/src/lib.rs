@@ -12,6 +12,7 @@ mod common;
 mod info;
 mod json;
 mod locate;
+mod render;
 mod slice;
 
 use clap::{Parser, Subcommand};
@@ -48,6 +49,8 @@ enum Cmd {
     Trace(locate::TraceArgs),
     /// Image of a plane through the geometry (exact boundaries along rows).
     Slice(slice::SliceArgs),
+    /// 3D view: the first visible volume along each pixel's ray, shaded (CPU, exact).
+    Render(Box<render::RenderArgs>),
     /// Overlaps and protrusions, each logical volume once, exact along lines. Exits
     /// with 1 when it finds any.
     Check(check::CheckArgs),
@@ -103,7 +106,7 @@ impl Cmd {
             Cmd::Locate(a) => a.format,
             Cmd::Trace(a) => a.format,
             Cmd::Check(a) => a.format,
-            Cmd::Slice(_) => return false,
+            Cmd::Slice(_) | Cmd::Render(_) => return false,
         };
         f == Format::Json
     }
@@ -116,6 +119,7 @@ fn run(cmd: Cmd, open: &common::Open) -> Result<u8, String> {
         Cmd::Locate(a) => a.run(open),
         Cmd::Trace(a) => a.run(open),
         Cmd::Slice(a) => a.run(open),
+        Cmd::Render(a) => a.run(open),
         Cmd::Check(a) => a.run(open),
     }
 }

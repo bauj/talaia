@@ -408,6 +408,32 @@ impl Matcher {
         }
     }
 
+    /// Whether the rule selects the instance at `path` (placements from the world down;
+    /// empty for the world), its states built from the world down. For views, which
+    /// ask this of every segment a ray meets.
+    pub fn selects_path(&self, g: &Geometry, path: &[u32]) -> bool {
+        let n = self.slots.len();
+        let mut above = vec![false; n];
+        let mut cur = vec![false; n];
+        let world = Node {
+            depth: 0,
+            placement: None,
+            volume: g.world,
+        };
+        self.state(g, &world, None, &mut cur);
+        let mut node = world;
+        for (k, &p) in path.iter().enumerate() {
+            std::mem::swap(&mut above, &mut cur);
+            node = Node {
+                depth: k + 1,
+                placement: Some(p),
+                volume: g.placements[p as usize].volume,
+            };
+            self.state(g, &node, Some(&above), &mut cur);
+        }
+        self.selects(&node, &cur)
+    }
+
     /// Slots per node state.
     pub fn state_len(&self) -> usize {
         self.slots.len()

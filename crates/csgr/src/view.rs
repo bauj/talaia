@@ -11,6 +11,9 @@ use crate::reference::{Depth, Label, Status};
 use crate::trace::{Line, Tracing};
 use crate::vec3::{Vec3, add, cross, dot, norm, scale, sub};
 
+mod camera;
+pub use camera::{Camera, Clip, Cutaway, Kept};
+
 /// A coordinate axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Axis {
