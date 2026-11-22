@@ -7,7 +7,7 @@ use csgr::{Axis, Slice, describe};
 use csgr_render::colours::{self, Paint};
 use csgr_render::png::write_png;
 
-use crate::args::{Colour, OutlineBy};
+use crate::args::{Colour, LookArgs, OutlineBy};
 use crate::common::{csv_field, depth, load, region};
 
 #[derive(clap::Args)]
@@ -26,6 +26,8 @@ pub(crate) struct SliceArgs {
     /// What the colours show.
     #[arg(long, value_enum, default_value = "volume")]
     colour: Colour,
+    #[command(flatten)]
+    look: LookArgs,
     /// No lines along boundaries.
     #[arg(help_heading = "Outlines", long)]
     no_outline: bool,
@@ -59,6 +61,8 @@ impl SliceArgs {
         }
         let l = load(&self.input, open)?;
         let g = &l.geometry;
+        // Bad looks fail before any tracing.
+        let looks = self.look.looks(g)?;
         let s = Slice::axis(axis, at, &region(g, &self.region)?, self.px);
         let t = Instant::now();
         let tr = g.slice_to(&s, depth(self.level))?;
@@ -69,7 +73,7 @@ impl SliceArgs {
             s.ny,
             1e3 * t.elapsed().as_secs_f64()
         );
-        let paint = Paint::new(g, self.colour.into());
+        let paint = Paint::new(g, self.colour.into()).with_looks(&looks);
         let outline = (!self.no_outline).then_some(self.outline_by.into());
         let img = colours::slice_rgb(&paint, &s, &tr.labels, &ids, outline);
         write_png(&self.output, s.nx, s.ny, &img)?;

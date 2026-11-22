@@ -2100,9 +2100,26 @@ part comes first, the GPU port after it on top of the same answers.
 - **Images** (`csgr-render`, from llevant `colours` and `shading`): colours by volume,
   material, instance or depth, as slices; flat shading, each colour darkened by the
   angle between ray and normal (llevant `shade`); overlaps and unsupported solids as the
-  problem stripes. Realistic looks (llevant `materials` and `shading`: GGX, Lambert, key
-  and fill lights, sky, ACES) come after the material composition is flattened
-  (section 4), as a next step of this milestone.
+  problem stripes.
+- **Realistic looks** (built 2026-11-23, `--colour realistic`): llevant's `materials`
+  and `shading` ported as `csgr_render::looks` and `csgr_render::shading`, formulas and
+  constants unchanged (llevant `rendering.md` "Realistic images", decision 0007).
+  - Each material's flattened composition (section 4) is split into parts (water,
+    oxides as concrete or ceramic, polymer, carbon, metals) weighed by volume, and their
+    appearances (linear albedo, roughness, metalness, clarity) blended. Differences
+    from llevant: materials are keyed by name, not number, and have one density, which
+    picks whether water is free or bound. Under 0.02 g/cm³, or a NIST gas without a
+    density, is gas; an unknown composition is grey (`unknown`). csgr has no void.
+  - Shading: GGX and Lambert under a key and a fill light fixed to the view, a
+    sky-to-ground environment, ACES, sRGB; misses get the sky-to-ground background.
+    Slices show each look's albedo. Problems keep their stripes, shaded flat.
+  - `--look NAME=SPEC` (repeatable) and `--looks FILE` (`NAME SPEC` per line) override
+    a look; NAME is matched as written or without ROOT's `0x…` suffix, and naming a
+    material the geometry lacks is an error. `csgr materials` lists each material used:
+    density, volumes, look, colour, roughness, metalness, the parts it is read as and
+    its main elements (JSON with `--format json`).
+  - On ATLAS the ROOT and GDML forms give every material the same look (144 of 144).
+    Flat colourings are unchanged, byte for byte.
 - **`csgr render`** (section 7.3), llevant's arguments: `--eye` and `--target`, or
   `--from` (from the framed box's centre towards the eye; llevant's default
   −0.6, −0.7, 0.4), `--region`, `--size WxH`, `--fov`, `--ortho`, `--up`, `--clip`,

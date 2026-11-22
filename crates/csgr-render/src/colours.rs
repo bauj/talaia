@@ -10,6 +10,8 @@
 use csgr::reference::{Label, Status};
 use csgr::{Geometry, Slice};
 
+use crate::looks::{Appearance, Category, Looks};
+
 /// An 8-bit RGB colour.
 pub type Rgb = [u8; 3];
 
@@ -24,16 +26,25 @@ pub enum ColourBy {
     /// How deep the holding volume is (the world is 0), on a ramp from the world to the
     /// geometry's depth.
     Depth,
+    /// What its material is made of ([`crate::looks`]): the look's albedo in slices, lit
+    /// physically in 3D views ([`crate::shading`]).
+    Realistic,
 }
 
 impl ColourBy {
-    pub const ALL: [ColourBy; 3] = [ColourBy::Volume, ColourBy::Material, ColourBy::Depth];
+    pub const ALL: [ColourBy; 4] = [
+        ColourBy::Volume,
+        ColourBy::Material,
+        ColourBy::Depth,
+        ColourBy::Realistic,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             ColourBy::Volume => "volume",
             ColourBy::Material => "material",
             ColourBy::Depth => "depth",
+            ColourBy::Realistic => "realistic",
         }
     }
 }
@@ -132,6 +143,9 @@ pub struct Paint<'a> {
     pub by: ColourBy,
     /// The geometry's depth, the top of the depth ramp.
     depth: usize,
+    /// The materials' looks, for [`ColourBy::Realistic`] ([`Paint::with_looks`]); without
+    /// them every material looks unknown.
+    pub looks: Option<&'a Looks>,
 }
 
 impl<'a> Paint<'a> {
@@ -145,6 +159,23 @@ impl<'a> Paint<'a> {
             geometry,
             by,
             depth,
+            looks: None,
+        }
+    }
+
+    /// The same paint, with the looks realistic colours take.
+    pub fn with_looks(self, looks: &'a Looks) -> Paint<'a> {
+        Paint {
+            looks: Some(looks),
+            ..self
+        }
+    }
+
+    /// The look of material `m` in realistic colours.
+    pub fn look(&self, m: u32) -> Appearance {
+        match self.looks {
+            Some(l) => *l.material(m),
+            None => Category::Unknown.appearance(),
         }
     }
 
@@ -165,6 +196,10 @@ impl<'a> Paint<'a> {
                         None => PROBLEM,
                     },
                     ColourBy::Depth => ramp(l.path.len() as f64 / self.depth.max(1) as f64),
+                    ColourBy::Realistic => match g.material_of(l) {
+                        Some(m) => self.look(m).srgb(),
+                        None => PROBLEM,
+                    },
                 }
             }
             Status::OnSurface => ON_SURFACE,

@@ -14,7 +14,7 @@ use csgr_scene::Rule;
 use csgr_scene::bounds::{for_each_placed, union_box};
 use csgr_scene::rule::Matcher;
 
-use crate::args::Colour;
+use crate::args::{Colour, LookArgs};
 use crate::common::{fmt_point, load, numbers, region, vec3};
 
 /// `render --from` when it is not given (llevant's).
@@ -89,6 +89,8 @@ pub(crate) struct RenderArgs {
     /// What the colours show.
     #[arg(long, value_enum, default_value = "volume")]
     colour: Colour,
+    #[command(flatten)]
+    look: LookArgs,
     /// The PNG image to write.
     #[arg(short, long)]
     output: PathBuf,
@@ -139,6 +141,8 @@ impl RenderArgs {
         let (width, height) = parse_size(&self.size)?;
         let l = load(&self.input, open)?;
         let g = &l.geometry;
+        // Bad looks fail before any tracing.
+        let looks = self.look.looks(g)?;
         let hide: Vec<Matcher> = self
             .hide
             .iter()
@@ -280,7 +284,7 @@ impl RenderArgs {
             rays as f64 / secs,
             rayon::current_num_threads()
         );
-        let paint = Paint::new(g, self.colour.into());
+        let paint = Paint::new(g, self.colour.into()).with_looks(&looks);
         let img = render_rgb(&paint, &hits, &cam);
         write_png(&self.output, width, height, &img)?;
         let problems = problem_pixels(&hits);

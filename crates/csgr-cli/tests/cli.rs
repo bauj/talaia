@@ -522,3 +522,77 @@ fn check_finds_the_zoo_protrusion_and_passes_clean_geometries() {
     let o = csgr(&["check", &zoo, "--h", "0"]);
     assert_eq!(o.status.code(), Some(2));
 }
+
+/// `materials` lists each material's look and why; `--look` changes one by name; a
+/// realistic render writes its image; a look for a material the geometry lacks is an
+/// error before any tracing.
+#[test]
+fn materials_and_realistic_renders() {
+    let o = csgr(&["materials", &root(), "--format", "json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = json(&o);
+    let list = v["materials"].as_array().unwrap();
+    let al = list.iter().find(|m| m["name"] == "Al").unwrap();
+    assert_eq!(al["category"], "light-metal");
+    assert_eq!(al["elements"][0]["symbol"], "Al");
+    assert_eq!(al["spec"], false);
+    let vacuum = list.iter().find(|m| m["name"] == "Vacuum").unwrap();
+    assert_eq!(vacuum["category"], "gas");
+    let o = csgr(&[
+        "materials",
+        &root(),
+        "--format",
+        "json",
+        "--look",
+        "Al=copper roughness=0.2",
+    ]);
+    let v = json(&o);
+    let al = v["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "Al")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (al["category"].as_str(), al["spec"].as_bool()),
+        (Some("copper"), Some(true))
+    );
+    assert!((al["roughness"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+
+    let out = scratch("rootgeom-realistic.png");
+    let o = csgr(&[
+        "render",
+        &root(),
+        "--colour",
+        "realistic",
+        "--size",
+        "64x48",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(&std::fs::read(&out).unwrap()[1..4], b"PNG");
+    let o = csgr(&[
+        "render",
+        &root(),
+        "--colour",
+        "realistic",
+        "--look",
+        "Gold=copper",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Gold"));
+}

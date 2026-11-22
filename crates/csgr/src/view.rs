@@ -329,7 +329,7 @@ impl Geometry {
 }
 
 /// `name` without a ROOT `0x…` suffix.
-fn short_name(name: &str) -> &str {
+pub fn short_name(name: &str) -> &str {
     match name.rfind("0x") {
         Some(i) if i + 2 < name.len() && name[i + 2..].chars().all(|c| c.is_ascii_hexdigit()) => {
             &name[..i]

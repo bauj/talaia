@@ -12,6 +12,7 @@ mod common;
 mod info;
 mod json;
 mod locate;
+mod materials;
 mod render;
 mod slice;
 
@@ -51,6 +52,9 @@ enum Cmd {
     Slice(slice::SliceArgs),
     /// 3D view: the first visible volume along each pixel's ray, shaded (CPU, exact).
     Render(Box<render::RenderArgs>),
+    /// What each material looks like in realistic colours, and why: its composition and
+    /// the parts it is read as.
+    Materials(materials::MaterialsArgs),
     /// Overlaps and protrusions, each logical volume once, exact along lines. Exits
     /// with 1 when it finds any.
     Check(check::CheckArgs),
@@ -106,6 +110,7 @@ impl Cmd {
             Cmd::Locate(a) => a.format,
             Cmd::Trace(a) => a.format,
             Cmd::Check(a) => a.format,
+            Cmd::Materials(a) => a.format,
             Cmd::Slice(_) | Cmd::Render(_) => return false,
         };
         f == Format::Json
@@ -121,5 +126,6 @@ fn run(cmd: Cmd, open: &common::Open) -> Result<u8, String> {
         Cmd::Slice(a) => a.run(open),
         Cmd::Render(a) => a.run(open),
         Cmd::Check(a) => a.run(open),
+        Cmd::Materials(a) => a.run(open),
     }
 }
