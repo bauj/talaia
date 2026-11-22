@@ -268,7 +268,19 @@ pub(crate) struct Tracer<'g> {
     path: Vec<u32>,
     keys: Vec<u32>,
     chains: Vec<&'g [u32]>,
+    /// With it, tracing stops after the first segment whose encoded label it holds for
+    /// (first hits): the segments before it and that one are those of a whole trace.
+    pub(crate) stop: Option<&'g StopAt<'g>>,
+    /// Whether `stop` is heeded: not inside the parts of a MANY stretch, where the
+    /// deepest part decides.
+    stopping: bool,
+    /// Whether `stop` held for a segment of the current line.
+    pub(crate) stopped: bool,
+    stop_scratch: Vec<u32>,
 }
+
+/// A test on encoded labels, with a scratch buffer.
+pub(crate) type StopAt<'a> = dyn Fn(&[u32], &mut Vec<u32>) -> bool + Sync + 'a;
 
 #[inline]
 fn mid(a: f64, b: f64) -> f64 {
@@ -285,6 +297,10 @@ impl<'g> Tracer<'g> {
             path: Vec::new(),
             keys: Vec::new(),
             chains: Vec::new(),
+            stop: None,
+            stopping: true,
+            stopped: false,
+            stop_scratch: Vec::new(),
         }
     }
 
@@ -292,6 +308,8 @@ impl<'g> Tracer<'g> {
     pub(crate) fn line(&mut self, l: &Line, out: &mut Vec<Seg>) {
         self.keys.clear();
         self.path.clear();
+        self.stopped = false;
+        self.stopping = true;
         out.clear();
         let g = self.g;
         let fr = Frame {
@@ -362,6 +380,9 @@ impl<'g> Tracer<'g> {
         }
         self.bufs[0] = b;
         for (t0, t1, s0, s1, kind) in pieces {
+            if self.stopped {
+                break;
+            }
             match kind {
                 Some(RunKind::Inside) => self.volume(g.world, fr, t0, t1, s0, s1, 0, true, out),
                 Some(RunKind::Surface) => self.emit(out, t0, t1, s0, s1, Status::OnSurface, false),
@@ -413,6 +434,9 @@ impl<'g> Tracer<'g> {
         let cands = mem::take(&mut b.cands);
         self.bufs[depth] = b;
         for p in &pieces {
+            if self.stopped {
+                break;
+            }
             let set = &sets[p.set.0..p.set.1];
             let chain = |ci: u32| lvl.chain(&lvl.entries[cands[ci as usize].entry as usize]);
             match p.what {
@@ -423,6 +447,7 @@ impl<'g> Tracer<'g> {
                 What::Many => {
                     // Full depth, so the deepest full path wins; cut after.
                     let cut = mem::replace(&mut self.cut, usize::MAX);
+                    let stopping = mem::replace(&mut self.stopping, false);
                     let mut parts: Vec<Vec<Seg>> = Vec::with_capacity(set.len());
                     for &ci in set {
                         let mut part = Vec::new();
@@ -430,6 +455,7 @@ impl<'g> Tracer<'g> {
                         parts.push(part);
                     }
                     self.cut = cut;
+                    self.stopping = stopping;
                     self.deepest(&parts, out);
                 }
                 What::Mother if bounded => {
@@ -523,6 +549,9 @@ impl<'g> Tracer<'g> {
                 key = cut;
             }
             self.push(out, x, y, sx, sy, &key);
+            if self.stopped {
+                break;
+            }
         }
     }
 
@@ -575,6 +604,12 @@ impl<'g> Tracer<'g> {
             prev.s1 = s1;
             self.keys.truncate(start);
             return;
+        }
+        if self.stopping
+            && let Some(stop) = self.stop
+            && stop(&self.keys[start..], &mut self.stop_scratch)
+        {
+            self.stopped = true;
         }
         out.push(Seg {
             t0,

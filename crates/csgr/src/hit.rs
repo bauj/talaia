@@ -1,9 +1,10 @@
 //! First hits: where each ray first meets something visible, for 3D views (design.md,
 //! section 7, and section 12, milestone 5). After llevant's `hit.rs`.
 //!
-//! A ray is traced in windows of doubling length from its start, each with
+//! A ray is traced in windows of doubling length, each with
 //! [`Geometry::trace_to`]'s tracer at the visibility's level, until a window holds a
-//! visible segment: the hit is where that segment starts. Each window is traced whole,
+//! visible segment: the hit is where that segment starts. A window's trace stops after
+//! its first visible segment (inside a MANY stretch, once the deepest part is chosen),
 //! so the hit is the first visible segment `trace` gives (up to the tolerance where a
 //! crossing falls next to a window's end, which windows overlapping by
 //! [`WINDOW_OVERLAP`] keep away from the hit). The windows start where the ray enters
@@ -19,7 +20,7 @@ use crate::geometry::{Geometry, Material, VolumeKind};
 use crate::locate::{STATUSES, decode};
 use crate::reference::{Depth, Label, MAX_DEPTH, Status, path_transform};
 use crate::surface::Side;
-use crate::trace::{Line, NO_SURFACE, Tracer, check_lines, chunk_len};
+use crate::trace::{Line, NO_SURFACE, StopAt, Tracer, check_lines, chunk_len};
 use crate::vec3::{Vec3, dot, norm, scale};
 use crate::view::Camera;
 
@@ -266,10 +267,16 @@ impl Geometry {
         vis.check(self)?;
         check_lines(rays)?;
         let depth = vis.depth();
+        let stop_at = |key: &[u32], scratch: &mut Vec<u32>| vis.shows(self, key, scratch);
+        let stop: &StopAt<'_> = &stop_at;
         let parts: Vec<Vec<Option<Found>>> = rays
             .par_chunks(chunk_len(rays.len()))
             .map_init(
-                || (Tracer::new(self, false, depth), Vec::new(), Vec::new()),
+                || {
+                    let mut tr = Tracer::new(self, false, depth);
+                    tr.stop = Some(stop);
+                    (tr, Vec::new(), Vec::new())
+                },
                 |(tr, segs, scratch), chunk| {
                     chunk
                         .iter()
