@@ -797,7 +797,8 @@ Fast path versus brute force (llevant's contract, kept):
       the report: on ATLAS, measuring every seed cost 52 s (7.6 M distance calls, 92 % on
       seeds already reported), measuring only where it decides 0.55 M calls, about 4 s.
       Seeds no finer line meets are reported as `edges-alone` (reach measured, depth and
-      volume not). A problem is reported when its depth **or** its reach is at least the
+      volume not) when their reach is above 0; a seed reaching nowhere (a boolean seam)
+      stays unmet. A problem is reported when its depth **or** its reach is at least the
       threshold, and pass-1 pairs measured below the threshold both ways also go through
       passes 2–3, their results merged (the deeper measure, the larger reach). Two false
       seeds found on the way are fixed for the default too: the mother's segments are

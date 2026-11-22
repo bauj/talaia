@@ -542,8 +542,14 @@ impl Geometry {
             (lens, acc, s) = trace(&bx, h, tr, buf, &mut lines);
         }
         if acc.segments == 0 {
-            if opts.edge_reach {
-                let (reach, point) = self.edge_reach(job, sd);
+            // A seed whose stretches reach nowhere (a boolean seam: no inside of its own
+            // solid next to them) stays unmet.
+            let (reach, point) = if opts.edge_reach {
+                self.edge_reach(job, sd)
+            } else {
+                (0.0, sd.point)
+            };
+            if reach > 0.0 {
                 let p = Problem {
                     reach,
                     edge_reach: reach,
@@ -720,4 +726,3 @@ impl Geometry {
         check.seconds[2] = t3.elapsed().as_secs_f64();
     }
 }
-

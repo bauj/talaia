@@ -704,9 +704,22 @@ fn edge_reach_only_adds() {
         let g = testkit::scene(seed);
         let o = opts(2.0);
         let plain = g.check(None, &o).unwrap();
-        let er = g.check(None, &CheckOptions { edge_reach: true, ..o.clone() }).unwrap();
+        let er = g
+            .check(
+                None,
+                &CheckOptions {
+                    edge_reach: true,
+                    ..o.clone()
+                },
+            )
+            .unwrap();
         let all = |c: &Check| -> Vec<Problem> {
-            c.problems.iter().chain(&c.many).chain(&c.below).cloned().collect()
+            c.problems
+                .iter()
+                .chain(&c.many)
+                .chain(&c.below)
+                .cloned()
+                .collect()
         };
         let (a, b) = (all(&plain), all(&er));
         for p in &a {
@@ -714,7 +727,10 @@ fn edge_reach_only_adds() {
                 .iter()
                 .find(|q| q.volume == p.volume && q.kind == p.kind)
                 .unwrap_or_else(|| panic!("seed {seed}: {:?} lost", p.kind));
-            assert!(q.depth >= p.depth && q.reach >= p.reach, "seed {seed}: {p:?} {q:?}");
+            assert!(
+                q.depth >= p.depth && q.reach >= p.reach,
+                "seed {seed}: {p:?} {q:?}"
+            );
         }
         assert_eq!(b.len(), a.len() + plain.unmet.len(), "seed {seed}");
         assert!(er.unmet.is_empty());
@@ -759,13 +775,93 @@ fn a_wedge_pass_1_meets_thinly_is_measured_by_the_edges() {
         let Some(p) = p.filter(|p| p.found_by == Pass::Lines) else {
             continue; // pass 1 did not meet it thinly with this seed
         };
-        assert!(plain.problems.is_empty() && p.reach < max * 0.9, "seed {seed}: {p:?}");
-        let er = g.check(None, &CheckOptions { edge_reach: true, ..o }).unwrap();
+        assert!(
+            plain.problems.is_empty() && p.reach < max * 0.9,
+            "seed {seed}: {p:?}"
+        );
+        let er = g
+            .check(
+                None,
+                &CheckOptions {
+                    edge_reach: true,
+                    ..o
+                },
+            )
+            .unwrap();
         assert_eq!(er.problems.len(), 1, "seed {seed}: {:?}", er.below);
         let q = &er.problems[0];
         assert_eq!(q.kind, kind);
-        assert!((q.reach - max).abs() < 0.02 * max, "seed {seed}: reach {} vs {max}", q.reach);
+        assert!(
+            (q.reach - max).abs() < 0.02 * max,
+            "seed {seed}: reach {} vs {max}",
+            q.reach
+        );
         return;
     }
     panic!("pass 1 met the wedge thinly with none of the seeds");
+}
+
+/// A boolean seam: a box minus a tube whose side runs along the box's edge at x = y = 10
+/// (the hole takes the box's quarter there), and a small cube around that edge. The edge
+/// is kept, on the boundary of the difference, and runs inside the cube, but the
+/// difference has no inside next to it: nothing within √2·5 mm of it, so the cube
+/// overlaps nothing. A seed met by no finer line, never a problem, with or without `edge_reach`.
+#[test]
+fn a_boolean_seam_inside_another_solid_is_no_problem() {
+    let mut b = Builder::new();
+    b.add_material("m");
+    let bx = cube(&mut b, "c10", 10.0, 10.0, 10.0);
+    let r = 5.0;
+    let c = 10.0 - r * std::f64::consts::FRAC_1_SQRT_2;
+    let hole = b.add_solid(
+        "hole",
+        &Solid::Tube {
+            rmin: 0.0,
+            rmax: r,
+            dz: 20.0,
+            phi: Phi::FULL,
+        },
+    );
+    let cut = b.add_solid(
+        "cut",
+        &Solid::Boolean {
+            op: crate::solid::BoolOp::Subtraction,
+            a: bx,
+            b: hole,
+            ta: Affine::IDENTITY,
+            tb: Affine::translation([-c, -c, 0.0]),
+        },
+    );
+    let cv = vol(&mut b, "cut", Some(cut), vec![]);
+    let small = cube(&mut b, "c2", 2.0, 2.0, 2.0);
+    let sv = vol(&mut b, "small", Some(small), vec![]);
+    let g = world_of(
+        &mut b,
+        vec![at(cv, [0.0; 3], false), at(sv, [10.0, 10.0, 0.0], false)],
+    );
+    // The scene is as described: the seam point is on the difference's boundary with
+    // only outside around it, and inside the small cube.
+    let p = [10.0, 10.0, 0.0];
+    assert_eq!(g.contains(cut, p), Contains::Surface);
+    assert_eq!(g.contains(cut, [9.0, 9.0, 0.0]), Contains::Outside);
+    assert_eq!(g.contains(cut, [9.0, 2.0, 0.0]), Contains::Inside);
+    for edge_reach in [false, true] {
+        let o = CheckOptions {
+            edge_reach,
+            min_depth: 0.0,
+            ..opts(30.0)
+        };
+        let r = g.check(None, &o).unwrap();
+        assert!(
+            r.seeds > 0,
+            "edge_reach {edge_reach}: the seam seeds nothing"
+        );
+        assert_eq!(r.unmet.len(), 1, "edge_reach {edge_reach}");
+        assert!(
+            r.problems.is_empty() && r.below.is_empty(),
+            "edge_reach {edge_reach}: {:?} {:?}",
+            r.problems,
+            r.below
+        );
+    }
 }
