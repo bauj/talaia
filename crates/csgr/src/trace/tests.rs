@@ -519,3 +519,52 @@ fn touching_daughters_leave_no_slivers() {
         }
     }
 }
+
+/// A trace that stops at the first segment a rule holds for gives the whole trace's
+/// segments up to that one, exactly (that one may end sooner: nothing after it is
+/// merged in).
+#[test]
+fn a_stopped_trace_is_the_start_of_the_whole_trace() {
+    let mut stopped = 0;
+    for seed in 0..40 {
+        let g = scene(seed);
+        let ls = lines(&g, seed, 300);
+        for salt in 0..3u32 {
+            // A rule on labels: holds for about a third of them.
+            let rule = move |key: &[u32], _: &mut Vec<u32>| {
+                let h = key.iter().fold(salt.wrapping_add(17), |h, &k| {
+                    h.wrapping_mul(31).wrapping_add(k)
+                });
+                h.wrapping_mul(0x9e37_79b9) >> 29 < 3
+            };
+            let stop: &StopAt<'_> = &rule;
+            let mut whole = Tracer::new(&g, false, Depth::All);
+            let mut part = Tracer::new(&g, false, Depth::All);
+            part.stop = Some(stop);
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for (i, l) in ls.iter().enumerate() {
+                whole.line(l, &mut a);
+                part.line(l, &mut b);
+                let key = |tr: &Tracer<'_>, s: &Seg| tr.keys()[s.key.0..s.key.1].to_vec();
+                let first = a
+                    .iter()
+                    .position(|s| rule(&key(&whole, s), &mut Vec::new()));
+                let n = first.map_or(a.len(), |k| k + 1);
+                let ctx = || format!("seed {seed} salt {salt} line {i} {l:?}");
+                assert_eq!(b.len(), n, "{}", ctx());
+                assert_eq!(part.stopped, first.is_some(), "{}", ctx());
+                for (k, (x, y)) in a.iter().zip(&b).enumerate() {
+                    assert_eq!(key(&whole, x), key(&part, y), "{} segment {k}", ctx());
+                    assert_eq!((x.t0, x.s0), (y.t0, y.s0), "{} segment {k}", ctx());
+                    if k + 1 < n {
+                        assert_eq!((x.t1, x.s1), (y.t1, y.s1), "{} segment {k}", ctx());
+                    } else {
+                        assert!(y.t1 <= x.t1, "{} segment {k}", ctx());
+                    }
+                }
+                stopped += first.is_some() as usize;
+            }
+        }
+    }
+    assert!(stopped > 10_000, "{stopped} stopped");
+}
