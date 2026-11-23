@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use serde_json::{Value, json};
 use talaia::Aabb;
 use talaia_scene::Rule;
 use talaia_scene::bounds::{for_each_placed, union_box};
-use serde_json::{Value, json};
 
 use crate::args::Format;
 use crate::common::{Open, csv_field, load};

@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-use talaia::geometry::VolumeKind;
 use serde_json::json;
+use talaia::geometry::VolumeKind;
 
 use crate::args::{Format, LookArgs};
 use crate::common::load;

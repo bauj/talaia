@@ -2,9 +2,9 @@
 //! 7.3). Each has one builder here, so the commands cannot drift apart. Lengths are in
 //! mm; a missing value is `null`, never `""`.
 
+use serde_json::{Value, json};
 use talaia::reference::Label;
 use talaia::{Aabb, Geometry, describe};
-use serde_json::{Value, json};
 
 /// A placement as `{"placement", "copy", "volume"}`.
 fn step(g: &Geometry, p: u32) -> Value {

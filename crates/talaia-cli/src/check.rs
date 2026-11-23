@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use serde_json::{Value, json};
 use talaia::check::{CheckOptions, Pass, Problem, ProblemKind, REPORT_DEPTH};
 use talaia::{Geometry, Vec3};
 use talaia_scene::Rule;
 use talaia_scene::bounds::for_each_instance;
-use serde_json::{Value, json};
 
 use crate::args::Format;
 use crate::common::{Open, csv_field, load};

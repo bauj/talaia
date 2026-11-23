@@ -1179,9 +1179,11 @@ dependencies = [
  "serde_json",
  "talaia",
  "talaia-gdml",
+ "talaia-gpu",
  "talaia-render",
  "talaia-root",
  "talaia-scene",
+ "wgpu",
 ]
 
 [[package]]

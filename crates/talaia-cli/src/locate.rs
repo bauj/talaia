@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use talaia::{Depth, Geometry, Line, describe};
 use serde_json::{Value, json};
+use talaia::{Depth, Geometry, Line, describe};
 
 use crate::args::Format;
 use crate::common::{csv_field, depth, load, read_rows, vec3};

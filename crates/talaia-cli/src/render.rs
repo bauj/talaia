@@ -1,5 +1,7 @@
 //! `render`: a 3D view, the first visible volume along each pixel's ray, shaded flat
-//! (design.md, section 12, milestone 5). On the CPU, exact; after llevant's `render`.
+//! (design.md, section 12, milestone 5). On the CPU, exact, by default; with
+//! `--backend gpu` (or `auto`) on the GPU, fast and approximate (section 7.2). After
+//! llevant's `render`.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -89,11 +91,81 @@ pub(crate) struct RenderArgs {
     /// What the colours show.
     #[arg(long, value_enum, default_value = "volume")]
     colour: Colour,
+    /// Where to trace: on the CPU, exact (the default); on the GPU, fast and
+    /// approximate (f32; overlaps not detected, the first placement drawn); auto: the
+    /// GPU on a hardware adapter, else the CPU (design.md, section 7.2).
+    #[arg(long, value_enum, default_value = "cpu")]
+    backend: Backend,
     #[command(flatten)]
     look: LookArgs,
     /// The PNG image to write.
     #[arg(short, long)]
     output: PathBuf,
+}
+
+/// Where `render` traces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Backend {
+    Cpu,
+    Gpu,
+    Auto,
+}
+
+/// The view's first hits on the GPU: `Ok(None)` when `auto` should trace on the CPU
+/// instead (said why on stderr), an error when `--backend gpu` cannot.
+fn gpu_hits(
+    g: &Geometry,
+    cam: &Camera,
+    vis: &Visibility<'_>,
+    backend: Backend,
+) -> Result<Option<talaia::Hits>, String> {
+    let auto = backend == Backend::Auto;
+    let fallback = |why: String| -> Result<Option<talaia::Hits>, String> {
+        if auto {
+            eprintln!("tracing on the CPU: {why}");
+            Ok(None)
+        } else {
+            Err(format!("--backend gpu: {why}"))
+        }
+    };
+    let gpu = match talaia_gpu::Gpu::new() {
+        Ok(gpu) => gpu,
+        Err(e) => return fallback(e.to_string()),
+    };
+    if auto && gpu.info.device_type == wgpu::DeviceType::Cpu {
+        return fallback(format!("{} is a software adapter", gpu.info.name));
+    }
+    let e = g.export();
+    let gvis = match talaia_gpu::GpuVisibility::new(g, &e, vis) {
+        Ok(v) => v,
+        Err(talaia_gpu::Unsupported(why)) => return fallback(why),
+    };
+    let t = Instant::now();
+    let gg = match talaia_gpu::GpuGeometry::new(&gpu, &e) {
+        Ok(gg) => gg,
+        Err(err) => return fallback(err.to_string()),
+    };
+    let upload = t.elapsed().as_secs_f64();
+    gg.set_visibility(&gpu, &e, &gvis)
+        .map_err(|e| e.to_string())?;
+    let frame = match gg.render(&gpu, cam) {
+        Ok(f) => f,
+        Err(err) => return fallback(err.to_string()),
+    };
+    let gave_up = frame
+        .hits
+        .iter()
+        .filter(|h| h.status == talaia_gpu::Status::Steps)
+        .count();
+    eprintln!(
+        "traced on the GPU, {} ({:?}): upload and shader {:.2} s (the driver caches the \
+         shader after its first compile), frame {:.3} s",
+        gpu.info.name, gpu.info.backend, upload, frame.gpu_seconds
+    );
+    if gave_up > 0 {
+        eprintln!("{gave_up} rays gave up (too many steps): drawn as problems");
+    }
+    Ok(Some(gg.to_hits(&frame.hits)))
 }
 
 fn parse_rule(text: &str, what: &str, g: &Geometry) -> Result<Matcher, String> {
@@ -275,15 +347,32 @@ impl RenderArgs {
             vis.problems_of = Some(&problems_of);
         }
         let t = Instant::now();
-        let hits = g.render(&cam, &vis)?;
-        let secs = t.elapsed().as_secs_f64();
-        let rays = width * height;
-        eprintln!(
-            "rendered {width}×{height} in {:.2} s ({:.2e} rays/s, {} threads)",
-            secs,
-            rays as f64 / secs,
-            rayon::current_num_threads()
-        );
+        let on_gpu = match self.backend {
+            Backend::Cpu => None,
+            b => gpu_hits(g, &cam, &vis, b)?,
+        };
+        let hits = match on_gpu {
+            Some(h) => {
+                eprintln!(
+                    "rendered {width}×{height} in {:.2} s on the GPU",
+                    t.elapsed().as_secs_f64()
+                );
+                h
+            }
+            None => {
+                let t = Instant::now();
+                let hits = g.render(&cam, &vis)?;
+                let secs = t.elapsed().as_secs_f64();
+                let rays = width * height;
+                eprintln!(
+                    "rendered {width}×{height} in {:.2} s ({:.2e} rays/s, {} threads)",
+                    secs,
+                    rays as f64 / secs,
+                    rayon::current_num_threads()
+                );
+                hits
+            }
+        };
         let paint = Paint::new(g, self.colour.into()).with_looks(&looks);
         let img = render_rgb(&paint, &hits, &cam);
         write_png(&self.output, width, height, &img)?;
