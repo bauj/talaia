@@ -222,3 +222,25 @@ fn silicon_is_its_own_look_but_alloys_aluminium() {
     assert_eq!(alloy.parts.len(), 1, "{alloy}");
     assert_eq!("silicon".parse::<Category>(), Ok(Category::Silicon));
 }
+
+#[test]
+fn dense_noble_elements_are_liquid_not_gas() {
+    // Liquid argon, as ATLAS's calorimeter holds it (a difference from llevant, whose
+    // noble elements are always gas).
+    let lar = analyse(&[(18, 1.0)], Some(1.4));
+    assert_eq!(lar.main(), Category::Liquid, "{lar}");
+    assert!(Category::Liquid.appearance().clarity > 0.0);
+    // Without a density nothing says it is liquid.
+    assert_eq!(analyse(&[(18, 1.0)], None).main(), Category::Gas);
+    // Argon in a tungsten mixture (a forward calorimeter: rods in liquid-argon gaps): 1%
+    // of the mass is a tenth of the volume, no longer most of it as gas.
+    let fcal = analyse(
+        &[(74, 0.89), (29, 0.08), (28, 0.02), (18, 0.01)],
+        Some(15.37),
+    );
+    assert_eq!(fcal.main(), Category::Tungsten, "{fcal}");
+    let share = |c| fcal.parts.iter().find(|p| p.0 == c).map_or(0.0, |p| p.1);
+    assert!(share(Category::Liquid) < 0.15, "{fcal}");
+    assert_eq!(share(Category::Gas), 0.0, "{fcal}");
+    assert_eq!("liquid".parse::<Category>(), Ok(Category::Liquid));
+}

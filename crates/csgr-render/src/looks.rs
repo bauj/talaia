@@ -17,6 +17,8 @@
 //!    Ag, Au), tungsten (W, Ta, Mo, Hf, Re), lead (Pb, Bi, Tl, Hg) or light metal (Al,
 //!    Mg, Ti, Zr, Be, Li).
 //! 5. A material lighter than 0.02 g/cm³, or a NIST gas named without a density, is gas.
+//!    Noble elements in a heavier material are liquid (liquid argon in calorimeters),
+//!    where llevant makes them gas whatever the density.
 //!
 //! Mixtures are not forced into one category: the parts are weighed by volume (mass over
 //! a nominal density) and their appearances blended, water and gas counting less (they
@@ -40,6 +42,10 @@ pub enum Category {
     /// Lighter than 0.02 g/cm³, or a NIST gas.
     Gas,
     Water,
+    /// Noble elements in a material at least as heavy as [`GAS_LOOK_DENSITY`]: liquid
+    /// argon, xenon, krypton (calorimeters). llevant has none: its noble elements are
+    /// always gas.
+    Liquid,
     /// Hydrocarbons: polyethylene, resins, scintillators, kapton.
     Polymer,
     /// Oxides with calcium.
@@ -65,9 +71,10 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 13] = [
+    pub const ALL: [Category; 14] = [
         Category::Gas,
         Category::Water,
+        Category::Liquid,
         Category::Polymer,
         Category::Concrete,
         Category::Ceramic,
@@ -85,6 +92,7 @@ impl Category {
         match self {
             Category::Gas => "gas",
             Category::Water => "water",
+            Category::Liquid => "liquid",
             Category::Polymer => "polymer",
             Category::Concrete => "concrete",
             Category::Ceramic => "ceramic",
@@ -105,6 +113,8 @@ impl Category {
             // Air, argon: little mass, and they count little.
             Category::Gas => 0.1,
             Category::Water => 1.0,
+            // Liquid argon; xenon is twice as heavy.
+            Category::Liquid => 1.4,
             Category::Polymer => 1.1,
             Category::Concrete => 2.3,
             Category::Ceramic => 2.5,
@@ -132,7 +142,7 @@ impl Category {
     /// How much a part shows in a blend, per unit volume: water and gas are clear.
     fn visual_weight(self) -> f64 {
         match self {
-            Category::Water => 0.3,
+            Category::Water | Category::Liquid => 0.3,
             Category::Gas => 0.05,
             _ => 1.0,
         }
@@ -145,6 +155,8 @@ impl Category {
             Category::Gas => ([0.80, 0.86, 0.92], 1.0, 0.0),
             // Water: the colour of the light it scatters back.
             Category::Water => ([0.012, 0.11, 0.17], 0.05, 0.0),
+            // A colourless clear liquid: a dark depth under a glossy surface.
+            Category::Liquid => ([0.05, 0.05, 0.055], 0.05, 0.0),
             Category::Polymer => ([0.74, 0.74, 0.66], 0.45, 0.0),
             Category::Concrete => ([0.36, 0.35, 0.32], 0.9, 0.0),
             Category::Ceramic => ([0.72, 0.70, 0.65], 0.55, 0.0),
@@ -164,7 +176,11 @@ impl Category {
             roughness,
             metalness,
             // Water half clear: half the glossy depth, half an opaque surface.
-            clarity: if self == Category::Water { 0.5 } else { 0.0 },
+            clarity: if matches!(self, Category::Water | Category::Liquid) {
+                0.5
+            } else {
+                0.0
+            },
             category: self,
         }
     }
@@ -426,7 +442,9 @@ pub fn analyse(elements: &[(u32, f64)], density: Option<f64>) -> Mix {
     for x in w.iter_mut() {
         *x /= total;
     }
-    let free = split(&w);
+    // Noble elements are liquid in a material heavy enough not to be gas.
+    let liquid = density.is_some_and(|d| d >= GAS_LOOK_DENSITY);
+    let free = split(&w, liquid);
     let s = match bound(&free) {
         None => free,
         Some((b, true)) => b,
@@ -485,7 +503,7 @@ fn bound(free: &Split) -> Option<(Split, bool)> {
 
 /// Split element mass fractions `w` into categories, hydrogen and oxygen in the ratio of
 /// water as free water.
-fn split(w: &[f64; Z_MAX + 1]) -> Split {
+fn split(w: &[f64; Z_MAX + 1], liquid: bool) -> Split {
     let mut w = *w;
     let calcium = w[20] > 0.0;
     // Hydrocarbons are told from graphite and carbides by the hydrogen before water
@@ -552,6 +570,11 @@ fn split(w: &[f64; Z_MAX + 1]) -> Split {
         if m > 0.0
             && let Some(c) = metal_category(z)
         {
+            let c = if liquid && c == Category::Gas {
+                Category::Liquid
+            } else {
+                c
+            };
             *rest.entry(c).or_insert(0.0) += m;
         }
     }
@@ -559,8 +582,12 @@ fn split(w: &[f64; Z_MAX + 1]) -> Split {
         .iter()
         .filter_map(|c| rest.get(c))
         .sum::<f64>();
-    let is_metal =
-        |c: &Category| !matches!(c, Category::Carbon | Category::Silicon | Category::Gas);
+    let is_metal = |c: &Category| {
+        !matches!(
+            c,
+            Category::Carbon | Category::Silicon | Category::Gas | Category::Liquid
+        )
+    };
     let main_metal = rest
         .iter()
         .filter(|(c, _)| is_metal(c))

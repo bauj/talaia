@@ -2110,8 +2110,16 @@ part comes first, the GPU port after it on top of the same answers.
     from llevant: materials are keyed by name, not number, and have one density, which
     picks whether water is free or bound. Under 0.02 g/cm³, or a NIST gas without a
     density, is gas; an unknown composition is grey (`unknown`). csgr has no void.
+    Noble elements in a material at least as heavy are `liquid` (clear, colourless),
+    where llevant makes them gas whatever the density: detectors hold liquid argon
+    (ATLAS: 2,092 volumes at 1.4 g/cm³, and 1% of argon in the forward calorimeter's
+    tungsten read as 63% gas). Silicon has its own look (`silicon`: sensors, chips),
+    still an alloying element under a tenth of the metals.
+  - Tuned 2026-11-23 from llevant's constants: a dark background (grey to charcoal)
+    and a dimmer sky, so metals stand out; light metals brushed (albedo 0.75,
+    roughness 0.5, from 0.91 and 0.4).
   - Shading: GGX and Lambert under a key and a fill light fixed to the view, a
-    sky-to-ground environment, ACES, sRGB; misses get the sky-to-ground background.
+    sky-to-ground environment, ACES, sRGB; misses get a grey-to-charcoal background.
     Slices show each look's albedo. Problems keep their stripes, shaded flat.
   - `--look NAME=SPEC` (repeatable) and `--looks FILE` (`NAME SPEC` per line) override
     a look; NAME is matched as written or without ROOT's `0x…` suffix, and naming a
