@@ -1617,7 +1617,7 @@ The crate prefix `talaia` is a proposal.
   - Volume names are percent-encoded in the points file (alice2.root has names with
     spaces).
   - `talaia-oracle` compares them with the brute-force `locate`, for both readers
-    (`examples/points` in `talaia-gdml` and in `talaia-root`). Where we and ROOT end in
+    (`examples/gdml_points` in `talaia-gdml`, `examples/root_points` in `talaia-root`). Where we and ROOT end in
     different MANY placements, the point is a "MANY choice" when ROOT's path, looked up
     by names and copy numbers, holds the point in our geometry too (section 6); otherwise
     it is a mismatch. A point matches when

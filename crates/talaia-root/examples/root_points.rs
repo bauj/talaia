@@ -1,6 +1,6 @@
 //! Compares the brute-force locate on an exported ROOT geometry with ROOT's FindNode on
 //! the points of `tools/oracle/points.py`, run on the same input:
-//! `cargo run --release -p talaia-root --example points -- a.talaia.json a.points`.
+//! `cargo run --release -p talaia-root --example root_points -- a.talaia.json a.points`.
 //! The comparison rules and the `SHOW`/`OVERLAPS` variables are talaia-oracle's.
 
 use std::time::Instant;

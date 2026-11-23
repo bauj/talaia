@@ -1,5 +1,5 @@
 //! Compares the brute-force locate with ROOT's FindNode on the points of
-//! `tools/oracle/points.py`: `cargo run --release --example points -- a.gdml a.points`.
+//! `tools/oracle/points.py`: `cargo run --release -p talaia-gdml --example gdml_points -- a.gdml a.points`.
 //! The comparison rules and the `SHOW`/`OVERLAPS` variables are talaia-oracle's.
 //!
 //! `ROOT_ASSEMBLY_MIRRORS=drop` drops the mirrors of physvols inside assemblies, as
