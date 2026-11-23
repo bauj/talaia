@@ -291,7 +291,7 @@ fn orthonormalize(m: &[Vec3; 3], reflection: bool) -> [Vec3; 3] {
 
 /// Rotation by `deg` degrees about unit axis `u` (right-handed), as a matrix
 /// whose rows map a vector `v` to its rotated image.
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 pub(crate) fn rotation(u: Vec3, deg: f64) -> [Vec3; 3] {
     let u = crate::vec3::normalize(u);
     let (s, c) = deg.to_radians().sin_cos();

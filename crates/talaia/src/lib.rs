@@ -11,6 +11,7 @@ pub mod bbox;
 pub mod bvh;
 pub mod check;
 pub mod edges;
+pub mod export;
 pub mod expr;
 pub mod geometry;
 pub mod hit;
@@ -26,8 +27,10 @@ pub mod reference;
 pub mod saved;
 pub mod solid;
 pub mod surface;
-#[cfg(test)]
-mod testkit;
+/// Random scenes for tests, also of other crates (feature `testkit`).
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+pub mod testkit;
 pub mod trace;
 pub mod transform;
 pub mod vec3;

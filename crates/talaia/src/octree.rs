@@ -20,15 +20,15 @@ use crate::bbox::Aabb;
 use crate::vec3::Vec3;
 
 /// `Node::len` of an inner node.
-const INNER: u32 = u32::MAX;
+pub(crate) const INNER: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Node {
     /// Inner node: index of the first of 8 children (bit `a` of the child number set:
     /// upper half along axis `a`). Leaf: first candidate.
-    first: u32,
+    pub(crate) first: u32,
     /// Leaf: number of candidates. Inner: `INNER`.
-    len: u32,
+    pub(crate) len: u32,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

@@ -333,6 +333,15 @@ impl Search {
         &self.levels
     }
 
+    /// The index in [`Search::levels`] of volume `v`'s level; `None` for an assembly
+    /// that is not the world.
+    pub fn level_index(&self, v: u32) -> Option<u32> {
+        self.of_volume
+            .get(v as usize)
+            .copied()
+            .filter(|&i| i != NONE)
+    }
+
     /// The level of volume `v`; `None` for an assembly that is not the world.
     pub fn level_of(&self, v: u32) -> Option<&Level> {
         match self.of_volume.get(v as usize) {

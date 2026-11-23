@@ -8,28 +8,29 @@ use crate::solid::{BoolOp, Phi, Solid};
 use crate::transform::{Affine, rotation};
 use crate::vec3::Vec3;
 
-pub(crate) struct Rng(pub(crate) u64);
+pub struct Rng(pub u64);
 
 impl Rng {
-    pub(crate) fn next(&mut self) -> u64 {
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> u64 {
         // xorshift64*
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         self.0.wrapping_mul(0x2545f4914f6cdd1d)
     }
-    pub(crate) fn f(&mut self, lo: f64, hi: f64) -> f64 {
+    pub fn f(&mut self, lo: f64, hi: f64) -> f64 {
         lo + (hi - lo) * (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
-    pub(crate) fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
-    pub(crate) fn chance(&mut self, p: f64) -> bool {
+    pub fn chance(&mut self, p: f64) -> bool {
         self.f(0.0, 1.0) < p
     }
 }
 
-pub(crate) fn primitive(r: &mut Rng, lo: f64, hi: f64) -> Solid {
+pub fn primitive(r: &mut Rng, lo: f64, hi: f64) -> Solid {
     let s = r.f(lo, hi);
     let phi = if r.chance(0.3) {
         Phi {
@@ -77,7 +78,7 @@ pub(crate) fn primitive(r: &mut Rng, lo: f64, hi: f64) -> Solid {
 }
 
 /// Mother → daughter, the daughter centred at `c` in its mother, rotated, maybe mirrored.
-pub(crate) fn transform(r: &mut Rng, reach: f64) -> Affine {
+pub fn transform(r: &mut Rng, reach: f64) -> Affine {
     let c = [0, 1, 2].map(|_| r.f(-reach, reach));
     let axis = [0, 1, 2].map(|_| r.f(-1.0, 1.0));
     let mut lin = if r.chance(0.3) {
@@ -96,7 +97,7 @@ pub(crate) fn transform(r: &mut Rng, reach: f64) -> Affine {
 
 /// A random scene: leaves, nested envelopes, assemblies, MANY placements, overlaps,
 /// an unsupported solid, volumes sharing placements, in a world box of half size 20.
-pub(crate) fn scene(seed: u64) -> Geometry {
+pub fn scene(seed: u64) -> Geometry {
     let mut r = Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1);
     let mut b = Builder::new();
     b.add_material("m");
@@ -212,7 +213,7 @@ pub(crate) fn scene(seed: u64) -> Geometry {
 }
 
 /// Points of the world: uniform, inside random placed solids, and on box faces.
-pub(crate) fn points(g: &Geometry, seed: u64, n: usize) -> Vec<Vec3> {
+pub fn points(g: &Geometry, seed: u64, n: usize) -> Vec<Vec3> {
     let mut r = Rng(seed.wrapping_mul(0xd1b54a32d192ed03) | 1);
     (0..n)
         .map(|_| {

@@ -12,6 +12,10 @@ rayon = "1.12.0"
 rustc-hash = "2.1.3"
 serde = { version = "1.0.229", features = ["derive"] }
 
+[features]
+# Random scenes for tests of other crates (talaia-gpu).
+testkit = []
+
 [build-dependencies]
 blake3 = "1.8.5"
 
