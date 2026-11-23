@@ -1,4 +1,4 @@
-// A zoo of ROOT shapes and placements for the exporter and csgr-root (design.md §11).
+// A zoo of ROOT shapes and placements for the exporter and talaia-root (design.md §11).
 //
 // Every TGeo class of design.md §3.2, segmented where the class allows it, placed with
 // asymmetric rotations; composites of each operation with matrices on both operands and
@@ -13,7 +13,7 @@ TGeoRotation *rot(const char *name, double phi, double theta, double psi)
 
 void root_zoo()
 {
-   new TGeoManager("zoo", "csgr ROOT zoo");
+   new TGeoManager("zoo", "talaia ROOT zoo");
    auto vac = new TGeoMedium("Vacuum", 1, new TGeoMaterial("Vacuum", 0, 0, 0));
    auto al = new TGeoMedium("Al", 2, new TGeoMaterial("Al", 26.98, 13, 2.7));
    auto mix = new TGeoMixture("Air", 2, 0.0012);

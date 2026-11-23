@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/csgr", "crates/csgr-cli", "crates/csgr-gdml", "crates/csgr-oracle", "crates/csgr-render", "crates/csgr-root", "crates/csgr-scene"]
+members = ["crates/talaia", "crates/talaia-cli", "crates/talaia-gdml", "crates/talaia-oracle", "crates/talaia-render", "crates/talaia-root", "crates/talaia-scene"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,22 @@
+[package]
+name = "talaia-root"
+description = "Reader of the PyROOT exporter's geometry files for talaia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+talaia = { path = "../talaia" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+
+[build-dependencies]
+blake3 = "1.8.5"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+talaia-oracle = { path = "../talaia-oracle" }
+rayon = "1.12.0"

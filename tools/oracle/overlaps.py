@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """TGeoChecker's overlaps and extrusions of a geometry, as a table to compare with
-`csgr check` (design.md, section 7; milestone 4).
+`talaia check` (design.md, section 7; milestone 4).
 
     source <SALOME>/env_launch.sh
     python3 tools/oracle/overlaps.py in.{root,gdml,C} [--ovlp 1e-4] [--sample N] -o out.tsv
@@ -8,14 +8,14 @@
 ROOT's `TGeoManager::CheckOverlaps(ovlp, option)` checks each volume once: its daughters
 against each other and against it, from points on their surfaces (the vertices of their
 meshes, or N random points per volume with --sample, ROOT's option "s"). `ovlp` is ROOT's
-threshold, in cm (ROOT's default 0.1 cm; here 1e-4 cm = 1e-3 mm, csgr's default).
+threshold, in cm (ROOT's default 0.1 cm; here 1e-4 cm = 1e-3 mm, talaia's default).
 
 Each row: kind (overlap or extrusion), the mother volume, the two nodes (an extrusion's
 first is empty: the mother itself; through assemblies, a path of nodes `A_1/B_2`), the largest distance found (mm), the first point
 ROOT marked (mm, in the mother's frame) and ROOT's title. Names are percent-encoded.
 
 ROOT's distance is how far a point of one surface reaches into the other solid (or out
-of the mother); csgr's depth is the thickness of the region. They agree for slabs.
+of the mother); talaia's depth is the thickness of the region. They agree for slabs.
 """
 
 import argparse

@@ -1,0 +1,16 @@
+[package]
+name = "talaia-scene"
+description = "Frontend layer over talaia geometries: selection rules and where they are"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bitcode = { version = "0.6.9", features = ["serde"] }
+blake3 = { version = "1.8.5", features = ["rayon"] }
+talaia = { path = "../talaia" }
+memmap2 = "0.9.11"
+
+[lints]
+workspace = true

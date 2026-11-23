@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyROOT exporter: a ROOT geometry → `.csgr.json`, read by `csgr-root` (design.md §3.2).
+"""PyROOT exporter: a ROOT geometry → `.talaia.json`, read by `talaia-root` (design.md §3.2).
 
 The input is a `.root` file, a `.gdml` file (read by ROOT's own GDML reader) or a `.C`
 macro that builds `gGeoManager`. The exporter walks the volumes from the top volume
@@ -8,11 +8,11 @@ degrees, densities in g/cm3, node matrices as raw local → mother maps. The mea
 each value is left to the Rust reader.
 
     source .../SALOME-9.16.0-native-FD44/env_launch.sh
-    python3 tools/root-export/export.py geom.root [-o out.csgr.json] [--allow-unsupported]
+    python3 tools/root-export/export.py geom.root [-o out.talaia.json] [--allow-unsupported]
 
-The file (format "csgr-root", version 1):
+The file (format "talaia-root", version 1):
 
-    {"format": "csgr-root", "version": 1, "root": "6.40/02", "source": "geom.root",
+    {"format": "talaia-root", "version": 1, "root": "6.40/02", "source": "geom.root",
      "units": {"length": "cm", "angle": "deg", "density": "g/cm3"},
      "top": <volume>, "shapes": [...], "materials": [...], "volumes": [...]}
 
@@ -265,7 +265,7 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("input", type=pathlib.Path, help=".root, .gdml or .C")
     ap.add_argument("-o", "--output", type=pathlib.Path,
-                    help="default: <input stem>.csgr.json in the current directory")
+                    help="default: <input stem>.talaia.json in the current directory")
     ap.add_argument("--allow-unsupported", action="store_true",
                     help="write shapes the format does not describe, by their box")
     args = ap.parse_args()
@@ -281,8 +281,8 @@ def main():
             print(f"  {u}", file=sys.stderr)
         sys.stderr.flush()
         os._exit(1)
-    out = args.output or pathlib.Path(args.input.stem + ".csgr.json")
-    doc = {"format": "csgr-root", "version": FORMAT_VERSION,
+    out = args.output or pathlib.Path(args.input.stem + ".talaia.json")
+    doc = {"format": "talaia-root", "version": FORMAT_VERSION,
            "root": ROOT.gROOT.GetVersion(), "source": args.input.name,
            "units": {"length": "cm", "angle": "deg", "density": "g/cm3"},
            "top": 0, "shapes": ex.shapes, "materials": ex.materials,

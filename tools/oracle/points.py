@@ -55,7 +55,7 @@ def box_points(ROOT, nav, rng, n):
 
 
 FORGET = """
-void csgr_forget_last_node(TGeoNavigator *nav) {
+void talaia_forget_last_node(TGeoNavigator *nav) {
    static TClass *c = TClass::GetClass("TGeoNavigator");
    static Long_t last = c->GetDataMemberOffset("fLastNode");
    static Long_t next = c->GetDataMemberOffset("fNextNode");
@@ -76,7 +76,7 @@ def fresh_state(ROOT, geo, nav, rng):
     two members are cleared (through TClass offsets: they have no setter) and a point
     of the top volume's own material is searched, which resets the rest.
     """
-    if not hasattr(ROOT, "csgr_forget_last_node"):
+    if not hasattr(ROOT, "talaia_forget_last_node"):
         ROOT.gInterpreter.Declare(FORGET)
     top = geo.GetTopVolume().GetShape()
     o = top.GetOrigin()
@@ -93,11 +93,11 @@ def fresh_state(ROOT, geo, nav, rng):
             break
 
     def forget():
-        ROOT.csgr_forget_last_node(nav)
+        ROOT.talaia_forget_last_node(nav)
         if rest is not None:
             nav.CdTop()
             geo.FindNode(*rest)
-            ROOT.csgr_forget_last_node(nav)
+            ROOT.talaia_forget_last_node(nav)
 
     return forget
 

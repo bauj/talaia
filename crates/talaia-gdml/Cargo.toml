@@ -1,0 +1,20 @@
+[package]
+name = "talaia-gdml"
+description = "GDML reader for talaia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+talaia = { path = "../talaia" }
+quick-xml = "0.41"
+
+[build-dependencies]
+blake3 = "1.8.5"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+talaia-oracle = { path = "../talaia-oracle" }

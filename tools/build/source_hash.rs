@@ -1,4 +1,4 @@
-// Included by the build.rs of csgr, csgr-gdml and csgr-root (after llevant's build.rs):
+// Included by the build.rs of talaia, talaia-gdml and talaia-root (after llevant's build.rs):
 // a digest of a crate's source, version and the workspace's Cargo.lock, set as the
 // environment variable `var` for the crate. Saved geometries and cache keys carry it,
 // so that a build that reads or builds differently never takes another build's.

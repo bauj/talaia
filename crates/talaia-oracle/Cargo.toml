@@ -1,0 +1,15 @@
+[package]
+name = "talaia-oracle"
+description = "Points located by ROOT, compared with talaia's brute-force locate (tests and tools)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+talaia = { path = "../talaia" }
+rayon = "1.12.0"
+
+[lints]
+workspace = true

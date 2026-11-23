@@ -2,7 +2,7 @@
 """Golden data pinning the GDML transform convention (design.md §5) against ROOT.
 
 Writes, for each case, `<case>.gdml` and `<case>.golden` into the output directory
-(default: crates/csgr-gdml/tests/data/convention). The golden file holds, in mm:
+(default: crates/talaia-gdml/tests/data/convention). The golden file holds, in mm:
 
     node <path> m00 m01 m02 m10 m11 m12 m20 m21 m22 t0 t1 t2
         ROOT's node matrix (daughter -> mother, LocalToMaster) of every node;
@@ -180,7 +180,7 @@ def main():
     root = pathlib.Path(__file__).resolve().parents[2]
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", type=pathlib.Path,
-                    default=root / "crates/csgr-gdml/tests/data/convention")
+                    default=root / "crates/talaia-gdml/tests/data/convention")
     ap.add_argument("--points", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=20261119)
     args = ap.parse_args()

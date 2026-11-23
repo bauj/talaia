@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Confirm the points of `csgr check --format json` with ROOT's own shapes (design.md,
+"""Confirm the points of `talaia check --format json` with ROOT's own shapes (design.md,
 section 11; milestone 4).
 
     source <SALOME>/env_launch.sh
     python3 tools/oracle/check_points.py in.{root,gdml,C} check.json [-o out.tsv]
 
 For each problem, its point (mm, in the mother's frame) is taken into each daughter's
-frame through ROOT's node matrices (the daughters' names below the mother, as csgr
+frame through ROOT's node matrices (the daughters' names below the mother, as talaia
 prints them: `A_1[1]/B_2[2]` through assemblies) and asked of ROOT's `Contains`:
 
 - an overlap is confirmed when both daughters contain the point;

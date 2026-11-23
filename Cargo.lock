@@ -226,79 +226,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
-name = "csgr"
-version = "0.1.0"
-dependencies = [
- "bitcode",
- "blake3",
- "rayon",
- "rustc-hash",
- "serde",
-]
-
-[[package]]
-name = "csgr-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "csgr",
- "csgr-gdml",
- "csgr-render",
- "csgr-root",
- "csgr-scene",
- "rayon",
- "serde_json",
-]
-
-[[package]]
-name = "csgr-gdml"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "csgr",
- "csgr-oracle",
- "quick-xml",
-]
-
-[[package]]
-name = "csgr-oracle"
-version = "0.1.0"
-dependencies = [
- "csgr",
- "rayon",
-]
-
-[[package]]
-name = "csgr-render"
-version = "0.1.0"
-dependencies = [
- "csgr",
- "png",
-]
-
-[[package]]
-name = "csgr-root"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "csgr",
- "csgr-oracle",
- "rayon",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "csgr-scene"
-version = "0.1.0"
-dependencies = [
- "bitcode",
- "blake3",
- "csgr",
- "memmap2",
-]
-
-[[package]]
 name = "either"
 version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -548,6 +475,79 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "talaia"
+version = "0.1.0"
+dependencies = [
+ "bitcode",
+ "blake3",
+ "rayon",
+ "rustc-hash",
+ "serde",
+]
+
+[[package]]
+name = "talaia-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "rayon",
+ "serde_json",
+ "talaia",
+ "talaia-gdml",
+ "talaia-render",
+ "talaia-root",
+ "talaia-scene",
+]
+
+[[package]]
+name = "talaia-gdml"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "quick-xml",
+ "talaia",
+ "talaia-oracle",
+]
+
+[[package]]
+name = "talaia-oracle"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "talaia",
+]
+
+[[package]]
+name = "talaia-render"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "talaia",
+]
+
+[[package]]
+name = "talaia-root"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rayon",
+ "serde",
+ "serde_json",
+ "talaia",
+ "talaia-oracle",
+]
+
+[[package]]
+name = "talaia-scene"
+version = "0.1.0"
+dependencies = [
+ "bitcode",
+ "blake3",
+ "memmap2",
+ "talaia",
 ]
 
 [[package]]

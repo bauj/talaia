@@ -1,4 +1,4 @@
-# CSGRenderer: design note
+# Talaia: design note
 
 Status: draft, 2026-11-19 (third version: after a review focused on ROOT support, then
 refocused on interactivity and editing, with no tie to any particular CAD tool). This note
@@ -39,12 +39,12 @@ Inputs:
 
 - **GDML**, from any producer: Geant4 applications, CAD→CSG converters, hand-written files,
   ROOT's GDML export as a fallback;
-- **ROOT geometries**, through a small PyROOT exporter to CSGRenderer's own versioned file
+- **ROOT geometries**, through a small PyROOT exporter to Talaia's own versioned file
   format (section 3.2), not through ROOT's GDML export. Section 3.3 explains why.
 
 **Inspiration and code source: llevant** (the MCNP geometry engine, `/storage/Projects/llevant`).
 Its developers agreed to the reuse, and to the ported code being distributed under
-CSGRenderer's licence, LGPL-2.1-or-later (decided 2026-11-19; llevant itself is EUPL-1.2). CSGRenderer is a new project, not a
+Talaia's licence, LGPL-2.1-or-later (decided 2026-11-19; llevant itself is EUPL-1.2). Talaia is a new project, not a
 fork: llevant's data model is MCNP's (half-space cells, universes, fills, lattices), while
 this one is GDML/ROOT's (bounded solids, logical and physical volumes, mother material by
 default). What is ported is listed in section 9.
@@ -67,7 +67,7 @@ default). What is ported is listed in section 9.
   - It inlines childless and singleton logical volumes into their parent.
   - It runs on CPU, NVIDIA and AMD GPUs, and has a raytracer.
 
-**CSGRenderer's niche:**
+**Talaia's niche:**
 - exact 2D slices;
 - a deterministic checker, exact along lines and able to prove regions empty with boxes;
 - **interactive repair**: none of the tools above lets you move a volume and watch its
@@ -83,7 +83,7 @@ default). What is ported is listed in section 9.
 - **Geant4's twisted solids** (`twistedbox`, `twistedtrd`, `twistedtrap`, `twistedtubs`). They
   twist by an angle linear in z, which is not a quadric. They get an "unsupported" status.
   ROOT's TGeoGtra is *not* in this group: it is an arb8 (section 5).
-- Transport, and building geometry from scratch (it is not a modeller). CSGRenderer reads,
+- Transport, and building geometry from scratch (it is not a modeller). Talaia reads,
   shows, checks and **edits** existing geometry: changes to parameters, transforms and
   placements, written back to the input (section 8). Adding and deleting volumes are
   later possibilities.
@@ -134,7 +134,7 @@ ROOT uses and Geant4 gets when it validates against the schema (its reader alone
 both at 0). A cut written as 0 is a plane at z = 0, in both. Both written as 0 is no cut,
 as `G4Ellipsoid` reads it, with a notice: ROOT reads only the plane z = 0, an empty
 solid (decided 2026-11-20, after measuring ROOT on the ten cases of
-`crates/csgr-gdml/tests/data/points/ellipsoids.gdml`; the both-0 case is left out of it).
+`crates/talaia-gdml/tests/data/points/ellipsoids.gdml`; the both-0 case is left out of it).
 
 Structure:
 
@@ -200,15 +200,15 @@ silently dropped.
 - A small hand-written evaluator handles them.
 - **Internal units are mm.** Every reader converts once, at read time.
 
-### 3.2 ROOT: PyROOT exporter → `.csgr.json` (or CBOR)
+### 3.2 ROOT: PyROOT exporter → `.talaia.json` (or CBOR)
 
 `tools/root-export/export.py` opens a `.root` file, a `.gdml` file (through ROOT's own
 GDML reader) or runs a `.C` macro, takes `gGeoManager` and walks it through ROOT's
 **public API**, from the top volume. It writes one versioned JSON file
-(`{"format": "csgr-root", "version": 1, "units": {"length": "cm", "angle": "deg",
-"density": "g/cm3"}, ...}`), which `csgr-root` reads with serde (a Rust library that
+(`{"format": "talaia-root", "version": 1, "units": {"length": "cm", "angle": "deg",
+"density": "g/cm3"}, ...}`), which `talaia-root` reads with serde (a Rust library that
 generates the reading code from the structs that describe the file). The values are
-ROOT's own (cm, degrees, raw matrices); `csgr-root` converts them to mm and radians.
+ROOT's own (cm, degrees, raw matrices); `talaia-root` converts them to mm and radians.
 Built 2026-11-20; the docstring of `export.py` is the format's reference.
 
 **What it writes:**
@@ -440,10 +440,10 @@ Lowering rules:
 - **xtru:** planar lateral faces; the polygon is split into convex pieces (ear clipping,
   then Hertel–Mehlhorn merging), and each piece is an AND. The solid is their OR. A
   self-crossing polygon cannot be split and is an unsupported solid.
-- **Built in** `csgr::solid` (2026-11-20): `Solid` holds each solid in the engine's terms
+- **Built in** `talaia::solid` (2026-11-20): `Solid` holds each solid in the engine's terms
   (half lengths in mm, radians), `lower` gives its program and `bbox` its box. The GDML
   reader converts to it, and so will the ROOT reader. Booleans, `scaledSolid` and
-  `reflectedSolid` are lowered by `csgr::geometry::Builder`, which moves the operand's
+  `reflectedSolid` are lowered by `talaia::geometry::Builder`, which moves the operand's
   shapes with `Shape::to_parent`. A solid that cannot be lowered keeps its reason and is
   reported; points it may decide are `Unsupported` (section 6).
 - **Booleans:**
@@ -479,7 +479,7 @@ Lowering rules:
         for a `firstrotation`.
       - SHAPER's GDML reader: `GDMLPlugin_Tools::getPhysVolTransform` negates the angles
         for physvols only.
-    - Tested in `crates/csgr-gdml/tests/convention.rs` against ROOT golden data written
+    - Tested in `crates/talaia-gdml/tests/convention.rs` against ROOT golden data written
       by `tools/oracle/gdml_convention.py`. There are 11 asymmetric scenes:
       - physvol rotations about each axis and about all three;
       - refs, and units in cm and rad;
@@ -577,7 +577,7 @@ Statuses of a point (at the deepest level reached, with the full path):
 
 **Overlaps in views** (decided 2026-11-22, user, as llevant's renders; this replaces
 "descend into the first placement and show it by an overlay"). Labels report `Overlap`.
-- **On the CPU** (slices, `csgr render`, `first_hits`, the viewer's CPU backend), an
+- **On the CPU** (slices, `talaia render`, `first_hits`, the viewer's CPU backend), an
   overlap is drawn where it is met, as its own pattern: llevant's magenta stripes fixed
   to the image's pixels, which no volume colour can be mistaken for. A ray stops at the
   first overlap it meets in front of anything visible.
@@ -616,7 +616,7 @@ Lines:
   segment through an internal surface of a solid (a union's seam, a polycone's section
   boundary) therefore stays one cell, and tangent lines are safe.
 - **Ends** within the tolerance of each other are snapped together.
-- **Breaks are crossings only** (decided 2026-11-20, `csgr::trace`). A daughter's range
+- **Breaks are crossings only** (decided 2026-11-20, `talaia::trace`). A daughter's range
   along the line is the line clipped to its solid's box widened by 1e-6 mm, well beyond
   the tolerance, so a box's end (padded by about the tolerance) is never a break of its
   own. Otherwise every face entered at normal incidence showed a 1e-7 mm on-surface
@@ -694,12 +694,12 @@ Fast path versus brute force (llevant's contract, kept):
     their transforms are in its own frame, so a problem found there is the same in every
     instance of it. It is reported once, with how many instances it affects. On ATLAS
     that means 9,459 volumes to check, not 29·10⁶ instances.
-  - **Built: the lines** (2026-11-21, `csgr::check`, `csgr::lattice`; `csgr check`), over
+  - **Built: the lines** (2026-11-21, `talaia::check`, `talaia::lattice`; `talaia check`), over
     every daughter's whole box:
     - Volumes sharing their daughters and their solid (division cells) are checked once
       together; an assembly's daughters are checked in the volume holding it (assemblies
       are opened, as for points); the world assembly's against each other.
-    - The lines are llevant's lattices (`volume/grid.rs`, ported as `csgr::lattice`):
+    - The lines are llevant's lattices (`volume/grid.rs`, ported as `talaia::lattice`):
       `probes` lattices of parallel lines in random directions, `h` setting the spacing
       (as many lines as three axis-parallel families `h` apart). In a volume they are
       traced over the union of its daughters' placed boxes alone (llevant's
@@ -740,7 +740,7 @@ Fast path versus brute force (llevant's contract, kept):
       volume's frame and in the world through one instance), the box of its segments and
       the instances it repeats in.
   - **Built: edges, then finer lines around what they find** (user decision
-    2026-11-21, built 2026-11-22, `csgr::edges`, `csgr::check` passes 2–3; milestone 4). Lines miss what is smaller than about a spacing across:
+    2026-11-21, built 2026-11-22, `talaia::edges`, `talaia::check` passes 2–3; milestone 4). Lines miss what is smaller than about a spacing across:
     at h = 30 mm TGeoChecker finds 2,919 problems on atlas.root that the lines do not,
     small in every direction (`EZ14_6` out of `ES11`: 2.9 mm thick, about 15 × 15 mm,
     under one expected line over all 12 probes at a 60 mm spacing per probe).
@@ -757,7 +757,7 @@ Fast path versus brute force (llevant's contract, kept):
       holds. Smooth curved surfaces crossing with no edge near (two tube sides making a
       thin lens) have no such guarantee: the lines on curved surfaces below help, finer
       lines settle them. Twisted arb8 faces are curved in this sense.
-    - **Edge segments** (`csgr::edges`, per solid kind, in the solid's frame): segments
+    - **Edge segments** (`talaia::edges`, per solid kind, in the solid's frame): segments
       lying in the solid's closure (the solid with its surface).
       - Box, arb8 (trd, para, trap): the 12 edges.
       - Polycone, polyhedra, xtru, genericPolycone: the edges of each section and
@@ -834,7 +834,7 @@ Fast path versus brute force (llevant's contract, kept):
       (boolean seams, a box edge along a subtracted surface: 398 on alice2, ROOT
       confirms none).
 
-      | h = 100 (both / ROOT only / csgr only) | default | `--edge-reach` | + shallow pairs through edges |
+      | h = 100 (both / ROOT only / talaia only) | default | `--edge-reach` | + shallow pairs through edges |
       |---|---|---|---|
       | ATLAS | 20.4 s, 7,397 / 139 / 160 | 23.9 s, 7,535 / 1 / 160 | 26.3 s, 7,535 / 1 / 160 |
       | d0 | 12.0 s, 4,215 / 294 / 130 | 13.0 s, 4,470 / 39 / 193 | 22.3 s, 4,483 / 26 / 215 |
@@ -844,7 +844,7 @@ Fast path versus brute force (llevant's contract, kept):
       below.) The d0 ROOT-only left are understood: 22 exactly at 1e-3 mm, 4 from the
       tube SSW7, whose Rmin exceeds its Rmax (empty; TGeoChecker meshes it anyway). Open
       (task #41): keep, drop or cheapen sending the shallow pairs through the edges,
-      +~10 s on d0 and alice2. Checks were set aside here for milestone 5; why csgr is
+      +~10 s on d0 and alice2. Checks were set aside here for milestone 5; why talaia is
       slower than TGeoChecker (26 s against 1.9 s) is written down in task #42.
     - **Results** (2026-11-22, 12 threads, one session; TGeoChecker `CheckOverlaps(1e-4
       cm)` matched by kind, mother and node names):
@@ -855,7 +855,7 @@ Fast path versus brute force (llevant's contract, kept):
       | memory | 783 MB | 818 MB | 497 MB | 450 MB |
       | found by both | 4,617 | 7,371 | **7,397** | 2,357 |
       | ROOT only | 2,919 | 165 (all < 0.085 mm) | **139** (all < 0.072 mm) | 5,179 |
-      | csgr only (all overlaps) | 92 | 171 | 160 | 76 |
+      | talaia only (all overlaps) | 92 | 171 | 160 | 76 |
 
       TGeoChecker: 7,536 in 1.9 s. Coarse lines and edges find more of ROOT's problems
       than fine lines and edges, in a third of the time: **h = 100 is the suggested
@@ -863,7 +863,7 @@ Fast path versus brute force (llevant's contract, kept):
       most of the edges' cost. d0 at h = 30: 32.2 s against 29.7 s for the lines alone,
       both 730 → 751, ROOT only 55 → 34 (30 of them at ROOT's threshold, none ≥ 1 mm).
       alice2 at h = 30: 85.9 s against 71.0 s, both 19 and ROOT only 4 (≤ 0.02 mm)
-      unchanged, csgr only 59 → 180. The 121 overlaps the edges add on alice2 all
+      unchanged, talaia only 59 → 180. The 121 overlaps the edges add on alice2 all
       involve solids inside assemblies (`TPC_ENDCAP_1/TPC_SECT_2/TPC_IROC_1/TPC_IRF1_1`
       with `TPC_Strip_1`: 68), median 0.1 mm deep; ROOT's `Contains` confirms all 201
       points. TGeoChecker walks into assemblies (`TGeoChecker.cxx`, 6.40.02, lines
@@ -871,7 +871,7 @@ Fast path versus brute force (llevant's contract, kept):
       `GetPointsOnSegments(1000)` spreads 1,000 points over all of a solid's edges, so
       about 83 per edge of a para, centimetres apart on a 1.7 × 1.7 × 2.5 m pgon.
       Replayed on the TPC pair: no point inside at 1,000, 4 of the strip's inside the
-      para at 10,000 (1.95 mm deep; csgr's reach 1.91 mm).
+      para at 10,000 (1.95 mm deep; talaia's reach 1.91 mm).
     - Open: a pair pass 1 meets with a single line keeps pass 1's poor measure (a test
       corner 0.41 mm deep came out 0.04 mm, volume ± 100 %), since pass 2 skips pairs
       pass 1 found; refining pairs met by few segments would fix it.
@@ -928,8 +928,8 @@ Fast path versus brute force (llevant's contract, kept):
   unions of convex pieces. llevant's residual programs (its decision 0002) stay an option:
   measure on GEOUNED outputs first.
 
-**Placed boxes** (built 2026-11-20, `csgr::placed`, `csgr::hull`, `csgr::bbox`, `csgr::lp`):
-the box of one instance in the frame it is placed in (the world for `csgr bbox`, a mother
+**Placed boxes** (built 2026-11-20, `talaia::placed`, `talaia::hull`, `talaia::bbox`, `talaia::lp`):
+the box of one instance in the frame it is placed in (the world for `talaia bbox`, a mother
 for the check). After llevant's `volume/placed.rs` and `bbox.rs`, with one change
 the user chose:
 
@@ -947,7 +947,7 @@ the user chose:
   1. **Along the axes** (each row of the map has one non-zero entry, a 90° turn or a
      mirror included): the solid's own box carried there is not inflated, cut by the
      clip.
-  2. **Hull** (`csgr::hull`, new, not in llevant): points, circles and balls whose
+  2. **Hull** (`talaia::hull`, new, not in llevant): points, circles and balls whose
      convex hull holds the solid, made from its parameters when it is added. Box,
      trd, para, trap and arb8: the 8 corners (a twisted face is ruled between its
      edges, so it stays inside their hull). Tube, cone, polycone, generic polycone: the
@@ -970,8 +970,8 @@ the user chose:
      a scaling map has no form in the target frame: it is bounded in its own frame and
      carried out, as llevant does.
 - **Conservative:** every step rounds outward. Unsupported solids keep their own box
-  carried there (`exact: false` in `csgr bbox`).
-- **Why the hull:** through llevant's bounding alone, `csgr bbox atlas --select all`
+  carried there (`exact: false` in `talaia bbox`).
+- **Why the hull:** through llevant's bounding alone, `talaia bbox atlas --select all`
   took 186 s (2.4 s before): 26.4 of ATLAS's 29 million instances are rotated, and the
   LP took 72 % of the time at 6–9 µs per instance. A memo per (solid, rotation) got 66 s
   for 3.4 GB, since nested φ copies make millions of distinct rotations. With the hull
@@ -1035,7 +1035,7 @@ There is one compiled geometry and two evaluators:
   - It works in f64, within the stated tolerance, with all four MANY rules.
   - It answers every query: locate, trace, slices, the checker, picks, CLI renders, and
     the 3D view when there is no GPU.
-- **The GPU renderer (`csgr-gpu`) is fast, approximate, and only draws the 3D view.**
+- **The GPU renderer (`talaia-gpu`) is fast, approximate, and only draws the 3D view.**
   - It works in f32. A pixel may be wrong at an edge, and it does not detect gaps or
     overlaps. It approximates MANY rule 4 (section 6).
   - It reads the engine's export, never GDML or ROOT.
@@ -1075,24 +1075,24 @@ settings.
 The fast path and the brute force of section 6 are a different pair: both run on the CPU,
 and brute force is only the tests' reference.
 
-### 7.3 The `csgr` command
+### 7.3 The `talaia` command
 
 Taken from llevant's command (its `docs/guide/cli.md`), adapted to GDML and ROOT: volumes,
 placements and paths in place of cells, universes and MCNP numbers; mm in place of cm.
 
 ```sh
-csgr info   det.gdml                         # sizes, extent, depth, reader notices
-csgr bbox   det.gdml --select 'lv "ECAL*"'   # boxes of the matching placements, and around them all
-csgr locate det.gdml 0 0 0  120 -3.5 40      # or --points file|-, --format text|csv|json
-csgr trace  det.gdml --from -100,0,0 --to 100,0,0   # or --lines file|- (x0 y0 z0 x1 y1 z1)
-csgr slice  det.gdml --plane z=37 --px 1200 --colour material -o slice.png
-csgr render det.gdml --clip 0,0,0,0,-1,0 --hide 'mat G4_AIR' -o view.png  # cut away y > 0
-csgr render det.gdml --gpu -o view.png       # on the GPU (section 7.2)
-csgr check  det.gdml --h 30                  # exit status 1 if anything is found
-csgr check  det.gdml --select 'in path /world/cave/ITS' --h 0.5
-csgr materials det.gdml                      # each material's look in realistic images
-csgr view   det.gdml                         # the viewer
-csgr locate geom.csgr.json 0 0 0             # ROOT, through the exporter (section 3.2)
+talaia info   det.gdml                         # sizes, extent, depth, reader notices
+talaia bbox   det.gdml --select 'lv "ECAL*"'   # boxes of the matching placements, and around them all
+talaia locate det.gdml 0 0 0  120 -3.5 40      # or --points file|-, --format text|csv|json
+talaia trace  det.gdml --from -100,0,0 --to 100,0,0   # or --lines file|- (x0 y0 z0 x1 y1 z1)
+talaia slice  det.gdml --plane z=37 --px 1200 --colour material -o slice.png
+talaia render det.gdml --clip 0,0,0,0,-1,0 --hide 'mat G4_AIR' -o view.png  # cut away y > 0
+talaia render det.gdml --gpu -o view.png       # on the GPU (section 7.2)
+talaia check  det.gdml --h 30                  # exit status 1 if anything is found
+talaia check  det.gdml --select 'in path /world/cave/ITS' --h 0.5
+talaia materials det.gdml                      # each material's look in realistic images
+talaia view   det.gdml                         # the viewer
+talaia locate geom.talaia.json 0 0 0             # ROOT, through the exporter (section 3.2)
 ```
 
 **Commands.**
@@ -1153,7 +1153,7 @@ csgr locate geom.csgr.json 0 0 0             # ROOT, through the exporter (secti
   are listed with `--undecided`.
 - Exit status 1 when an overlap or protrusion is found. Undecided pairs alone do not set it.
 
-**Inputs.** `.gdml` goes to the GDML reader, and `.csgr.json` (or `.csgr.cbor`) to the
+**Inputs.** `.gdml` goes to the GDML reader, and `.talaia.json` (or `.talaia.cbor`) to the
 ROOT exporter's reader. A `.root` file is refused with the command that exports it.
 
 **Scripting.**
@@ -1187,8 +1187,8 @@ ROOT exporter's reader. A `.root` file is refused with the command that exports 
 **Built so far** (milestone 3): `info`, `locate`, `trace` and `slice`, with `--threads`,
 `--format`, `--points`/`--lines` from files or stdin, the exit statuses and the JSON
 label above, `--level`, `--volume`, `bbox --select RULE` (`--all` lists every
-instance), density and instance ids in labels, and the cache (section 8.7: `CSGR_CACHE`,
-`CSGR_CACHE_DIR`, `CSGR_CACHE_GB`). Until materials carry densities and instances are numbered, `density` and
+instance), density and instance ids in labels, and the cache (section 8.7: `TALAIA_CACHE`,
+`TALAIA_CACHE_DIR`, `TALAIA_CACHE_GB`). Until materials carry densities and instances are numbered, `density` and
 `instance` were `null` (until 2026-11-20); `trace` names the surfaces entered and left (section 6); `slice` takes `--colour
 volume|material|depth`.
 
@@ -1250,7 +1250,7 @@ Taken from llevant's viewer, adapted to volumes and placements:
   | `and`, `or`, `not`, `( )` | combinations |
 
   Hide, isolate and ghost by rule.
-  - **Built 2026-11-20** (`csgr-scene::rule`, used by `csgr bbox --select`):
+  - **Built 2026-11-20** (`talaia-scene::rule`, used by `talaia bbox --select`):
     - A rule selects **instances**, the nodes of the placement tree. The world is one
       and assemblies count, as in ROOT's physical nodes.
     - `pv`, `lv`, `solid` and `mat` take one or more name patterns (`*`, `?`). A
@@ -1400,7 +1400,7 @@ As in llevant (decision 0010):
   value, saved next to the input.
 - `tools/root-export/apply.py` applies the list with PyROOT (node matrices, shape
   dimensions), checks that every old value matches, and writes a new `.root` file.
-- The edited geometry can also be written as GDML, by CSGRenderer's own writer, with its
+- The edited geometry can also be written as GDML, by Talaia's own writer, with its
   losses documented.
 
 **Undo and redo** work on the same edit list, for both formats.
@@ -1429,14 +1429,14 @@ built geometry back from disk instead.
 - only the build that saved a geometry reads it. Anything else (another build, a file
   cut short, bytes after the end) is refused, and the input is built again.
 
-**The cache policy belongs to the frontends** (`csgr-scene`), not to the engine:
+**The cache policy belongs to the frontends** (`talaia-scene`), not to the engine:
 - an entry's key is a BLAKE3 hash of the input's bytes, the build options and
-  `ENGINE_HASH`. A ROOT input's key is its `.csgr.json` or `.csgr.cbor` file;
+  `ENGINE_HASH`. A ROOT input's key is its `.talaia.json` or `.talaia.cbor` file;
 - entries are written to a temporary file and renamed, never changed in place, which is
   what makes the memory map sound;
-- the most recently used entries are kept within 8 GB (`CSGR_CACHE_GB`), in
-  `CSGR_CACHE_DIR` or the user's cache directory;
-- `CSGR_CACHE=off` turns the cache off, and an unreadable cache is ignored;
+- the most recently used entries are kept within 8 GB (`TALAIA_CACHE_GB`), in
+  `TALAIA_CACHE_DIR` or the user's cache directory;
+- `TALAIA_CACHE=off` turns the cache off, and an unreadable cache is ignored;
 - no migration code: any engine change gives new keys, and old entries age out;
 - `last/` keeps the last entry of each path, so a changed input is rebuilt against it
   (section 8.4).
@@ -1465,10 +1465,10 @@ llevant measured first too; it kept bitcode after trying bincode and postcard.
 
 **Built 2026-11-20.** Loads were timed first: 0.2–0.7 s with no cache, so the cache saves
 far less than llevant's 24 s. The user chose to build it as designed.
-- The engine has `csgr::saved` (`Geometry::save`, `read`, `from_bytes`), with
-  `ENGINE_HASH` from `build.rs`. The cache is `csgr_scene::Store`.
+- The engine has `talaia::saved` (`Geometry::save`, `read`, `from_bytes`), with
+  `ENGINE_HASH` from `build.rs`. The cache is `talaia_scene::Store`.
 - **Reader hashes.** Here the readers are crates of their own, so a fix to one must
-  miss the cache too. `csgr-gdml` and `csgr-root` each carry a `READER_HASH`, made by
+  miss the cache too. `talaia-gdml` and `talaia-root` each carry a `READER_HASH`, made by
   the same helper (`tools/build/source_hash.rs`), and the key holds the reader's name
   and hash beside `ENGINE_HASH`.
 - **Notices.** An entry holds the reader's notices, as a section before the saved
@@ -1482,7 +1482,7 @@ far less than llevant's 24 s. The user chose to build it as designed.
   - Cut, foreign or longer bytes are refused.
   - Store tests cover hits, misses, garbage entries and the budget; a CLI test covers a
     second run.
-- **Timings** (`csgr info`, wall time, first run then cached runs, peak memory):
+- **Timings** (`talaia info`, wall time, first run then cached runs, peak memory):
 
   | Input | Built | From the cache | Entry |
   |---|---|---|---|
@@ -1499,7 +1499,7 @@ far less than llevant's 24 s. The user chose to build it as designed.
 
 The port keeps each module's tests (unit tests and property tests against brute force).
 
-| llevant | CSGRenderer | Notes |
+| llevant | Talaia | Notes |
 |---|---|---|
 | `vec3.rs` | as is | |
 | `transform.rs` (`Affine`) | extended | rigid, reflection and general kinds (section 4); drop `from_mcnp` |
@@ -1519,8 +1519,8 @@ The port keeps each module's tests (unit tests and property tests against brute 
 | `draft.rs` | adapted | the draft and patch protocol (decision 0011), for placements and solids instead of surface cards |
 | `recompile.rs` | adapted | reuse per volume, with the byte-identity contract (decision 0010) |
 | `model.rs` compiler, `submodel.rs` | no | MCNP-specific |
-| `volume/grid.rs` (`VolumeGrid`, lattices, `union_pieces`) | as is (2026-11-21), `csgr::lattice` | without `spacing_within`; the lines of the check |
-| `volume/mod.rs` (estimator: lengths × spacing² per probe, mean and standard error, integer sums) | adapted (2026-11-21), in `csgr::check` | per volume, over its daughters' boxes; problems are overlaps and protrusions, not gaps |
+| `volume/grid.rs` (`VolumeGrid`, lattices, `union_pieces`) | as is (2026-11-21), `talaia::lattice` | without `spacing_within`; the lines of the check |
+| `volume/mod.rs` (estimator: lengths × spacing² per probe, mean and standard error, integer sums) | adapted (2026-11-21), in `talaia::check` | per volume, over its daughters' boxes; problems are overlaps and protrusions, not gaps |
 | `volume/` (refinement, instance volumes), `fingerprint.rs` | later | |
 | `llevant-gpu`: `device.rs`, `job.rs` (sliced dispatches, decision 0005), `hits.rs`, `pack.rs`, `visibility.rs`, `check.rs` | adapted | export format redone |
 | shaders: `prelude`, `camera`, `surfaces` (roots), `cells` (program evaluation), `slices`, `visibility` | adapted | |
@@ -1567,19 +1567,19 @@ Read each one again before porting the code it governs.
 ## 10. Crates and tools
 
 ```
-csgr          engine: geometry model, solid lowering, trace, classify, views, checks
-csgr-gdml     GDML reader (XML + expressions + units) → csgr::Geometry, with source
+talaia          engine: geometry model, solid lowering, trace, classify, views, checks
+talaia-gdml     GDML reader (XML + expressions + units) → talaia::Geometry, with source
               positions; lossless GDML edits and a GDML writer
-csgr-root     reader of the exporter's versioned format (serde) → csgr::Geometry
-csgr-oracle   tests and tools only: ROOT points files, compared with the brute-force
+talaia-root     reader of the exporter's versioned format (serde) → talaia::Geometry
+talaia-oracle   tests and tools only: ROOT points files, compared with the brute-force
               locate by the same rules for GDML and ROOT inputs (section 11)
-csgr-render   colours, shading, PNG
-csgr-gpu      wgpu first hits
-csgr-scene    rules, hiding, looks, edit list and undo history, the geometry cache (8.7)
-csgr-viewer   egui viewer and widgets, drafts and editing tools
-csgr-cli      `csgr` command (section 7.3): info, bbox, locate, trace, slice, render,
+talaia-render   colours, shading, PNG
+talaia-gpu      wgpu first hits
+talaia-scene    rules, hiding, looks, edit list and undo history, the geometry cache (8.7)
+talaia-viewer   egui viewer and widgets, drafts and editing tools
+talaia-cli      `talaia` command (section 7.3): info, bbox, locate, trace, slice, render,
               check, materials, view; text, CSV or JSON output
-csgr-py       Python module (PyO3, abi3)
+talaia-py       Python module (PyO3, abi3)
 tools/root-export   PyROOT exporter (section 3.2) and edit-list apply script (section 8.6)
 tools/oracle        Python: ROOT and Geant4 references
 ```
@@ -1592,7 +1592,7 @@ Rules taken from llevant:
 - frontends use the public API;
 - shared frontend code goes down a layer, not sideways.
 
-The crate prefix `csgr` is a proposal.
+The crate prefix `talaia` is a proposal.
 
 ## 11. Testing
 
@@ -1616,18 +1616,18 @@ The crate prefix `csgr` is a proposal.
     (seen on tank, Alice's HALL, ATLAS's CRYO).
   - Volume names are percent-encoded in the points file (alice2.root has names with
     spaces).
-  - `csgr-oracle` compares them with the brute-force `locate`, for both readers
-    (`examples/points` in `csgr-gdml` and in `csgr-root`). Where we and ROOT end in
+  - `talaia-oracle` compares them with the brute-force `locate`, for both readers
+    (`examples/points` in `talaia-gdml` and in `talaia-root`). Where we and ROOT end in
     different MANY placements, the point is a "MANY choice" when ROOT's path, looked up
     by names and copy numbers, holds the point in our geometry too (section 6); otherwise
     it is a mismatch. A point matches when
     the depth and the volume names agree (ROOT's `0x…` suffixes stripped), and the node
     matrices or the copy numbers agree (ROOT numbers division copies from 1). A point in
     an overlap matches when ROOT's node is one of the daughters involved.
-  - `crates/csgr-gdml/tests/points.rs` replays 7 golden files of 2000 points each
+  - `crates/talaia-gdml/tests/points.rs` replays 7 golden files of 2000 points each
     (rootgeom, colis_1, parallel_world, tank, station2, lego, testoptical; 1.1 MB). It
-    reads the GDML from `CSGR_TEST_GDML` and is skipped when the files are missing.
-  - `crates/csgr-root/tests/points.rs` replays 5 exports with 2000 points each, both
+    reads the GDML from `TALAIA_TEST_GDML` and is skipped when the files are missing.
+  - `crates/talaia-root/tests/points.rs` replays 5 exports with 2000 points each, both
     committed (1.2 MB), so it needs neither ROOT nor the inputs: the zoo, rootgeom, tank
     (MANY), robot (TGeoGtra, run-time shapes) and colis_1 (composites, a `.root` file).
 - **ROOT zoo:** `tools/oracle/root_zoo.C` holds every class of section 3.2 (segmented
@@ -1674,7 +1674,7 @@ Visualising it is one of the project's goals.
 
 - **The file:** `geomAtlas.gdml`, 26 MB, exported by ROOT. It is kept outside the
   repository (`~/SHAPER_tests/CSG/root_tests`), and tests that need it are skipped when
-  `CSGR_REFERENCE` does not name it.
+  `TALAIA_REFERENCE` does not name it.
 - **What ROOT 6.40.02 measures on it:**
 
   | | |
@@ -1736,12 +1736,12 @@ Visualising it is one of the project's goals.
 
 - Done:
   - the GDML reader for every solid of section 3.1, materials, divisions and replicas;
-  - lowering (`csgr::solid`), the geometry model (`csgr::geometry`) and the GDML build
-    (`csgr_gdml::build`), where a division cell is a clone of the cell volume sharing its
+  - lowering (`talaia::solid`), the geometry model (`talaia::geometry`) and the GDML build
+    (`talaia_gdml::build`), where a division cell is a clone of the cell volume sharing its
     placements;
-  - brute-force `locate` (`csgr::reference`) with the rules of section 6;
+  - brute-force `locate` (`talaia::reference`) with the rules of section 6;
   - the ROOT oracle on points, for GDML files, `.root` files and macros (section 11);
-  - the PyROOT exporter and `csgr-root` (section 3.2).
+  - the PyROOT exporter and `talaia-root` (section 3.2).
 - Results on the 22 test files in `~/SHAPER_tests/CSG/root_tests`:
   - 20 read. geomD0 stops on ELA30x1, whose polycone turns back in z, as ROOT does; two
     files hold tessellated solids, which are out of scope;
@@ -1790,7 +1790,7 @@ Visualising it is one of the project's goals.
 - **Speed against ROOT** (2026-11-20, `ca08f79`, this machine, release build, one
   thread). Same 20,000 points per file. ROOT ran as an ACLiC-compiled C++ macro, not
   PyROOT, timing `TGeoManager::Import` with voxelisation, and `FindNode` after `CdTop`.
-  Our load is reading the `.csgr.json` plus building; our locate is the brute-force
+  Our load is reading the `.talaia.json` plus building; our locate is the brute-force
   `reference::locate`.
 
   | | load, ROOT | load, ours | locate per point, ROOT | locate per point, ours | memory, ROOT | memory, ours |
@@ -1811,7 +1811,7 @@ Visualising it is one of the project's goals.
 
 **Progress on milestone 3** (2026-11-20):
 
-- **Fast `locate`** (`csgr::locate`): one BVH per logical volume over its daughters'
+- **Fast `locate`** (`talaia::locate`): one BVH per logical volume over its daughters'
   boxes in its frame, assemblies flattened into it with their chains of placements;
   volumes sharing placements (division cells) share it. Candidates are taken in
   definition order and their points mapped placement by placement, as brute force does,
@@ -1821,7 +1821,7 @@ Visualising it is one of the project's goals.
   files and the 3 ROOT originals at 20,000 points each. Batches run over rayon's pool;
   labels are interned as in llevant, identical on 1, 4 and 7 threads.
 - **Against ROOT, like for like** (`tools/oracle/find_node_bench.C` and
-  `csgr-root/examples/bench.rs`: the same 20,000 points × 10 repeats, best of three runs,
+  `talaia-root/examples/bench.rs`: the same 20,000 points × 10 repeats, best of three runs,
   two rounds within 5 %; ROOT's `CdTop` + `FindNode` with one navigator per thread via
   `SetMaxThreads`; ours includes building the interned labels):
 
@@ -1838,7 +1838,7 @@ Visualising it is one of the project's goals.
 - **Octrees and sector boxes.** Counting the wasted evaluations per level showed where
   they were: ~40 % in two ATLAS levels of 768 and 1024 φ slices (ECO1, STAC), whose
   slices all had the whole ring's box (`solid::bbox` ignored φ), and most of the rest in
-  similar rings. The octree (`csgr::octree`, llevant's, without residual programs;
+  similar rings. The octree (`talaia::octree`, llevant's, without residual programs;
   `GridMode::{Auto, Always, Off}`) helped Alice; sector boxes (section 7) fixed ATLAS:
   wasted evaluations per point 23.7 → 3.4, candidates 26.8 → 6.6. Both are exact: the
   fast path equals brute force in every grid mode on the random scenes, and all inputs
@@ -1863,7 +1863,7 @@ Visualising it is one of the project's goals.
     order instead of walking a BVH (ATLAS visits ~2,200 small levels, each its own
     allocation); compare `f²` with `tol²·|∇f|²` instead of taking the square root; build
     label keys without allocating paths.
-- **`trace`** (`csgr::trace`, after llevant's tracer; brute force `reference::trace`, the
+- **`trace`** (`talaia::trace`, after llevant's tracer; brute force `reference::trace`, the
   same tracer with every daughter a candidate; `reference::traces_agree`, llevant's rule
   with a daughter's surfaces checked in its own frame and the neighbouring segment's).
   Checked:
@@ -1888,17 +1888,17 @@ Visualising it is one of the project's goals.
   most levels have few daughters, and the solid-box test already skips the others;
   Alice's crowded mothers are where it pays. Per segment on ATLAS: 0.75 µs on one
   thread.
-- **Slices and the command** (`csgr::view`, `csgr-render`, `csgr-cli`). `Slice` is
+- **Slices and the command** (`talaia::view`, `talaia-render`, `talaia-cli`). `Slice` is
   llevant's: one traced line per image row, each pixel the segment holding its centre (a
   centre exactly on a segment boundary goes to the segment that starts there). Colours
   by volume, material or depth are hashed from names, so they stay the same between
   runs, between the GDML and ROOT forms, and across edits; problems are llevant's
   magenta stripes, outside the world is white; outlines between volumes or materials.
-  The `csgr` command has `info`, `locate`, `trace` and `slice` so far, over both
+  The `talaia` command has `info`, `locate`, `trace` and `slice` so far, over both
   readers; the region defaults to the world's box (`Geometry::bounds`).
   - Checked: on 30 random scenes every pixel's label is brute-force `locate`'s at its
     centre, but for the on-surface band; the same on whole slices of the originals
-    against `csgr locate` on the pixel centres: D0 (x = 3, 1.2 M pixels) and Alice
+    against `talaia locate` on the pixel centres: D0 (x = 3, 1.2 M pixels) and Alice
     (z = 7) all equal, ATLAS y = 1 all but 16 on-surface points, ATLAS z = 1 all but
     408: 56 on-surface and 352 centres lying exactly on the 45° faces where two MANY φ
     sectors (WSEC_11, WSEC_12) touch, which `locate` gives to MUC1, the MANY volume
@@ -1930,13 +1930,13 @@ Visualising it is one of the project's goals.
 - **`--level`** (2026-11-20): fast and brute-force `locate_to` and `trace_to` give the
   full labels and segments cut at the level, on random scenes and on every golden file.
   On ATLAS's GDML, Alice's GDML and the three originals, 10,000 points and 1,000 chords
-  at every level differ in nothing (`csgr_oracle::check_levels`). An atlas.root y = 1
+  at every level differ in nothing (`talaia_oracle::check_levels`). An atlas.root y = 1
   slice (1,200 px, 12 threads) takes 6 ms at level 0, 81 ms at level 2 and 92 ms in
   full: the deep parts of ATLAS are few and small.
 - **`--volume`** (2026-11-20): on random scenes opened at every volume, fast locate and
   trace still give brute force's labels. `--volume INNE` on atlas.root opens the
   inner detector: 5,730,050 instances, 11 levels.
-- **`bbox`** (2026-11-20): the rules of section 8.1 in the new crate `csgr-scene`.
+- **`bbox`** (2026-11-20): the rules of section 8.1 in the new crate `talaia-scene`.
   - At first each instance's box was its volume's box carried to the world frame:
     conservative, and larger than the instance under a rotation. Since then (task #35,
     milestone 4's first step) it is the placed box of section 7.
@@ -1945,7 +1945,7 @@ Visualising it is one of the project's goals.
 - **Density and instance ids in labels** (2026-11-20):
   - Materials carry their density, `None` for a name the GDML file only refers to (a
     NIST material). Composition was flattened later (section 4, 2026-11-23).
-  - Instance ids follow llevant's `instance.rs` (`csgr::instance`). A volume's
+  - Instance ids follow llevant's `instance.rs` (`talaia::instance`). A volume's
     instances are `base(v) .. base(v + 1)`, one block per site. A site is a (mother,
     placement) pair, because division cells share their daughters.
   - Ids are made on first use: dense, and they round-trip with paths (random scenes,
@@ -1957,13 +1957,13 @@ Visualising it is one of the project's goals.
 
 **Milestone 4, progress** (from 2026-11-20):
 
-- **Placed boxes** (task #35; section 7, "Placed boxes"), used by `csgr bbox`.
+- **Placed boxes** (task #35; section 7, "Placed boxes"), used by `talaia bbox`.
   - Tests: every point inside 15 kinds of solid (booleans, a scaled tube included), under
     random rotations, mirrors and scaling maps, with and without clips, is in its
     placed box; a rod at any angle gets its exact box, where the box of its rotated box
     was up to 41 % of its radius over; llevant's bounding tests, ported. Breaking the
     circle formula or an arb8 corner fails them.
-  - On real geometries (`csgr_oracle::check_placed`, random points, half aimed at deep
+  - On real geometries (`talaia_oracle::check_placed`, random points, half aimed at deep
     instances): every instance a point is in, along its path and among the daughters of
     an overlap, holds it in its placed box. 0 misses on the golden files, on ATLAS's
     and Alice's GDML (48,084 and 20,942 instances checked) and on atlas, d0 and alice2
@@ -1978,10 +1978,10 @@ Visualising it is one of the project's goals.
     volumes). The tilted modules (XMOD, a trd1) reach out of their φ slice (XPHI, a tube
     segment of ±5.625°), and the straws placed in that part are wholly outside it. The
     space there is the neighbouring slice's: at (626.558, −52.842, 356.37) mm, under
-    an XPHI_1 straw's old box, csgr and ROOT's `FindNode` both give
+    an XPHI_1 straw's old box, talaia and ROOT's `FindNode` both give
     `XPHI_32/XMOD_2/…/XBH1_1`. Those straws can never be reached. They are protrusions,
     for the checker to report and to compare with TGeoChecker.
-- **The check: lines** (task #37; section 7, "Built: the lines"), `csgr check`.
+- **The check: lines** (task #37; section 7, "Built: the lines"), `talaia check`.
   - Tests: planted faults with their exact depth and volume within 5 sigma (cubes
     overlapping by 5 mm, protrusions of 5 and 2 mm, a MANY one apart, a slab 1e-4 mm
     thick below the threshold at its true depth, a tube across a cube, a plate 1 mm thick
@@ -2005,7 +2005,7 @@ Visualising it is one of the project's goals.
     | time, 12 threads | 23 s | 41–44 s | 246 s |
     | found by both | 2,357 | 4,617 | 5,733 |
     | ROOT only | 5,179 | 2,919 | 1,803 |
-    | csgr only, not MANY | 76 overlaps | 92 overlaps | 94 overlaps |
+    | talaia only, not MANY | 76 overlaps | 92 overlaps | 94 overlaps |
     | protrusions of MANY daughters | 18,104 | 22,386 | 22,410 |
 
     TGeoChecker: 7,536 (5,603 extrusions, 1,933 overlaps) in 3.0 s on 12 threads, from
@@ -2017,7 +2017,7 @@ Visualising it is one of the project's goals.
       2.9 mm thick and 640 mm³, reaching 72 mm out, found from h = 5 mm. A finer
       spacing where they can be (llevant's refining) or points at the solids' corners
       and edges, as TGeoChecker tests, would find them: not decided.
-    - **csgr only**: overlaps TGeoChecker does not report, the largest the +z forward
+    - **talaia only**: overlaps TGeoChecker does not report, the largest the +z forward
       shielding (section 12, milestone 3: `SHHo_26` with `SH15_43` in `OUTE`, 5·10¹⁰
       mm³) and its neighbours `SHHk…SHHw` with `SH11…SH1c`, then `FSS*` in `FEET` and
       `FEE1`. ROOT's `Contains` confirms their points. Why ROOT misses the 92 at
@@ -2031,17 +2031,17 @@ Visualising it is one of the project's goals.
     - **Reach against ROOT's distance**, matched problems at h = 30: median ratio 0.94,
       within 10 % for 2,189 of 4,599, below 0.9 for 1,962, above 1.1 for 448. Both are
       maxima over sampled points: ROOT's mesh corners are often the farthest points,
-      csgr's line ends lie on faces; the lowest ratios are problems of 19–278 mm³ met by
+      talaia's line ends lie on faces; the lowest ratios are problems of 19–278 mm³ met by
       a few lines.
   - d0 and alice2 (exported), h = 30 mm, 12 threads; nodes compared as full paths
     through assemblies (Alice's TGeoVolumeAssembly):
 
     | | d0 | alice2 |
     |---|---|---|
-    | csgr / TGeoChecker time | 28 s / 0.7 s | 80 s / 2.3 s |
+    | talaia / TGeoChecker time | 28 s / 0.7 s | 80 s / 2.3 s |
     | found by both | 730 | 19 |
     | ROOT only | 55, most at ROOT's 1e-3 mm threshold, all ≤ 2 mm | 4, all ≤ 0.02 mm |
-    | csgr only | 113 (110 overlaps) | 59 |
+    | talaia only | 113 (110 overlaps) | 59 |
     | points confirmed by ROOT's `Contains` | 4,806 of 4,806 | 79 of 79 |
 
     d0.root repeats volume and node names, so `check_points.py` tries every volume and
@@ -2058,14 +2058,14 @@ Visualising it is one of the project's goals.
 (whole), `engine.md` "Queries" (first hits) and "Views", decisions 0001 and 0007. The CPU
 part comes first, the GPU port after it on top of the same answers.
 
-- **Camera and cutaways** (`csgr::view`, from llevant `view.rs`; built 2026-11-22):
+- **Camera and cutaways** (`talaia::view`, from llevant `view.rs`; built 2026-11-22):
   - `Camera`: pinhole (eye, target, up, vertical field of view) or orthographic (the
     view's height); `fit` to a box; the origin, direction and point of each pixel's ray.
   - `Cutaway`: a union of convex regions, each an intersection of half-spaces: a plane, a
     wedge about an axis (one region up to a half-turn, two beyond), a box kept or
     removed. `kept` gives the parts of a ray outside it, each with the normal of the cut
     face it starts on.
-- **Visibility** (`csgr::hit::Visibility`; built 2026-11-22, changed from the plan):
+- **Visibility** (`talaia::hit::Visibility`; built 2026-11-22, changed from the plan):
   - **per volume**, whether its own material is drawn (`drawn`). A volume not drawn is
     see-through, its daughters still drawn. Air and vacuum are not drawn by default
     (`--show-air` draws them): materials of known density under 0.01 g/cm³, and,
@@ -2085,7 +2085,7 @@ part comes first, the GPU port after it on top of the same answers.
   - a level limit (`--level n`, as slices: the label cut after n + 1 placements, a
     volume at that level drawn solid whatever its material).
   - Ghosts and see-through veils come with the viewer (milestone 6).
-- **First hits** (`csgr::hit`, from llevant `hit.rs`): windows of doubling length from the
+- **First hits** (`talaia::hit`, from llevant `hit.rs`): windows of doubling length from the
   ray's start (160 mm first, llevant's 16 cm), each traced with `trace_to` at the
   visibility's level, until a visible segment is met. Built in two steps, measured in
   between, so no speed-up is assumed before it is timed:
@@ -2097,19 +2097,19 @@ part comes first, the GPU port after it on top of the same answers.
     the inverse transpose of its placement path's transform, normalised, turned to face
     the ray. A hit at the start of a cutaway part inside a visible volume takes the cut
     face's normal.
-- **Images** (`csgr-render`, from llevant `colours` and `shading`): colours by volume,
+- **Images** (`talaia-render`, from llevant `colours` and `shading`): colours by volume,
   material, instance or depth, as slices; flat shading, each colour darkened by the
   angle between ray and normal (llevant `shade`); overlaps and unsupported solids as the
   problem stripes.
 - **Realistic looks** (built 2026-11-23, `--colour realistic`): llevant's `materials`
-  and `shading` ported as `csgr_render::looks` and `csgr_render::shading`, formulas and
+  and `shading` ported as `talaia_render::looks` and `talaia_render::shading`, formulas and
   constants unchanged (llevant `rendering.md` "Realistic images", decision 0007).
   - Each material's flattened composition (section 4) is split into parts (water,
     oxides as concrete or ceramic, polymer, carbon, metals) weighed by volume, and their
     appearances (linear albedo, roughness, metalness, clarity) blended. Differences
     from llevant: materials are keyed by name, not number, and have one density, which
     picks whether water is free or bound. Under 0.02 g/cm³, or a NIST gas without a
-    density, is gas; an unknown composition is grey (`unknown`). csgr has no void.
+    density, is gas; an unknown composition is grey (`unknown`). talaia has no void.
     Noble elements in a material at least as heavy are `liquid` (clear, colourless),
     where llevant makes them gas whatever the density: detectors hold liquid argon
     (ATLAS: 2,092 volumes at 1.4 g/cm³, and 1% of argon in the forward calorimeter's
@@ -2123,17 +2123,17 @@ part comes first, the GPU port after it on top of the same answers.
     Slices show each look's albedo. Problems keep their stripes, shaded flat.
   - `--look NAME=SPEC` (repeatable) and `--looks FILE` (`NAME SPEC` per line) override
     a look; NAME is matched as written or without ROOT's `0x…` suffix, and naming a
-    material the geometry lacks is an error. `csgr materials` lists each material used:
+    material the geometry lacks is an error. `talaia materials` lists each material used:
     density, volumes, look, colour, roughness, metalness, the parts it is read as and
     its main elements (JSON with `--format json`).
   - On ATLAS the ROOT and GDML forms give every material the same look (144 of 144).
     Flat colourings are unchanged, byte for byte.
-- **`csgr render`** (section 7.3), llevant's arguments: `--eye` and `--target`, or
+- **`talaia render`** (section 7.3), llevant's arguments: `--eye` and `--target`, or
   `--from` (from the framed box's centre towards the eye; llevant's default
   −0.6, −0.7, 0.4), `--region`, `--size WxH`, `--fov`, `--ortho`, `--up`, `--clip`,
   `--wedge`, `--box`, `--remove-box`, `--hide`, `--isolate`, `--show-air`, `--level`,
   `--colour`, `-o`. Framed on the world's daughters' placed boxes (a world solid is
-  often far larger than what it holds), or on the instances isolated (`csgr bbox`). It
+  often far larger than what it holds), or on the instances isolated (`talaia bbox`). It
   prints the time, rays per second, and how many pixels show problems.
 - **Tests**, as llevant's `tests/views.rs`: against brute force, no point of the kept
   parts before a hit is visible and the hit is the first visible segment of
@@ -2147,7 +2147,7 @@ part comes first, the GPU port after it on top of the same answers.
     in half by `--clip 0,0,0,0,-1,0` 1.5 s (1.4·10⁶ rays/s); the GDML whole 3.3 s, its
     rays stopping early at the overlaps the lost MANY flags make (182,477 problem
     pixels). Where the 13.4 s go is not measured yet: profile before building step 2.
-- **Then the GPU** (`csgr-gpu`, section 9 "GPU"): the export, the shader port with
+- **Then the GPU** (`talaia-gpu`, section 9 "GPU"): the export, the shader port with
   per-level state kept small, sliced dispatches, checked against the CPU ray by ray.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
@@ -2155,7 +2155,7 @@ part comes first, the GPU port after it on top of the same answers.
 2. **Readers and reference:**
    - the GDML reader for the first-version solids (defines, units, materials, solids,
      structure, setup), keeping source positions for write-back (section 8.6);
-   - **the PyROOT exporter and `csgr-root`** for the version 1 ROOT shapes, assemblies, MANY
+   - **the PyROOT exporter and `talaia-root`** for the version 1 ROOT shapes, assemblies, MANY
      flags and expanded divisions;
    - the lowering of solids to programs;
    - brute-force `locate` with the MCNP-free hierarchy rules (mother by default, assemblies,
