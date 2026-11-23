@@ -239,6 +239,10 @@ fn normalized(n: Vec3) -> Option<Vec3> {
     (len > 0.0 && len.is_finite()).then(|| scale(n, 1.0 / len))
 }
 
+/// How much of the image [`Camera::fit`] leaves around the framed box, as a fraction
+/// of its half-height (and half-width).
+pub const FIT_MARGIN: f64 = 0.05;
+
 /// A camera: `width × height` pixels looking from `eye` at `target`, `up` any vector not
 /// along the view direction, rays reaching `reach` mm. A pinhole with `fov_deg` the
 /// vertical field of view, or with `ortho` the height of the view (mm) seen straight on,
@@ -257,22 +261,51 @@ pub struct Camera {
 }
 
 impl Camera {
-    /// A camera looking along `dir` that frames all of `region` (fov 30°, `up` along z
-    /// unless `dir` is).
+    /// A camera looking along `dir` at the centre of `region` that frames all of it
+    /// (fov 30°, `up` along z unless `dir` is): the eye as close as it can be with each
+    /// of the box's corners inside the image on both axes, with a margin of
+    /// [`FIT_MARGIN`].
     pub fn fit(region: &Aabb, dir: Vec3, width: usize, height: usize) -> Camera {
         let dir = normalize(dir);
         let centre = region.center();
         let radius = 0.5 * norm(sub(region.hi, region.lo));
         let fov_deg: f64 = 30.0;
-        let aspect = (width as f64 / height as f64).min(1.0);
-        let half = (0.5 * fov_deg).to_radians();
-        // The bounding sphere fits the narrower side of the image.
-        let dist = radius / (half.tan() * aspect).atan().sin();
         let up = if dir[2].abs() > 0.99 {
             [0.0, 1.0, 0.0]
         } else {
             [0.0, 0.0, 1.0]
         };
+        // The image's right and up, as `basis` gives them.
+        let r = normalize(cross(dir, up));
+        let u = cross(r, dir);
+        let ty = (0.5 * fov_deg).to_radians().tan() * (1.0 - FIT_MARGIN);
+        let tx = ty * width as f64 / height as f64;
+        // A corner at `x` right, `y` up and `z` beyond the centre is in the image when
+        // |x| ≤ tx·(dist + z) and |y| ≤ ty·(dist + z). It also keeps the eye in front
+        // of every corner.
+        let mut dist: f64 = 0.0;
+        for i in 0..8 {
+            let c = [
+                if i & 1 == 0 {
+                    region.lo[0]
+                } else {
+                    region.hi[0]
+                },
+                if i & 2 == 0 {
+                    region.lo[1]
+                } else {
+                    region.hi[1]
+                },
+                if i & 4 == 0 {
+                    region.lo[2]
+                } else {
+                    region.hi[2]
+                },
+            ];
+            let rel = sub(c, centre);
+            let (x, y, z) = (dot(rel, r), dot(rel, u), dot(rel, dir));
+            dist = dist.max((x.abs() / tx).max(y.abs() / ty) - z);
+        }
         Camera {
             eye: sub(centre, scale(dir, dist)),
             target: centre,

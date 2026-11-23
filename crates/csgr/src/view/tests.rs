@@ -247,3 +247,65 @@ fn opened_volumes_keep_the_fast_paths_exact() {
         }
     }
 }
+
+/// Where `p` lands on `cam`'s image: `x` from -aspect to aspect, `y` from -1 to 1.
+fn on_image(cam: &Camera, p: crate::vec3::Vec3) -> (f64, f64) {
+    use crate::vec3::{dot, sub};
+    let [f, r, u] = cam.basis();
+    let rel = sub(p, cam.eye);
+    let z = dot(rel, f);
+    assert!(z > 0.0, "{p:?} is behind the eye");
+    let t = (0.5 * cam.fov_deg).to_radians().tan();
+    (dot(rel, r) / (z * t), dot(rel, u) / (z * t))
+}
+
+#[test]
+fn a_fitted_camera_frames_the_box_tightly_in_any_image_shape() {
+    // A tall box, as a detector seen from the side, and a flat one.
+    let boxes = [
+        Aabb {
+            lo: [-1.0, -1.0, -2.5],
+            hi: [1.0, 1.0, 2.5],
+        },
+        Aabb {
+            lo: [-3.0, -2.0, -0.5],
+            hi: [3.0, 2.0, 0.5],
+        },
+    ];
+    let dirs = [[0.6, 0.7, -0.4], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]];
+    for b in &boxes {
+        for dir in dirs {
+            for (w, h) in [(1920, 1080), (1080, 1920), (500, 500)] {
+                let cam = Camera::fit(b, dir, w, h);
+                let aspect = w as f64 / h as f64;
+                let (mut x, mut y) = (0.0f64, 0.0f64);
+                for i in 0..8 {
+                    let c = [
+                        if i & 1 == 0 { b.lo[0] } else { b.hi[0] },
+                        if i & 2 == 0 { b.lo[1] } else { b.hi[1] },
+                        if i & 4 == 0 { b.lo[2] } else { b.hi[2] },
+                    ];
+                    let (cx, cy) = on_image(&cam, c);
+                    x = x.max(cx.abs());
+                    y = y.max(cy.abs());
+                }
+                let fill = (x / aspect).max(y);
+                assert!(
+                    fill <= 1.0,
+                    "{b:?} {dir:?} {w}x{h}: a corner is outside ({fill})"
+                );
+                assert!(
+                    fill >= 0.9,
+                    "{b:?} {dir:?} {w}x{h}: framed loosely ({fill})"
+                );
+                // The rays reach past the far corners.
+                let far = (0..3)
+                    .map(|k| (b.hi[k] - b.lo[k]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                let to_centre = crate::vec3::norm(crate::vec3::sub(b.center(), cam.eye));
+                assert!(cam.reach >= (to_centre + 0.5 * far) * (1.0 - 1e-12));
+            }
+        }
+    }
+}
