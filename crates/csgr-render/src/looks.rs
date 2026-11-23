@@ -11,8 +11,8 @@
 //!    Mg, Na, K, Li, Ba, Sr, Al, Si, B, Ti, ..., then Fe and the other metals): those
 //!    oxides are mineral, concrete when the material has calcium, ceramic otherwise.
 //! 3. Hydrogen and carbon left are polymer (carbon with little hydrogen is carbon:
-//!    graphite, carbides; boron, silicon, phosphorus and sulphur without oxygen go there
-//!    too).
+//!    graphite, carbides; boron, phosphorus and sulphur without oxygen go there too).
+//!    Silicon without oxygen is silicon (sensors, chips).
 //! 4. Metals left are steel (Fe, Cr, Ni, Mn, Co, V, Nb, rare ones), copper (Cu, Zn, Sn,
 //!    Ag, Au), tungsten (W, Ta, Mo, Hf, Re), lead (Pb, Bi, Tl, Hg) or light metal (Al,
 //!    Mg, Ti, Zr, Be, Li).
@@ -46,8 +46,10 @@ pub enum Category {
     Concrete,
     /// Other oxides: alumina, silica, glass, crystals.
     Ceramic,
-    /// Graphite, carbides, boron, silicon.
+    /// Graphite, carbides, boron, phosphorus, sulphur.
     Carbon,
+    /// Silicon: sensors, chips.
+    Silicon,
     /// Iron, chromium, nickel alloys and the metals that look like them.
     Steel,
     /// Copper and its alloys.
@@ -63,13 +65,14 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 12] = [
+    pub const ALL: [Category; 13] = [
         Category::Gas,
         Category::Water,
         Category::Polymer,
         Category::Concrete,
         Category::Ceramic,
         Category::Carbon,
+        Category::Silicon,
         Category::Steel,
         Category::Copper,
         Category::Tungsten,
@@ -86,6 +89,7 @@ impl Category {
             Category::Concrete => "concrete",
             Category::Ceramic => "ceramic",
             Category::Carbon => "carbon",
+            Category::Silicon => "silicon",
             Category::Steel => "steel",
             Category::Copper => "copper",
             Category::Tungsten => "tungsten",
@@ -105,6 +109,7 @@ impl Category {
             Category::Concrete => 2.3,
             Category::Ceramic => 2.5,
             Category::Carbon => 2.0,
+            Category::Silicon => 2.33,
             Category::Steel => 7.9,
             Category::Copper => 8.9,
             Category::Tungsten => 19.3,
@@ -144,11 +149,14 @@ impl Category {
             Category::Concrete => ([0.36, 0.35, 0.32], 0.9, 0.0),
             Category::Ceramic => ([0.72, 0.70, 0.65], 0.55, 0.0),
             Category::Carbon => ([0.045, 0.045, 0.05], 0.7, 0.0),
+            // A polished wafer: dark blue-grey, with a semiconductor's lustre.
+            Category::Silicon => ([0.13, 0.14, 0.19], 0.25, 0.35),
             Category::Steel => ([0.56, 0.57, 0.58], 0.35, 1.0),
             Category::Copper => ([0.955, 0.64, 0.54], 0.3, 1.0),
             Category::Tungsten => ([0.50, 0.50, 0.48], 0.4, 1.0),
             Category::Lead => ([0.45, 0.46, 0.50], 0.6, 1.0),
-            Category::LightMetal => ([0.91, 0.92, 0.92], 0.4, 1.0),
+            // Brushed or anodised rather than polished: grey with highlights.
+            Category::LightMetal => ([0.75, 0.76, 0.77], 0.5, 1.0),
             Category::Unknown => ([0.4, 0.4, 0.4], 0.6, 0.0),
         };
         Appearance {
@@ -361,7 +369,8 @@ fn metal_category(z: usize) -> Option<Category> {
         29 | 30 | 47 | 50 | 79 => Category::Copper,
         42 | 72 | 73 | 74 | 75 => Category::Tungsten,
         80..=83 => Category::Lead,
-        5 | 14 | 15 | 16 | 6 => Category::Carbon,
+        5 | 15 | 16 | 6 => Category::Carbon,
+        14 => Category::Silicon,
         2 | 10 | 18 | 36 | 54 | 86 => Category::Gas,
         // Halogens left over: not seen.
         9 | 17 | 35 | 53 => return None,
@@ -546,8 +555,12 @@ fn split(w: &[f64; Z_MAX + 1]) -> Split {
             *rest.entry(c).or_insert(0.0) += m;
         }
     }
-    let nonmetal = rest.get(&Category::Carbon).copied().unwrap_or(0.0);
-    let is_metal = |c: &Category| !matches!(c, Category::Carbon | Category::Gas);
+    let nonmetal = [Category::Carbon, Category::Silicon]
+        .iter()
+        .filter_map(|c| rest.get(c))
+        .sum::<f64>();
+    let is_metal =
+        |c: &Category| !matches!(c, Category::Carbon | Category::Silicon | Category::Gas);
     let main_metal = rest
         .iter()
         .filter(|(c, _)| is_metal(c))
@@ -563,6 +576,7 @@ fn split(w: &[f64; Z_MAX + 1]) -> Split {
         && nonmetal < 0.1 * metals
     {
         rest.remove(&Category::Carbon);
+        rest.remove(&Category::Silicon);
         *rest.entry(c).or_insert(0.0) += nonmetal;
     }
     for (c, m) in rest {

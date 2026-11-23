@@ -11,7 +11,7 @@
 
 use csgr::{Camera, Vec3};
 
-use crate::colours::{BACKGROUND, Rgb};
+use crate::colours::Rgb;
 use crate::looks::{Appearance, linear_to_srgb};
 
 type V3 = [f32; 3];
@@ -41,7 +41,7 @@ const PI: f32 = std::f32::consts::PI;
 const KEY: f32 = 2.6;
 const FILL: f32 = 0.7;
 /// Linear radiance of the sky and the ground of the environment.
-const SKY: V3 = [0.62, 0.66, 0.72];
+const SKY: V3 = [0.40, 0.43, 0.48];
 const GROUND: V3 = [0.22, 0.21, 0.20];
 
 /// The studio rig of a camera: unit directions towards the key and fill lights, and the
@@ -180,11 +180,22 @@ pub fn to_srgb8(c: V3) -> Rgb {
     c.map(|x| (linear_to_srgb(aces(EXPOSURE * x)) * 255.0 + 0.5) as u8)
 }
 
-/// Background of realistic images: [`BACKGROUND`] fading to light grey below the horizon
-/// of the view.
+/// Background of realistic images (sRGB) straight above and below the view: dark, so
+/// bright metals stand out against it.
+const BACKGROUND_TOP: Rgb = [96, 100, 106];
+const BACKGROUND_BOTTOM: Rgb = [34, 35, 38];
+
+/// Background of realistic images: [`BACKGROUND_TOP`] fading to [`BACKGROUND_BOTTOM`]
+/// with the height of the ray in the view.
 pub fn background(dir: Vec3, up: V3) -> Rgb {
-    let s = 0.82 + 0.18 * (0.5 + 0.5 * dot3(f3(dir), up));
-    BACKGROUND.map(|x| ((f32::from(x) / 255.0) * s * 255.0 + 0.5) as u8)
+    let t = 0.5 + 0.5 * dot3(f3(dir), up);
+    [0, 1, 2].map(|i| {
+        let (a, b) = (
+            f32::from(BACKGROUND_BOTTOM[i]),
+            f32::from(BACKGROUND_TOP[i]),
+        );
+        (a + (b - a) * t + 0.5) as u8
+    })
 }
 
 /// The colour of a hit seen along `dir`: a surface with look `a` and unit `normal`

@@ -209,3 +209,16 @@ fn looks_of_a_geometry() {
     let bad = vec![("Gold".to_string(), Spec::default())];
     assert!(Looks::new(&g, &bad).is_err());
 }
+
+#[test]
+fn silicon_is_its_own_look_but_alloys_aluminium() {
+    assert_eq!(analyse(&[(14, 1.0)], Some(2.33)).main(), Category::Silicon);
+    // Chips: mostly silicon, some tin and aluminium.
+    let chips = analyse(&[(14, 0.61), (50, 0.32), (13, 0.07)], Some(3.2));
+    assert_eq!(chips.main(), Category::Silicon, "{chips}");
+    // A cast aluminium alloy: its silicon joins the aluminium.
+    let alloy = analyse(&[(13, 0.93), (14, 0.07)], Some(2.68));
+    assert_eq!(alloy.main(), Category::LightMetal, "{alloy}");
+    assert_eq!(alloy.parts.len(), 1, "{alloy}");
+    assert_eq!("silicon".parse::<Category>(), Ok(Category::Silicon));
+}
