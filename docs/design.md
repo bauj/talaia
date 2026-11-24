@@ -1054,9 +1054,10 @@ There is one compiled geometry and two evaluators:
   - CI runners and many users' machines have no GPU.
 
 **Choosing the 3D backend:** `--backend auto|gpu|cpu`, also offered in the viewer's
-settings.
+settings. `talaia render` defaults to `cpu` (exact, and the same image on every machine);
+the viewer defaults to `auto` (decided with the GPU port design, user).
 
-- `auto` (the default):
+- `auto`:
   - the GPU when the adapter is a hardware one, discrete before integrated, and Vulkan or
     Metal before D3D12;
   - the CPU when the only adapter is a software one (lavapipe, wgpu's `DeviceType::Cpu`)
@@ -1078,6 +1079,9 @@ settings.
   refined a still view in 0.7 s against 2.4 s.
 - Both backends take one batch at a time and give up stale ones (decision 0013).
 - The GPU is checked against the CPU ray by ray (section 11).
+- `auto` and `gpu` fall back to the CPU, with a notice, for what the GPU cannot draw: rules
+  whose state along a path needs more than one bit per level, paths deeper than 32 levels,
+  a failed upload (and, for `auto`, a software adapter).
 
 The fast path and the brute force of section 6 are a different pair: both run on the CPU,
 and brute force is only the tests' reference.
@@ -1094,7 +1098,7 @@ talaia locate det.gdml 0 0 0  120 -3.5 40      # or --points file|-, --format te
 talaia trace  det.gdml --from -100,0,0 --to 100,0,0   # or --lines file|- (x0 y0 z0 x1 y1 z1)
 talaia slice  det.gdml --plane z=37 --px 1200 --colour material -o slice.png
 talaia render det.gdml --clip 0,0,0,0,-1,0 --hide 'mat G4_AIR' -o view.png  # cut away y > 0
-talaia render det.gdml --gpu -o view.png       # on the GPU (section 7.2)
+talaia render det.gdml --backend gpu -o view.png  # on the GPU (section 7.2)
 talaia check  det.gdml --h 30                  # exit status 1 if anything is found
 talaia check  det.gdml --select 'in path /world/cave/ITS' --h 0.5
 talaia materials det.gdml                      # each material's look in realistic images
@@ -1111,7 +1115,7 @@ talaia locate geom.talaia.json 0 0 0             # ROOT, through the exporter (s
 | `locate` | per point: the label (status, path, volume, material, density) |
 | `trace` | per line: the segments, with their labels and the surfaces entered and left |
 | `slice` | the image of a plane: exact boundaries along rows (section 7.1) |
-| `render` | a 3D view: the first visible volume along each pixel's ray, shaded; on the CPU, or with `--gpu` on the GPU |
+| `render` | a 3D view: the first visible volume along each pixel's ray, shaded; on the CPU, or with `--backend gpu` (or `auto`) on the GPU |
 | `check` | overlaps and protrusions (section 7), largest first |
 | `materials` | what each material looks like in realistic images, and why (from its composition, section 4) |
 | `view` | the viewer (feature `viewer`), at a saved view with `--state` |
@@ -1541,17 +1545,42 @@ The port keeps each module's tests (unit tests and property tests against brute 
 | viewer: `gizmo.rs`, `app/drag.rs`, `app/editing.rs`, the inspector panels, `selection.rs`, `ruler.rs`, `marks.rs`, undo history, view file | adapted | edit placements and solid parameters instead of card text |
 | viewer: MCNP card text, `input_edits`, FMESH `mesh/`, `Source`; `llevant-scene` `source/`, `labels.rs` | no | MCNP |
 
-**GPU:**
+**GPU** (built 2026-11-23/24, `talaia-gpu`; design note
+`docs/superpowers/specs/2026-11-23-gpu-port-design.md`):
 
+- **Export.** `talaia::export` gives a flat copy of the geometry: shapes, programs,
+  solids, volumes, a level per volume with daughters, its entries (a placement chain
+  through assemblies composed into one transform, in f64, with its box in the level's
+  frame), and each level's BVH or octree (the CPU's choice). `talaia-gpu` packs it into
+  one pool of words, split into bindings when a device's limit asks.
+- **Per-level state** (approach B of the design note): per level of the current path,
+  only the entry taken and the cached exit (where its volume can first be left, or a
+  daughter that wins over a MANY entry entered, with the surface and its f32 error).
+  The ray is carried from the world down the path when needed, never stored per level.
+  After a step only the levels whose exit was passed are located again
+  (`CACHE_EXITS`, measured below). Depth is capped at 32 levels; deeper geometries
+  render on the CPU.
 - **Descent.** With the mother as default, the next event at a level is the nearest daughter
-  entry or the mother's exit. The GPU's MANY rules apply (section 6).
-- **Depth.** ATLAS, the reference model (section 12), is 12 levels deep; other detector
-  hierarchies may run deeper *(to verify)*. Budget for depth 16 and more. llevant's per-level private state was about 240 words per ray at 8
-  levels, held in local memory (decision 0015), which is too much here. So:
-  - keep per-level state minimal: placement index, transform index, and the current
-    interval, not copied matrices;
-  - use a stackless or restart BVH traversal, not one stack per level;
-  - inline childless volumes (section 4) to cut levels.
+  entry or the mother's exit. The GPU's MANY rules apply (section 6). Entry and exit
+  are bounded by llevant's `exit_bound` (decision 0014) on the program and on its
+  negation (`ENTRY_BOUND`, `EXIT_BOUND`), so a ray stops only where a solid can change.
+- **Rays start at the world's box**, 1 mm before it, not at the eye: f32 steps grow with
+  `t`, and from an eye 120 m away thin walls (ATLAS's < 0.5 mm skins) were stepped over.
+- **Visibility on the GPU**: per entry, bits for its own material drawn, entering a rule's
+  set X, worth entering (something drawn may lie in it), shown at the level shown, each
+  outside and inside X; so `--hide` and `--isolate` rules are drawn on the GPU when
+  their state along a path fits one bit per level. A subtree with nothing drawn is
+  skipped both by the next-daughter search and by locate (a ray crosses it in one
+  step: isolated ATLAS views went from 0.81 s to 0.013 s a frame, section 12).
+- **Shader size.** WGSL compilers inline every call, so the heavy functions (a solid's
+  crossing, `exit_bound`) have one call site each where it matters: the next-daughter
+  search is one loop over octree leaves, BVH and unbounded entries. ATLAS's shader
+  compiles in 3.5 s on RADV (34 s before), once; the driver caches it.
+- **Depth.** ATLAS, the reference model (section 12), is 12 levels deep (13 path levels
+  with the world). llevant's per-level private state was about 240 words per ray at 8
+  levels, held in local memory (decision 0015), which is too much here; talaia keeps
+  5 words per level (above). Not built, only if measured to help: a stackless BVH
+  traversal, inlining childless volumes (section 4).
 - **No per-instance tables.** ATLAS has 29·10⁶ physical instances (ROOT's count), so
   colours and visibility are per volume, per placement or per material, never per
   instance. An instance's number is computed from its path when it is needed (picks, the
@@ -1659,7 +1688,10 @@ The crate prefix `talaia` is a proposal.
 - **Between queries:** points along each segment classify to its label; first hits are the
   first visible segments.
 - **GPU against CPU** ray by ray (MANY rule 4 and rays meeting an overlap excepted,
-  section 6); viewer images against CLI renders.
+  section 6): random scenes (BVH, octrees, hidden, isolated, hiding subtrees, a level),
+  `tests/vs_cpu.rs`; whole ATLAS views pixel by pixel with `examples/gpu_check.rs`
+  (also slowest rays, paths along a ray, steps against a ray's end); frame times with
+  `examples/bench.rs`; viewer images against CLI renders.
 - **Checker:** planted faults found with their depth and volume; fast candidates and
   brute force give the same problems on random scenes; ROOT's `Contains` confirms the
   points reported; comparison with TGeoChecker and Geant4 `CheckOverlaps`.
@@ -2156,6 +2188,30 @@ part comes first, the GPU port after it on top of the same answers.
     pixels). Where the 13.4 s go is not measured yet: profile before building step 2.
 - **Then the GPU** (`talaia-gpu`, section 9 "GPU"): the export, the shader port with
   per-level state kept small, sliced dispatches, checked against the CPU ray by ray.
+  Built 2026-11-23/24.
+  - **Agreement on ATLAS** (atlas.root, 960 × 540, `gpu_check`): pixels outside MANY
+    and overlaps that differ from the CPU: whole view 0, quarter cut 40 (near the wedge's
+    axis, f32 likely), geomAtlas.gdml 12 (grazing slivers under 0.05 mm), isolated INNE
+    0. MANY-choice pixels against rule 4: 5,135 whole, 12,500 cut (section 6).
+  - **Timings** (2026-11-24, AMD RX 580 on RADV, against 12 CPU threads, same session,
+    two rounds; GPU frames back to back without readback, median of 10; CPU best of 3):
+
+    | View | CPU | GPU | |
+    |---|---|---|---|
+    | atlas.root whole, 1920 × 1080 | 1.84–1.88 s | 0.066 s | ×28 |
+    | atlas.root quarter cut (wedge 180°–270°) | 1.40–1.45 s | 0.070 s | ×20 |
+    | atlas.root `--isolate "lv INNE"`, 960 × 540 | 49.1–50.6 s | 0.0133 s | ×3,700 |
+    | geomAtlas.gdml whole, 1920 × 1080 | 0.94–0.96 s | 0.055 s | ×17 |
+
+    One-time cost: the shader compiles in 3.5 s, then the driver's cache makes upload
+    and shader 0.05 s. Steps per ray: mean 0.4–0.8, at most 25.
+  - **The shader's switches**, each turned off alone (same table's views): caching
+    exits +41 to +55 %, the entry bound +14 to +18 %, the exit bound −4 to +9 %, the
+    octree −1 to +1 %, `MAX_LEAVES` 16 instead of 64 0 to +2 %, rule 3 instead of
+    the deepest subtree −9 to +3 %. All stay on; the octree costs nothing on ATLAS.
+  - **Found on the way:** the isolated view took 0.81 s while locate descended into
+    hidden subtrees (rays walked ~200 pieces of the endcap calorimeter); it stops now at
+    an entry with nothing drawn (section 9).
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.
@@ -2208,7 +2264,10 @@ part comes first, the GPU port after it on top of the same answers.
   tracing does it remove?~~ *Measured 2026-11-21: it made the check slower; dropped
   (section 7).*
 - **MANY rule 4 on the GPU:** is the approximation acceptable in practice, or are MANY-heavy
-  geometries (old GEANT3-era descriptions) common among the target users?
+  geometries (old GEANT3-era descriptions) common among the target users? *Measured
+  2026-11-24 on ATLAS: the deepest-subtree stand-in leaves 5,135 of 518,400 pixels
+  (1 %) on another MANY volume than rule 4 on the whole view, 12,500 on a quarter cut
+  (section 6).*
 - ~~**Edits on shared volumes:**~~ *Decided 2026-11-19:* "make unique along this path"
   (section 8.2). Per-instance overrides without cloning are rejected: every query would
   have to look up overrides along its path, and neither GDML nor ROOT can store them.
