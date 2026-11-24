@@ -219,7 +219,29 @@ fn main() {
             v[7],
         );
     }
-    let vis = Visibility::solid(&g);
+    // HIDE=rule;rule..., ISOLATE=rule: as `talaia render --hide`, `--isolate`.
+    let compile = |text: &str| -> talaia_scene::rule::Matcher {
+        let r: talaia_scene::Rule = text.parse().expect("rule");
+        r.compile(&g).expect("compile")
+    };
+    let hide: Vec<_> = std::env::var("HIDE")
+        .map(|h| h.split(';').map(compile).collect())
+        .unwrap_or_default();
+    let only = std::env::var("ISOLATE")
+        .ok()
+        .map(|r| compile(&format!("in ({r})")));
+    let filter = |path: &[u32]| {
+        !hide.iter().any(|m| m.selects_path(&g, path))
+            && only.as_ref().is_none_or(|m| m.selects_path(&g, path))
+    };
+    let mut vis = Visibility::solid(&g);
+    if !hide.is_empty() || only.is_some() {
+        vis.instances = Some(&filter);
+    }
+    let rules = talaia_gpu::InstanceRules {
+        hide: &hide,
+        only: only.as_ref(),
+    };
 
     let t = Instant::now();
     let cpu = g.render(&cam, &vis).expect("CPU render");
@@ -251,10 +273,25 @@ fn main() {
         Choose::First
     };
     let sub = subtree_depths(&g);
-    gg.set_visibility(&gpu, &e, &GpuVisibility::new(&g, &e, &vis).expect("vis"))
-        .expect("set visibility");
+    gg.set_visibility(
+        &gpu,
+        &e,
+        &GpuVisibility::with_rules(&g, &e, &vis, &rules).expect("vis"),
+    )
+    .expect("set visibility");
     let frame = gg.render(&gpu, &cam).expect("GPU render");
     eprintln!("GPU frame {:.3} s", frame.gpu_seconds);
+    {
+        let steps: Vec<u32> = frame.hits.iter().map(|h| h.steps).collect();
+        let mut sorted = steps.clone();
+        sorted.sort_unstable();
+        eprintln!(
+            "GPU steps per ray: mean {:.1}, 99th percentile {}, max {}",
+            steps.iter().map(|&s| s as f64).sum::<f64>() / steps.len() as f64,
+            sorted[sorted.len() * 99 / 100],
+            sorted.last().unwrap()
+        );
+    }
 
     let name = |p: u32| {
         let pl = &g.placements[p as usize];

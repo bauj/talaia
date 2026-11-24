@@ -22,7 +22,7 @@ pub use device::*;
 pub use hits::*;
 pub use job::*;
 pub use pack::Sizes;
-pub use visibility::{GpuVisibility, Unsupported};
+pub use visibility::{GpuVisibility, InstanceRules, Unsupported};
 
 pub use talaia::export::NONE;
 

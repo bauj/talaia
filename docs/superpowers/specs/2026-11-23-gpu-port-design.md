@@ -192,6 +192,20 @@ X itself depends only on volumes and placements:
   is computed for both states (inside X, not yet inside X), so hidden-space skipping still
   works in isolated views.
 
+Built 2026-11-24 (`GpuVisibility::with_rules`, taking the `--hide` and `--isolate`
+rules themselves): the rules' states are walked from the world down, once per level,
+depth and state, not per instance. They are accepted when they take at most two values,
+the world's and one that holds below once reached; each entry then gets "entering it
+enters X" and "its instance is drawn" outside and inside X. Anything else (a `path`
+rule, two different `in` rules) is refused, and `auto` falls back to the CPU. The level
+shown draws a volume only when the rules show its instance (two more bit arrays, as on
+the CPU). A subtree holding an unsupported solid is worth entering when problems show.
+Checked: random scenes isolated, with `in` hidden, and isolated at level 1, every ray
+the same; ATLAS isolated (`lv INNE`, `lv MUC1`) and `--hide "in lv MUC1"`, 0 ordinary
+pixels differ. Isolated ATLAS frames take 0.14–0.23 s against 0.6–0.7 s on the CPU (12
+threads), against 0.033 s for the whole view: a few rays take hundreds of steps through
+the hidden inner detector (to look at with the timings).
+
 `problems_of` is ignored on the GPU, as in llevant: the GPU detects no overlaps, and an
 unsupported solid shows as a problem wherever it is met. Only a rule that needs more than
 volumes and placements (none exists today) would fall back as the anti-goals say.

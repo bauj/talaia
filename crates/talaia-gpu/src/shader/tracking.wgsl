@@ -24,7 +24,12 @@ fn own_status(l: u32, plen: u32) -> u32 {
     }
     let shown = level_shown();
     if shown != NONE && plen == shown + 1u {
-        return ST_INSIDE;
+        // At the level shown a volume is drawn whatever its material, when the
+        // rules show its instance.
+        if entry_shown(entry_at(l), inside_x(l)) {
+            return ST_INSIDE;
+        }
+        return ST_HIDDEN;
     }
     if entry_drawn(entry_at(l), inside_x(l)) {
         return ST_INSIDE;

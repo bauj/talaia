@@ -166,6 +166,93 @@ fn run(mode: GridMode, what: &str, vis_of: impl Fn(&Geometry) -> Visibility<'sta
     check(&t, what);
 }
 
+/// Rules a test draws instances by: `(hide, isolate)` as rule texts, the isolated rule
+/// taken as `in R`, as `talaia render` does.
+type RuleTexts = (Vec<String>, Option<String>);
+
+/// As [`run`], with instances drawn by rules (`--hide`, `--isolate`) and maybe a level
+/// shown: the CPU through its instance filter, the GPU through per-entry bits.
+fn run_rules(what: &str, level: Option<u32>, rules_of: impl Fn(&Geometry, u64) -> RuleTexts) {
+    use talaia_gpu::InstanceRules;
+    use talaia_scene::Rule;
+    let Some(gpu) = gpu() else { return };
+    let mut t = Tally::default();
+    let scenes: Vec<Geometry> = (0..SCENES).map(scene).collect();
+    let sizes = scenes
+        .iter()
+        .map(|g| Sizes::of(&g.export()))
+        .fold(SHARED, Sizes::max);
+    for (seed, g) in scenes.iter().enumerate() {
+        let (hide, isolate) = rules_of(g, seed as u64);
+        let compile = |text: &str| -> talaia_scene::rule::Matcher {
+            let r: Rule = text.parse().expect("rule");
+            r.compile(g).expect("compile")
+        };
+        let hide: Vec<_> = hide.iter().map(|r| compile(r)).collect();
+        let only = isolate.map(|r| compile(&format!("in ({r})")));
+        let filter = |path: &[u32]| {
+            !hide.iter().any(|m| m.selects_path(g, path))
+                && only.as_ref().is_none_or(|m| m.selects_path(g, path))
+        };
+        let mut vis = Visibility::all(g);
+        vis.level = level;
+        vis.instances = Some(&filter);
+        let e = g.export();
+        let gg = GpuGeometry::with_sizes(gpu, &e, sizes).expect("upload");
+        let rules = InstanceRules {
+            hide: &hide,
+            only: only.as_ref(),
+        };
+        gg.set_visibility(
+            gpu,
+            &e,
+            &GpuVisibility::with_rules(g, &e, &vis, &rules).expect("visibility"),
+        )
+        .expect("set visibility");
+        compare(g, &gg, &rays(g, seed as u64, 400), &vis, &mut t);
+    }
+    check(&t, what);
+}
+
+/// A volume of `g` (not the world) picked by `seed`.
+fn some_volume(g: &Geometry, seed: u64) -> String {
+    let names: Vec<&str> = g
+        .volumes
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i as u32 != g.world)
+        .map(|(_, v)| v.name.as_str())
+        .collect();
+    names[(seed as usize * 7 + 3) % names.len()].to_string()
+}
+
+#[test]
+fn random_scenes_isolated() {
+    run_rules("isolated", None, |g, seed| {
+        (vec![], Some(format!("lv {}", some_volume(g, seed))))
+    });
+}
+
+#[test]
+fn random_scenes_hiding_subtrees() {
+    run_rules("in hidden", None, |g, seed| {
+        (
+            vec![
+                format!("in lv {}", some_volume(g, seed)),
+                format!("lv {}", some_volume(g, seed + 1)),
+            ],
+            None,
+        )
+    });
+}
+
+#[test]
+fn random_scenes_isolated_at_a_level() {
+    run_rules("isolated, level 1", Some(1), |g, seed| {
+        (vec![], Some(format!("lv {}", some_volume(g, seed))))
+    });
+}
+
 #[test]
 fn random_scenes_every_volume() {
     run(GridMode::Off, "BVH, all", Visibility::all);

@@ -10,6 +10,7 @@ license.workspace = true
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "0.4"
 talaia = { path = "../talaia" }
+talaia-scene = { path = "../talaia-scene" }
 wgpu = "30.0.1"
 
 # D3D12 compiles the shaders with DXC, linked in, not with the system's FXC, which cannot
@@ -21,6 +22,7 @@ wgpu = { version = "30.0.1", features = ["static-dxc"] }
 talaia = { path = "../talaia", features = ["testkit"] }
 talaia-gdml = { path = "../talaia-gdml" }
 talaia-root = { path = "../talaia-root" }
+talaia-scene = { path = "../talaia-scene" }
 rayon = "1.12.0"
 
 [lints]

@@ -117,6 +117,7 @@ fn gpu_hits(
     g: &Geometry,
     cam: &Camera,
     vis: &Visibility<'_>,
+    rules: &talaia_gpu::InstanceRules<'_>,
     backend: Backend,
 ) -> Result<Option<talaia::Hits>, String> {
     let auto = backend == Backend::Auto;
@@ -136,7 +137,7 @@ fn gpu_hits(
         return fallback(format!("{} is a software adapter", gpu.info.name));
     }
     let e = g.export();
-    let gvis = match talaia_gpu::GpuVisibility::new(g, &e, vis) {
+    let gvis = match talaia_gpu::GpuVisibility::with_rules(g, &e, vis, rules) {
         Ok(v) => v,
         Err(talaia_gpu::Unsupported(why)) => return fallback(why),
     };
@@ -347,9 +348,13 @@ impl RenderArgs {
             vis.problems_of = Some(&problems_of);
         }
         let t = Instant::now();
+        let rules = talaia_gpu::InstanceRules {
+            hide: &hide,
+            only: isolate.as_ref().map(|(_, inside)| inside),
+        };
         let on_gpu = match self.backend {
             Backend::Cpu => None,
-            b => gpu_hits(g, &cam, &vis, b)?,
+            b => gpu_hits(g, &cam, &vis, &rules, b)?,
         };
         let hits = match on_gpu {
             Some(h) => {
