@@ -234,9 +234,25 @@ fn main() {
         !hide.iter().any(|m| m.selects_path(&g, path))
             && only.as_ref().is_none_or(|m| m.selects_path(&g, path))
     };
+    // As `talaia render --isolate`: framed on the isolated instances, only their
+    // problems shown.
+    if let Ok(r) = std::env::var("ISOLATE") {
+        let m = compile(&r);
+        let mut b = Aabb::EMPTY;
+        talaia_scene::bounds::for_each_placed(&g, &m, |_, _, _, placed| {
+            b = b.union(&placed.global);
+        });
+        let cut = cam.cut.clone();
+        cam = Camera::fit(&b, [0.6, 0.7, -0.4], w, h);
+        cam.cut = cut;
+    }
+    let problems_of = |path: &[u32]| only.as_ref().is_none_or(|m| m.selects_path(&g, path));
     let mut vis = Visibility::solid(&g);
     if !hide.is_empty() || only.is_some() {
         vis.instances = Some(&filter);
+    }
+    if only.is_some() {
+        vis.problems_of = Some(&problems_of);
     }
     let rules = talaia_gpu::InstanceRules {
         hide: &hide,
