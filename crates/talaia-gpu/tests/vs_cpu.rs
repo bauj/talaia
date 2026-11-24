@@ -272,3 +272,77 @@ fn thin_wall_seen_from_far() {
     assert!(walls > 1000, "the wall fills the view");
     assert_eq!(wrong, 0, "the GPU stepped through the wall");
 }
+
+/// Two MANY boxes over the same space, the first defined empty, the second holding a
+/// visible box: the CPU takes the deepest path (rule 4), and so does the GPU's choice of
+/// the MANY daughter whose subtree reaches deepest; the first defined (rule 3) would
+/// see nothing.
+#[test]
+fn many_choice_takes_the_deeper_subtree() {
+    use talaia::geometry::{Builder, Placement, Volume, VolumeKind};
+    use talaia::solid::Solid;
+    use talaia::{Affine, Line};
+    let Some(gpu) = gpu() else { return };
+    let mut b = Builder::new();
+    b.add_material("m");
+    let cube = |b: &mut Builder, name: &str, h: f64| {
+        b.add_solid(
+            name,
+            &Solid::Box {
+                dx: h,
+                dy: h,
+                dz: h,
+            },
+        )
+    };
+    let (s_world, s_many, s_inner) = (
+        cube(&mut b, "world", 100.0),
+        cube(&mut b, "many", 50.0),
+        cube(&mut b, "inner", 20.0),
+    );
+    let vol = |b: &mut Builder, name: &str, solid: u32, pl: Vec<Placement>| {
+        let placements = b.add_placements(pl);
+        b.add_volume(Volume {
+            name: name.into(),
+            kind: VolumeKind::Solid { solid, material: 0 },
+            placements,
+        })
+    };
+    let placed = |volume: u32, many: bool| Placement {
+        name: format!("p{volume}"),
+        copy_number: 0,
+        volume,
+        transform: Affine::IDENTITY,
+        many,
+    };
+    let inner = vol(&mut b, "inner", s_inner, vec![]);
+    let empty = vol(&mut b, "empty", s_many, vec![]);
+    let holder = vol(&mut b, "holder", s_many, vec![placed(inner, false)]);
+    let world = vol(
+        &mut b,
+        "world",
+        s_world,
+        vec![placed(empty, true), placed(holder, true)],
+    );
+    let g = b.build(world).unwrap();
+    let mut vis = Visibility::all(&g);
+    for v in [world, empty, holder] {
+        vis.drawn[v as usize] = false;
+    }
+    let rays: Vec<Line> = [-10.0, 0.0, 10.0]
+        .iter()
+        .map(|&y| Line::new([-90.0, y, 3.0], [1.0, 0.0, 0.0], 0.0, 180.0))
+        .collect();
+    let cpu = g.first_hits(&rays, &vis).expect("CPU first hits");
+    let e = g.export();
+    let gg = GpuGeometry::new(gpu, &e).expect("upload");
+    gg.set_visibility(gpu, &e, &GpuVisibility::new(&g, &e, &vis).expect("vis"))
+        .expect("set visibility");
+    let hits = gg.trace_rays(gpu, &rays).expect("GPU trace");
+    for (k, h) in hits.iter().enumerate() {
+        assert_eq!(cpu.label(k).and_then(|l| l.volume(&g)), Some(inner), "CPU");
+        assert_eq!(h.status, Status::Inside, "ray {k}");
+        assert_eq!(gg.hit_volume(h), Some(inner), "ray {k}");
+        assert!((h.t - 70.0).abs() < 1e-2, "ray {k}: t {}", h.t);
+    }
+}

@@ -148,6 +148,56 @@ pub(crate) struct Packed {
     pub offsets: [u32; 11],
 }
 
+/// Placements a path takes at most below each level's volume (its entries' chains,
+/// assemblies included), the world's level included.
+fn level_depths(e: &Export) -> Vec<u32> {
+    fn depth(e: &Export, l: usize, memo: &mut [Option<u32>]) -> u32 {
+        if let Some(d) = memo[l] {
+            return d;
+        }
+        let mut d = 0;
+        for en in &e.entries[e.levels[l].entries.range()] {
+            let below = match e.volumes[en.volume as usize].level {
+                NONE => 0,
+                k => depth(e, k as usize, memo),
+            };
+            d = d.max(en.chain.len + below);
+        }
+        memo[l] = Some(d);
+        d
+    }
+    let mut memo = vec![None; e.levels.len()];
+    (0..e.levels.len())
+        .map(|l| depth(e, l, &mut memo))
+        .collect()
+}
+
+/// Each entry's rank among its level's entries for the GPU's MANY choice
+/// (`MANY_DEEPEST`): the entry whose subtree reaches deepest first (its chain plus the
+/// deepest path below its volume), the first defined on a tie. Measured against rule 4
+/// on ATLAS (design.md, section 6): a guess, since how deep a point goes depends on the
+/// point, but closer than the first defined.
+fn many_ranks(e: &Export) -> Vec<u32> {
+    let depths = level_depths(e);
+    let mut rank = vec![0u32; e.entries.len()];
+    for l in &e.levels {
+        let reach = |i: usize| {
+            let en = &e.entries[i];
+            en.chain.len
+                + match e.volumes[en.volume as usize].level {
+                    NONE => 0,
+                    k => depths[k as usize],
+                }
+        };
+        let mut order: Vec<usize> = l.entries.range().collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(reach(i)), i));
+        for (k, i) in order.into_iter().enumerate() {
+            rank[i] = k as u32;
+        }
+    }
+    rank
+}
+
 /// Pack `e` (see the record layouts in `shader/prelude.wgsl`).
 pub(crate) fn pack(e: &Export) -> Result<Packed> {
     let mut m: Vec<u32> = Vec::new();
@@ -193,7 +243,8 @@ pub(crate) fn pack(e: &Export) -> Result<Packed> {
     }
 
     offsets[4] = m.len() as u32;
-    for en in &e.entries {
+    let rank = many_ranks(e);
+    for (en, rank) in e.entries.iter().zip(rank) {
         push_box(&mut m, &en.bbox);
         let last = e.chains[en.chain.range()].last().copied().unwrap_or(NONE);
         m.extend_from_slice(&[
@@ -206,7 +257,7 @@ pub(crate) fn pack(e: &Export) -> Result<Packed> {
             push_f32(&mut m, row);
         }
         push_f32(&mut m, &en.transform.disp());
-        m.extend_from_slice(&[0, 0]);
+        m.extend_from_slice(&[rank, 0]);
     }
 
     offsets[5] = m.len() as u32;
@@ -487,8 +538,8 @@ impl GpuGeometry {
     }
 
     /// Rebuild the tracing pipelines with these values of the shader's override
-    /// constants (`CACHE_EXITS`, `ENTRY_BOUND`, `EXIT_BOUND`, `USE_OCTREE`, `USE_SKIP`,
-    /// `MAX_LEAVES`), for A/B runs in one process.
+    /// constants (`CACHE_EXITS`, `ENTRY_BOUND`, `EXIT_BOUND`, `USE_OCTREE`, `MAX_LEAVES`,
+    /// `MANY_DEEPEST`), for A/B runs in one process.
     pub fn set_constants(&mut self, gpu: &Gpu, constants: &[(&str, f64)]) {
         let pipeline = |entry: &str| {
             gpu.device

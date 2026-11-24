@@ -8,7 +8,8 @@
 //! [`talaia::export::Export`], never GDML or ROOT.
 //!
 //! Overlaps are not detected: the lowest-numbered ONLY daughter holding a point wins,
-//! else the first MANY one (MANY rules 1–3; rule 4, the deepest wins, is the CPU's only).
+//! else the MANY one whose subtree reaches deepest, a stand-in for the CPU's rule 4
+//! (design.md, section 6; `MANY_DEEPEST`).
 //! Unsupported solids stop a ray where their box is entered, as a problem.
 
 mod device;

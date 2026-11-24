@@ -40,6 +40,9 @@ override ENTRY_BOUND: bool = true;
 override EXIT_BOUND: bool = true;
 // Octree leaves where a level has an octree; false: its BVH everywhere.
 override USE_OCTREE: bool = true;
+// Between MANY daughters holding a point, the one whose subtree reaches
+// deepest (a stand-in for rule 4); false: the first defined (rule 3).
+override MANY_DEEPEST: bool = true;
 // Leaves the search for the next daughter walks before it takes the rest
 // with the level's BVH.
 override MAX_LEAVES: u32 = 64u;
@@ -257,6 +260,16 @@ fn entry_many(e: u32) -> bool {
 
 fn entry_chain_len(e: u32) -> u32 {
     return word(entry_base(e) + 8u) >> 1u;
+}
+
+// MANY entry `e` wins over MANY entry `f` of the same level where both hold a
+// point: the one whose subtree reaches deepest (rank packed by `many_ranks`),
+// the first defined on a tie; without MANY_DEEPEST, the first defined (rule 3).
+fn many_wins(e: u32, f: u32) -> bool {
+    if MANY_DEEPEST {
+        return word(entry_base(e) + 22u) < word(entry_base(f) + 22u);
+    }
+    return e < f;
 }
 
 // The entry's map from its level's frame to its solid's, as a matrix whose

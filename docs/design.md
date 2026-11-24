@@ -559,7 +559,14 @@ one real mismatch), because ROOT's order is its voxel grid's, not the geometry's
 2026-11-20 (user): **rules 1–4 stay as written**; the oracle counts these points as a
 "MANY choice", checked as above (section 11).
 - **CPU:** all four rules.
-- **GPU:** rules 1–3 only.
+- **GPU:** rules 1–2, then, in place of rules 3–4, **the MANY daughter whose subtree
+  reaches deepest** (its chain plus the deepest path below its volume, computed once per
+  entry), the first defined on a tie. How deep a point goes depends on the point, so
+  this is a stand-in for rule 4 (decided 2026-11-24, user, after measuring). On
+  atlas.root at 960×540 the pixels that differ from the CPU's rule 4 went from 18,964 to
+  5,135 on the whole view and from 18,613 to 12,500 on a quarter cut, frame time
+  unchanged; "last defined wins" was measured too and did worse than rule 3 (22,536).
+  The override constant `MANY_DEEPEST = false` gives rule 3 back.
 
 The difference shows only where MANY placements overlap. It is reported as a known GPU
 approximation, in the spirit of llevant's decision 0001.
@@ -1537,7 +1544,7 @@ The port keeps each module's tests (unit tests and property tests against brute 
 **GPU:**
 
 - **Descent.** With the mother as default, the next event at a level is the nearest daughter
-  entry or the mother's exit. MANY rules 1–3 apply (section 6).
+  entry or the mother's exit. The GPU's MANY rules apply (section 6).
 - **Depth.** ATLAS, the reference model (section 12), is 12 levels deep; other detector
   hierarchies may run deeper *(to verify)*. Budget for depth 16 and more. llevant's per-level private state was about 240 words per ray at 8
   levels, held in local memory (decision 0015), which is too much here. So:

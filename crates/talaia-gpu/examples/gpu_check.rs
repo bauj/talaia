@@ -19,9 +19,40 @@ fn contents_box(g: &Geometry) -> Aabb {
     b
 }
 
-/// The path MANY rules 1-3 alone give (the GPU's rule): at each level an ONLY daughter
-/// holding the point, else the first MANY one; and each level's MANY candidates.
-fn first_many(g: &Geometry, p: [f64; 3]) -> (Vec<u32>, Vec<Vec<u32>>) {
+/// How a level picks among the MANY daughters holding a point when no ONLY one does.
+#[derive(Clone, Copy, Debug)]
+enum Choose {
+    /// The first defined (MANY rule 3; the GPU today).
+    First,
+    /// The last defined.
+    Last,
+    /// The one whose subtree reaches deepest (precomputed, per volume), the first
+    /// defined on a tie.
+    DeepestSubtree,
+}
+
+/// Placements below each volume at most (a path through it, assemblies included).
+fn subtree_depths(g: &Geometry) -> Vec<u32> {
+    fn depth(g: &Geometry, v: u32, memo: &mut Vec<Option<u32>>) -> u32 {
+        if let Some(d) = memo[v as usize] {
+            return d;
+        }
+        let mut d = 0;
+        for pl in g.placements_of(v) {
+            d = d.max(1 + depth(g, pl.volume, memo));
+        }
+        memo[v as usize] = Some(d);
+        d
+    }
+    let mut memo = vec![None; g.volumes.len()];
+    (0..g.volumes.len() as u32)
+        .map(|v| depth(g, v, &mut memo))
+        .collect()
+}
+
+/// The path of `p` under MANY rules 1-3 with `choose` in place of rule 3 (no rule 4);
+/// ONLY overlaps take the first ONLY daughter, as the GPU.
+fn locate_rule(g: &Geometry, p: [f64; 3], choose: Choose, sub: &[u32]) -> Vec<u32> {
     use talaia::geometry::{Contains, VolumeKind};
     fn gather(
         g: &Geometry,
@@ -47,24 +78,118 @@ fn first_many(g: &Geometry, p: [f64; 3]) -> (Vec<u32>, Vec<Vec<u32>>) {
             chain.pop();
         }
     }
-    let (mut v, mut q, mut path, mut levels) = (g.world, p, Vec::new(), Vec::new());
+    let (mut v, mut q, mut path) = (g.world, p, Vec::new());
     loop {
         let mut found = Vec::new();
         gather(g, v, q, &mut Vec::new(), false, &mut found);
-        let manys: Vec<u32> = found
-            .iter()
-            .filter(|f| f.0)
-            .map(|f| *f.1.last().unwrap())
-            .collect();
-        if manys.len() > 1 {
-            levels.push(manys);
-        }
-        let Some(c) = found.iter().find(|f| !f.0).or_else(|| found.first()) else {
-            return (path, levels);
+        let c = match found.iter().find(|f| !f.0) {
+            Some(c) => c,
+            None => {
+                let manys = found.iter();
+                let c = match choose {
+                    Choose::First => found.first(),
+                    Choose::Last => found.last(),
+                    Choose::DeepestSubtree => {
+                        let mut best: Option<&(bool, Vec<u32>, [f64; 3])> = None;
+                        let key = |f: &(bool, Vec<u32>, [f64; 3])| {
+                            f.1.len() as u32
+                                + sub[g.placements[*f.1.last().unwrap() as usize].volume as usize]
+                        };
+                        for f in manys {
+                            if best.is_none_or(|b| key(f) > key(b)) {
+                                best = Some(f);
+                            }
+                        }
+                        best
+                    }
+                };
+                match c {
+                    Some(c) => c,
+                    None => return path,
+                }
+            }
         };
         path.extend_from_slice(&c.1);
         v = g.placements[*c.1.last().unwrap() as usize].volume;
         q = c.2;
+    }
+}
+
+/// RULES=N: for each pixel, N points along its ray up to the CPU's hit, plus the hit:
+/// does each MANY choice agree with rule 4 (the CPU) on what is drawn there?
+fn measure_rules(g: &Geometry, cam: &Camera, cpu: &talaia::Hits, vis: &Visibility<'_>, n: usize) {
+    use rayon::prelude::*;
+    let sub = subtree_depths(g);
+    let has_many = |path: &[u32]| path.iter().any(|&p| g.placements[p as usize].many);
+    let vol = |path: &[u32]| {
+        path.last()
+            .map_or(g.world, |&p| g.placements[p as usize].volume)
+    };
+    let wb = g.bounds();
+    let rules = [Choose::First, Choose::Last, Choose::DeepestSubtree];
+    let (w, h) = (cam.width, cam.height);
+    // Per pixel: whether its ray meets a MANY choice; per rule, right or not.
+    let per: Vec<(bool, [bool; 3])> = (0..w * h)
+        .into_par_iter()
+        .map(|k| {
+            let (i, j) = (k % w, k / w);
+            let l = cpu.label(k);
+            if l.is_some_and(|l| l.status == CpuStatus::Overlap) {
+                return (false, [true; 3]);
+            }
+            let o = cam.origin(i, j);
+            let d = cam.direction(i, j);
+            let (mut a, mut b) = (0.0f64, f64::INFINITY);
+            for x in 0..3 {
+                let inv = 1.0 / d[x];
+                let (t1, t2) = ((wb.lo[x] - o[x]) * inv, (wb.hi[x] - o[x]) * inv);
+                a = a.max(t1.min(t2));
+                b = b.min(t1.max(t2));
+            }
+            if a > b {
+                return (false, [true; 3]);
+            }
+            let end = if cpu.t[k].is_finite() { cpu.t[k] } else { b };
+            let mut ts: Vec<(f64, bool)> = (0..n)
+                .map(|s| (a + (end - a) * (s as f64 + 0.5) / n as f64, false))
+                .collect();
+            if cpu.t[k].is_finite() {
+                ts.push((cpu.t[k] + 0.05, true));
+            }
+            let mut met = false;
+            let mut ok = [true; 3];
+            for (t, at_hit) in ts {
+                let p = cam.point(i, j, t);
+                if cam.cut.removes(p) {
+                    continue;
+                }
+                let truth = g.locate_point(p);
+                if truth.status != CpuStatus::Inside || !has_many(&truth.path) {
+                    continue;
+                }
+                met = true;
+                let tv = vol(&truth.path);
+                for (r, rule) in rules.iter().enumerate() {
+                    let pv = vol(&locate_rule(g, p, *rule, &sub));
+                    let same = if at_hit {
+                        pv == tv
+                    } else {
+                        vis.drawn[pv as usize] == vis.drawn[tv as usize]
+                    };
+                    ok[r] &= same;
+                }
+            }
+            (met, ok)
+        })
+        .collect();
+    let met = per.iter().filter(|x| x.0).count();
+    println!(
+        "{} pixels, {met} whose ray meets a MANY choice ({n} points per ray + the hit)",
+        w * h
+    );
+    for (r, rule) in rules.iter().enumerate() {
+        let wrong = per.iter().filter(|x| x.0 && !x.1[r]).count();
+        println!("  {rule:?}: {wrong} pixels differ from rule 4");
     }
 }
 
@@ -100,6 +225,12 @@ fn main() {
     let cpu = g.render(&cam, &vis).expect("CPU render");
     eprintln!("CPU {:.2} s", t.elapsed().as_secs_f64());
 
+    if let Ok(n) = std::env::var("RULES") {
+        let t = Instant::now();
+        measure_rules(&g, &cam, &cpu, &vis, n.parse().unwrap());
+        eprintln!("measured in {:.1} s", t.elapsed().as_secs_f64());
+        return;
+    }
     let gpu = Gpu::new().expect("GPU");
     let e = g.export();
     let mut gg = GpuGeometry::new(&gpu, &e).expect("upload");
@@ -109,6 +240,17 @@ fn main() {
     if let Ok(x) = std::env::var("EPS_ABS") {
         gg.eps_abs = x.parse().unwrap();
     }
+    // MANY_DEEPEST=0: the GPU's MANY choice is the first defined (rule 3).
+    let deepest = std::env::var("MANY_DEEPEST").map_or(true, |x| x != "0");
+    if !deepest {
+        gg.set_constants(&gpu, &[("MANY_DEEPEST", 0.0)]);
+    }
+    let gpu_rule = if deepest {
+        Choose::DeepestSubtree
+    } else {
+        Choose::First
+    };
+    let sub = subtree_depths(&g);
     gg.set_visibility(&gpu, &e, &GpuVisibility::new(&g, &e, &vis).expect("vis"))
         .expect("set visibility");
     let frame = gg.render(&gpu, &cam).expect("GPU render");
@@ -177,14 +319,8 @@ fn main() {
             }
             for (what, t) in [("at CPU t", cpu.t[k]), ("at GPU t", gh.t as f64)] {
                 if t.is_finite() {
-                    let (p, all) = first_many(&g, cam.point(i, j, t + 0.05));
+                    let p = locate_rule(&g, cam.point(i, j, t + 0.05), gpu_rule, &sub);
                     println!("  GPU rule {what}+0.05: {}", pathname(&p));
-                    for c in all {
-                        println!(
-                            "    MANY level candidates {}",
-                            c.iter().map(|&p| name(p)).collect::<Vec<_>>().join(" ")
-                        );
-                    }
                 }
                 if !t.is_finite() {
                     continue;
@@ -258,9 +394,9 @@ fn main() {
             }) {
                 "GPU one level deeper, same t (thin wall)"
             } else {
-                let (p, _) = first_many(&g, cam.point(k % w, k / w, cpu.t[k] + 0.05));
+                let p = locate_rule(&g, cam.point(k % w, k / w, cpu.t[k] + 0.05), gpu_rule, &sub);
                 if p.last().copied() != label.and_then(|l| l.path.last().copied()) {
-                    "MANY choice (rules 1-3 vs 4)"
+                    "MANY choice (GPU rule vs rule 4)"
                 } else {
                     "other"
                 }
@@ -280,7 +416,11 @@ fn main() {
     }
     let mut v: Vec<_> = pairs.into_iter().collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
-    for ((c, gt), (n, k)) in v.iter().filter(|x| std::env::var("ALL").is_ok() || !x.0.0.starts_with("[MANY]")).take(25) {
+    for ((c, gt), (n, k)) in v
+        .iter()
+        .filter(|x| std::env::var("ALL").is_ok() || !x.0.0.starts_with("[MANY]"))
+        .take(25)
+    {
         println!(
             "{n:6}  CPU {c}  |  GPU {gt}  (pixel {},{} t cpu {:.1} gpu {:.1})",
             k % w,

@@ -44,7 +44,8 @@ so. This step uses a BVH stack per ray, sized exactly per geometry as in llevant
 - The viewer, previews sized by latency, reprojection, drafts patched in place, the
   problems overlay (milestones 6–7). The crate's job API (sliced, cancellable) is built
   so they can be added without reshaping it.
-- MANY rule 4 (deepest wins) on the GPU: rules 1–3 only (design.md §6).
+- MANY rule 4 (deepest wins) on the GPU: rules 1–2, then the MANY daughter whose
+  subtree reaches deepest (design.md §6, changed 2026-11-24).
 - Detecting overlaps, or seeing unsupported solids beyond their boxes: the GPU takes the
   first candidate (§6 "Overlaps in views").
 - Octree residual programs (the CPU has none either), neighbour lists, ghosts.
@@ -126,9 +127,9 @@ whose **entries** the level lists.
 
 1. **Locate** at `t` from level `k` down: at each level, recompute the ray in the level's
    frame from the world ray along the path (B), then search candidates (octree leaf, or
-   BVH, plus `always`) for the entry whose program holds the point. MANY rules 1–3: an
-   ONLY entry wins at once; otherwise the first MANY in definition order (lowest index)
-   wins. Rule 1 holds because a level is only searched inside its mother.
+   BVH, plus `always`) for the entry whose program holds the point. An ONLY entry wins
+   at once; otherwise the MANY one ranked first (deepest subtree, then definition order;
+   design.md §6) wins. Rule 1 holds because a level is only searched inside its mother.
 2. **Next event** at the deepest level `L` (the ray in volume V's own material): the
    earliest of
    - V's **exit bound**: where V's program can first turn false (llevant `exit_bound`,
@@ -139,10 +140,12 @@ whose **entries** the level lists.
      false children until the first of theirs; an AND until the last of its false
      children). Never past the true entry, so no daughter is skipped.
    - When the path's entry at some level is MANY, that level's exit also takes the entry
-     bounds of the siblings that would win over it (ONLY ones, and earlier MANY ones), so
-     rules 2–3 hold along the ray, not only at located points.
+     bounds of the siblings that would win over it (ONLY ones, and MANY ones ranked before
+     it), so the rules hold along the ray, not only at located points.
 3. **Step** just past the earliest event (llevant's step: `eps / |cos θ|`, capped, with
-   `eps = 1e-3 mm + 1e-6 t`, at least 4× the root's own f32 error), and locate again from
+   `eps = 1e-3 mm + 1e-6 t`, at least 4× the root's own f32 error; camera rays count t
+   from 1 mm before they enter the world's box, not from the eye, so that thin walls seen
+   from far are not stepped through, 2026-11-24), and locate again from
    the highest level whose event it was. Levels above keep their entry and cached exit.
 4. **Stop** at the first visible stretch: the hit is the event's `t`, with the surface
    crossed and its normal in the world frame, facing the ray. Also stop on an

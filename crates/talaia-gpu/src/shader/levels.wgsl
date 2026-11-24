@@ -41,7 +41,7 @@ fn has_grid(lb: u32) -> bool {
 const PROBLEM: u32 = 0x80000000u;
 
 // Candidates seen so far by `find_entry`: the lowest ONLY entry holding the
-// point, the lowest MANY one, an unsupported one.
+// point, the MANY one that wins (`many_wins`), an unsupported one.
 var<private> f_only: u32;
 var<private> f_many: u32;
 var<private> f_unsup: u32;
@@ -51,7 +51,7 @@ fn consider(e: u32, r: Ray) {
         return;
     }
     let many = entry_many(e);
-    if many && e >= f_many {
+    if many && f_many != NONE && !many_wins(e, f_many) {
         return;
     }
     let s = entry_solid(e);
@@ -74,8 +74,8 @@ fn consider(e: u32, r: Ray) {
 }
 
 // The daughter entry of level `lv` holding the point `r.o` (the ray in the
-// level's frame, at the point): MANY rules 1–3 (design.md, section 6). An
-// ONLY daughter wins; otherwise the first MANY one in definition order.
+// level's frame, at the point): MANY rules 1–2 (design.md, section 6). An
+// ONLY daughter wins; otherwise the MANY one `many_wins` picks.
 // Rule 1 holds as the level is only searched inside its volume. Overlapping
 // ONLY daughters are not detected: the lowest index wins.
 fn find_entry(lv: u32, r: Ray) -> u32 {
@@ -145,7 +145,7 @@ fn find_entry(lv: u32, r: Ray) -> u32 {
 var<private> n_best: Crossing;
 var<private> n_entry: u32;
 // Entries the search takes: all (NONE), or those that win over MANY entry
-// `n_over` (ONLY ones, and MANY ones defined before it).
+// `n_over` (ONLY ones, and MANY ones `many_wins` puts before it).
 var<private> n_over: u32;
 
 fn takes(e: u32) -> bool {
@@ -155,7 +155,7 @@ fn takes(e: u32) -> bool {
     if e == n_over {
         return false;
     }
-    return !entry_many(e) || e < n_over;
+    return !entry_many(e) || many_wins(e, n_over);
 }
 
 // Entry `e` (its box, `eb`, already met in [t, best)) as a candidate.
