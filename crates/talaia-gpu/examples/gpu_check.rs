@@ -307,12 +307,104 @@ fn main() {
             sorted[sorted.len() * 99 / 100],
             sorted.last().unwrap()
         );
+        // The rays with the most steps: TOP=n.
+        if let Ok(n) = std::env::var("TOP") {
+            let mut idx: Vec<usize> = (0..steps.len()).collect();
+            idx.sort_by_key(|&k| std::cmp::Reverse(steps[k]));
+            let list: Vec<String> = idx[..n.parse().unwrap()]
+                .iter()
+                .map(|&k| format!("{},{}:{}", k % w, k / w, steps[k]))
+                .collect();
+            eprintln!("most steps (pixel:steps): {}", list.join(" "));
+        }
     }
 
     let name = |p: u32| {
         let pl = &g.placements[p as usize];
         format!("{}({})", pl.name, g.volumes[pl.volume as usize].name)
     };
+    // GROWTH=i,j: that pixel's ray traced on the GPU with t_max growing in 25 mm
+    // steps; where its step count grows, with the status and hit at each end.
+    if let Ok(px) = std::env::var("GROWTH") {
+        let (i, j) = px.split_once(',').unwrap();
+        let (i, j): (usize, usize) = (i.parse().unwrap(), j.parse().unwrap());
+        let (line, _) = cam.segments(i, j)[0];
+        let t1 = frame.hits[j * w + i].t as f64 + 1.0;
+        let ends: Vec<f64> = (0..)
+            .map(|k| k as f64 * 25.0)
+            .take_while(|&t| t <= t1)
+            .collect();
+        let rays: Vec<_> = ends
+            .iter()
+            .map(|&te| talaia::trace::Line { t_max: te, ..line })
+            .collect();
+        let hits = gg.trace_rays(&gpu, &rays).expect("trace");
+        let mut last = u32::MAX;
+        for (te, h) in ends.iter().zip(&hits) {
+            if h.steps != last {
+                let p = talaia::vec3::add(line.origin, talaia::vec3::scale(line.dir, *te));
+                let path = locate_rule(&g, p, gpu_rule, &sub);
+                let names: Vec<String> = path.iter().map(|&q| name(q)).collect();
+                println!(
+                    "  t_max {te:8.0}: {:4} steps {:?}  at end: {}",
+                    h.steps,
+                    h.status,
+                    names.join("/")
+                );
+                last = h.steps;
+            }
+        }
+        return;
+    }
+    // WALK=i,j: along that pixel's ray, from SPAN mm (default 3000) before the CPU's
+    // hit to it in 1 mm samples, each change of the path the GPU's rule and the first
+    // defined pick (CPU emulations).
+    if let Ok(px) = std::env::var("WALK") {
+        let (i, j) = px.split_once(',').unwrap();
+        let (i, j): (usize, usize) = (i.parse().unwrap(), j.parse().unwrap());
+        let k = j * w + i;
+        let span: f64 = std::env::var("SPAN").map_or(3000.0, |s| s.parse().unwrap());
+        let pathname = |path: &[u32]| {
+            path.iter()
+                .map(|&p| {
+                    let m = if g.placements[p as usize].many {
+                        "*"
+                    } else {
+                        ""
+                    };
+                    format!("{}{m}", name(p))
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        println!(
+            "pixel {i},{j}: CPU t {:.1}, GPU {} steps",
+            cpu.t[k], frame.hits[k].steps
+        );
+        for (what, rule) in [
+            ("deepest subtree", Choose::DeepestSubtree),
+            ("first defined", Choose::First),
+        ] {
+            println!("  {what}:");
+            let mut last: Option<Vec<u32>> = None;
+            let mut changes = 0;
+            let t1 = cpu.t[k];
+            let mut t = (t1 - span).max(0.0);
+            while t <= t1 + 0.5 {
+                let p = locate_rule(&g, cam.point(i, j, t), rule, &sub);
+                if last.as_ref() != Some(&p) {
+                    changes += 1;
+                    if changes <= std::env::var("LIMIT").map_or(60, |s| s.parse().unwrap()) {
+                        println!("    t {t:9.1}  {}", pathname(&p));
+                    }
+                    last = Some(p);
+                }
+                t += 1.0;
+            }
+            println!("    {changes} changes");
+        }
+        return;
+    }
     // PIXELS=i,j;i,j...: the CPU's full answer at both hits' points.
     if let Ok(px) = std::env::var("PIXELS") {
         let pathname = |path: &[u32]| {
@@ -334,11 +426,12 @@ fn main() {
             let k = j * w + i;
             let gh = &frame.hits[k];
             println!(
-                "pixel {i},{j}: CPU t {:.3}, GPU t {:.3} {:?} {:?}",
+                "pixel {i},{j}: CPU t {:.3}, GPU t {:.3} {:?} {:?}, {} steps",
                 cpu.t[k],
                 gh.t,
                 gh.status,
-                gg.hit_placement(gh).map(name)
+                gg.hit_placement(gh).map(name),
+                gh.steps
             );
             if let Some(l) = cpu.label(k) {
                 println!("  CPU label {:?} {}", l.status, pathname(&l.path));
