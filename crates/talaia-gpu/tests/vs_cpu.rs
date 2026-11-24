@@ -189,3 +189,86 @@ fn random_scenes_solid_volumes_only() {
         v
     });
 }
+
+/// A wall 0.2 mm thick around a core, seen from 150 m at a slant: the GPU steps past
+/// each crossing by a length that grows with t, so t must be counted from where the ray
+/// enters the world's box, not from the eye, or the rays step through the wall into the
+/// core.
+#[test]
+fn thin_wall_seen_from_far() {
+    use talaia::geometry::{Builder, Placement, Volume, VolumeKind};
+    use talaia::solid::Solid;
+    use talaia::{Affine, Camera, Cutaway};
+    let Some(gpu) = gpu() else { return };
+    let mut b = Builder::new();
+    b.add_material("m");
+    let cube = |b: &mut Builder, name: &str, h: f64| {
+        b.add_solid(
+            name,
+            &Solid::Box {
+                dx: h,
+                dy: h,
+                dz: h,
+            },
+        )
+    };
+    let (s_world, s_wall, s_core) = (
+        cube(&mut b, "world", 2000.0),
+        cube(&mut b, "wall", 500.0),
+        cube(&mut b, "core", 499.8),
+    );
+    let vol = |b: &mut Builder, name: &str, solid: u32, pl: Vec<Placement>| {
+        let placements = b.add_placements(pl);
+        b.add_volume(Volume {
+            name: name.into(),
+            kind: VolumeKind::Solid { solid, material: 0 },
+            placements,
+        })
+    };
+    let placed = |volume: u32| Placement {
+        name: format!("p{volume}"),
+        copy_number: 0,
+        volume,
+        transform: Affine::IDENTITY,
+        many: false,
+    };
+    let core = vol(&mut b, "core", s_core, vec![]);
+    let wall = vol(&mut b, "wall", s_wall, vec![placed(core)]);
+    let world = vol(&mut b, "world", s_world, vec![placed(wall)]);
+    let g = b.build(world).unwrap();
+    let mut vis = Visibility::all(&g);
+    vis.drawn[g.world as usize] = false;
+
+    let d = [1.0f64, 0.35, -0.25];
+    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let cam = Camera {
+        eye: d.map(|x| -150_000.0 * x / l),
+        target: [0.0; 3],
+        up: [0.0, 0.0, 1.0],
+        fov_deg: 0.6,
+        width: 64,
+        height: 64,
+        reach: 300_000.0,
+        cut: Cutaway::none(),
+        ortho: None,
+    };
+    let cpu = g.render(&cam, &vis).expect("CPU render");
+    let e = g.export();
+    let gg = GpuGeometry::new(gpu, &e).expect("upload");
+    gg.set_visibility(gpu, &e, &GpuVisibility::new(&g, &e, &vis).expect("vis"))
+        .expect("set visibility");
+    let frame = gg.render(gpu, &cam).expect("GPU render");
+    let (mut walls, mut wrong) = (0, 0);
+    for (k, h) in frame.hits.iter().enumerate() {
+        let cpu_volume = cpu.label(k).and_then(|l| l.volume(&g));
+        if cpu_volume == Some(wall) {
+            walls += 1;
+            if gg.hit_volume(h) != Some(wall) {
+                wrong += 1;
+            }
+        }
+    }
+    eprintln!("thin wall: {walls} pixels on the wall, {wrong} not on the GPU");
+    assert!(walls > 1000, "the wall fills the view");
+    assert_eq!(wrong, 0, "the GPU stepped through the wall");
+}

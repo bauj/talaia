@@ -48,8 +48,18 @@ fn render_ray(l: Lane) {
     let o = P.eye.xyz + offset;
     let i = px.y * P.width + px.x;
     let reach = P.eye.w;
+    // The ray is traced from just before it enters the world's box, as the
+    // CPU's first hits are: t counted from the eye, often a hundred metres
+    // away, would make each step past a crossing (`eps_at`) and f32's error
+    // longer than thin walls. Its parts and its hit stay in the eye's t.
+    var t0 = 0.0;
+    let wb = ray_box(P.world_lo.xyz, P.world_hi.xyz, o, safe_inv(d), 0.0, reach);
+    if wb.x <= wb.y {
+        t0 = max(wb.x - 1.0, 0.0);
+    }
+    let o0 = P.eye.xyz + (offset + t0 * d);
     if tracing {
-        g_o = o;
+        g_o = o0;
         g_d = d;
     }
     var t = 0.0;
@@ -85,7 +95,7 @@ fn render_ray(l: Lane) {
                     t1 = iv.a;
                 }
             }
-            trace_begin(o, d, t, t1);
+            trace_begin(o0, d, max(t - t0, 0.0), t1 - t0);
             tracing = true;
         }
         let w0 = g_work;
@@ -96,6 +106,7 @@ fn render_ray(l: Lane) {
         left -= min(left, g_work - w0);
         tracing = false;
         let b = HIT_WORDS * i;
+        hits[b] = bitcast<u32>(bitcast<f32>(hits[b]) + t0);
         let status = hits[b + 3u] & 0xffu;
         if status != ST_MISS {
             // A part that starts on a cut face inside a visible cell hits

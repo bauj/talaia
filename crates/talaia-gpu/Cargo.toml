@@ -19,6 +19,8 @@ wgpu = { version = "30.0.1", features = ["static-dxc"] }
 
 [dev-dependencies]
 talaia = { path = "../talaia", features = ["testkit"] }
+talaia-gdml = { path = "../talaia-gdml" }
+talaia-root = { path = "../talaia-root" }
 
 [lints]
 workspace = true

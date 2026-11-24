@@ -1203,6 +1203,8 @@ dependencies = [
  "bytemuck",
  "pollster",
  "talaia",
+ "talaia-gdml",
+ "talaia-root",
  "wgpu",
 ]
 
