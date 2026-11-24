@@ -243,17 +243,15 @@ fn trace_run(i: u32, work_end: u32) -> bool {
         // Exits of the levels that changed (a resumed ray's, all of them).
         // `r` ends as the ray in the deepest level's frame.
         var r = Ray(g_o, g_d);
-        var lc = start;
-        if start == 0u {
-            if loc.depth > 0u {
-                level_exit(0u, r, r, t);
-            }
-            lc = 1u;
-        } else {
+        // One call of `level_exit`: the compiler inlines each.
+        if start > 0u {
             r = frame_ray(start - 1u);
         }
-        for (; lc < loc.depth; lc++) {
-            let child = into_entry(r, entry_at(lc));
+        for (var lc = start; lc < loc.depth; lc++) {
+            var child = r;
+            if lc > 0u {
+                child = into_entry(r, entry_at(lc));
+            }
             level_exit(lc, child, r, t);
             r = child;
         }

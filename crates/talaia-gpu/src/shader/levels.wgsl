@@ -179,105 +179,162 @@ fn try_entry(e: u32, r: Ray, t: f32) {
     }
 }
 
-fn try_box(e: u32, lo: vec3<f32>, hi: vec3<f32>, r: Ray, inv: vec3<f32>, t: f32) {
-    let rb = ray_box(lo, hi, r.o, inv, t, n_best.t);
-    if rb.x <= rb.y {
-        try_entry(e, r, t);
-    }
-}
-
-// BVH items whose boxes the ray passes in [t, best).
-fn next_by_bvh(lb: u32, r: Ray, inv: vec3<f32>, t: f32) {
-    let root = word(lb + 8u);
-    if root == NONE {
-        return;
-    }
-    bstack[0] = root;
-    var sp = 1u;
-    while sp > 0u {
-        sp -= 1u;
-        let nb = P.bvh_nodes + BVH_NODE_WORDS * bstack[sp];
-        let rb = ray_box(mv3(nb), mv3(nb + 3u), r.o, inv, t, n_best.t);
-        if rb.x > rb.y {
-            continue;
-        }
-        let start = word(nb + 6u);
-        let count = word(nb + 7u);
-        if count == 0u {
-            bstack[sp] = start;
-            bstack[sp + 1u] = start + 1u;
-            sp += 2u;
-            continue;
-        }
-        for (var i = 0u; i < count; i++) {
-            let ib = P.bvh_items + BVH_ITEM_WORDS * (start + i);
-            try_box(word(ib), mv3(ib + 1u), mv3(ib + 4u), r, inv, t);
-        }
-    }
-}
-
 // Where the ray (in level `lv`'s frame) can first enter one of the level's
 // daughters after `t`, before `limit`: the crossing, and the entry in
 // `n_entry` (NONE: none before `limit`). In an octree, leaf after leaf along
-// the ray, up to `MAX_LEAVES`; then (or outside it) the BVH.
+// the ray, up to `MAX_LEAVES`; then (or outside it) the BVH; and the entries
+// whose boxes are not finite, which are in no leaf.
+//
+// One loop takes the candidates from these sources in turn and tries each at
+// one call of `try_entry`: the shader compiler inlines every call, and
+// `try_entry` holds all the solid code.
+const SRC_LEAVES: u32 = 0u;
+const SRC_UNBOUNDED: u32 = 1u;
+const SRC_BVH: u32 = 2u;
+const SRC_DONE: u32 = 3u;
+
 fn next_entry(lv: u32, r: Ray, t: f32, limit: f32, over: u32) -> Crossing {
     n_best = Crossing(limit, NONE, 0.0);
     n_entry = NONE;
     n_over = over;
     let lb = level_base(lv);
     let inv = safe_inv(r.d);
-    var resume = t;
-    if has_grid(lb) {
-        let glo = mv3(lb);
-        let ghi = mv3(lb + 3u);
-        var cur = t;
-        var probe = t;
-        var walked = false;
-        for (var k = 0u; k < MAX_LEAVES; k++) {
-            let p = r.o + probe * r.d;
-            if !in_box(glo, ghi, p) {
-                break;
-            }
-            let leaf = grid_leaf(lb, p);
-            // Rounding can put the point on (or just past) the leaf's far
-            // face: never step back.
-            let le = max(ray_box(g_llo, g_lhi, r.o, inv, cur, n_best.t).y, cur);
-            for (var i = 0u; i < leaf.y; i++) {
-                let e = gw(leaf.x + i);
-                let eb = entry_base(e);
-                try_box(e, mv3(eb), mv3(eb + 3u), r, inv, cur);
-            }
-            g_work += 1u;
-            if n_best.t <= le {
-                walked = true;
-                break;
-            }
-            cur = le;
-            probe = le + eps_at(le);
+    let grid = has_grid(lb);
+    // Octree walk: the current leaf's entries [li, leaf.y), its far side `le`.
+    let glo = mv3(lb);
+    let ghi = mv3(lb + 3u);
+    var cur = t;
+    var probe = t;
+    var walked = false;
+    var k = 0u;
+    var leaf = vec2<u32>(0u, 0u);
+    var li = 0u;
+    var le = t;
+    var open = false;
+    // Entries whose boxes are not finite: [ui, un) from `us`.
+    let us = word(lb + 10u);
+    let un = word(lb + 11u);
+    var ui = 0u;
+    // BVH: nodes in `bstack`, the current node's items [bi, bn) from `bs`.
+    var b_from = t;
+    var sp = 0u;
+    var bs = 0u;
+    var bi = 0u;
+    var bn = 0u;
+    var src = SRC_BVH;
+    if grid {
+        src = SRC_LEAVES;
+    } else {
+        let root = word(lb + 8u);
+        if root != NONE {
+            bstack[0] = root;
+            sp = 1u;
         }
-        if walked {
-            resume = n_best.t;
-        } else {
-            resume = cur;
-        }
-        // Entries whose boxes are not finite are in no leaf.
-        let s = word(lb + 10u);
-        let n = word(lb + 11u);
-        for (var i = 0u; i < n; i++) {
-            try_entry(word(s + i), r, t);
-        }
-        if walked {
-            return n_best;
-        }
-        // The rest from where the walk stopped.
-        next_by_bvh(lb, r, inv, resume);
-        return n_best;
     }
-    next_by_bvh(lb, r, inv, t);
-    let s = word(lb + 10u);
-    let n = word(lb + 11u);
-    for (var i = 0u; i < n; i++) {
-        try_entry(word(s + i), r, t);
+    loop {
+        var e = NONE;
+        var e_from = t;
+        var boxed = false;
+        var lo = vec3<f32>(0.0);
+        var hi = vec3<f32>(0.0);
+        if src == SRC_LEAVES {
+            if open && li < leaf.y {
+                e = gw(leaf.x + li);
+                li += 1u;
+                let eb = entry_base(e);
+                lo = mv3(eb);
+                hi = mv3(eb + 3u);
+                boxed = true;
+                e_from = cur;
+            } else if open {
+                open = false;
+                g_work += 1u;
+                if n_best.t <= le {
+                    walked = true;
+                    src = SRC_UNBOUNDED;
+                    continue;
+                }
+                cur = le;
+                probe = le + eps_at(le);
+                k += 1u;
+                continue;
+            } else {
+                let p = r.o + probe * r.d;
+                if k >= MAX_LEAVES || !in_box(glo, ghi, p) {
+                    src = SRC_UNBOUNDED;
+                    continue;
+                }
+                leaf = grid_leaf(lb, p);
+                // Rounding can put the point on (or just past) the leaf's far
+                // face: never step back.
+                le = max(ray_box(g_llo, g_lhi, r.o, inv, cur, n_best.t).y, cur);
+                li = 0u;
+                open = true;
+                continue;
+            }
+        } else if src == SRC_UNBOUNDED {
+            if ui < un {
+                e = word(us + ui);
+                ui += 1u;
+            } else if grid && !walked {
+                // The rest from where the walk stopped.
+                src = SRC_BVH;
+                b_from = cur;
+                let root = word(lb + 8u);
+                if root != NONE {
+                    bstack[0] = root;
+                    sp = 1u;
+                }
+                continue;
+            } else {
+                src = SRC_DONE;
+                continue;
+            }
+        } else if src == SRC_BVH {
+            if bi < bn {
+                let ib = P.bvh_items + BVH_ITEM_WORDS * (bs + bi);
+                bi += 1u;
+                e = word(ib);
+                lo = mv3(ib + 1u);
+                hi = mv3(ib + 4u);
+                boxed = true;
+                e_from = b_from;
+            } else if sp > 0u {
+                sp -= 1u;
+                let nb = P.bvh_nodes + BVH_NODE_WORDS * bstack[sp];
+                let rb = ray_box(mv3(nb), mv3(nb + 3u), r.o, inv, b_from, n_best.t);
+                if rb.x > rb.y {
+                    continue;
+                }
+                let start = word(nb + 6u);
+                let count = word(nb + 7u);
+                if count == 0u {
+                    bstack[sp] = start;
+                    bstack[sp + 1u] = start + 1u;
+                    sp += 2u;
+                } else {
+                    bs = start;
+                    bi = 0u;
+                    bn = count;
+                }
+                continue;
+            } else if grid {
+                src = SRC_DONE;
+                continue;
+            } else {
+                src = SRC_UNBOUNDED;
+                continue;
+            }
+        } else {
+            break;
+        }
+        if boxed {
+            let rb = ray_box(lo, hi, r.o, inv, e_from, n_best.t);
+            if rb.x > rb.y {
+                continue;
+            }
+        }
+        try_entry(e, r, e_from);
     }
     return n_best;
 }
