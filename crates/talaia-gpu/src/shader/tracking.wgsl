@@ -90,6 +90,11 @@ fn locate(start: u32, t: f32) -> Located {
         r = into_entry(r, e);
         plen += entry_chain_len(e);
         l += 1u;
+        // Nothing drawn in it: not its daughters either, so the ray crosses it in
+        // one step, to its exit (as the next daughter search skips it).
+        if !vis_bit(select(3u, 4u, x), e) {
+            return Located(ST_HIDDEN, l);
+        }
     }
     return Located(ST_TOO_DEEP, l);
 }
