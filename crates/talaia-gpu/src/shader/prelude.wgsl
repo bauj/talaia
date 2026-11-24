@@ -165,6 +165,8 @@ const STACK_OR: u32 = 0x80000000u;
 // in `sstack`.
 var<private> cstack_bound: array<f32, CODE_STACK>;
 var<private> sstack: array<u32, CODE_STACK>;
+// And its estimated f32 error (`g_root_err` when found).
+var<private> estack: array<f32, CODE_STACK>;
 const NOT_SURE: f32 = -1e30;
 // BVH nodes to visit.
 var<private> bstack: array<u32, BVH_STACK>;

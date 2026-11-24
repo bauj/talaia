@@ -126,6 +126,7 @@ fn bound_of(start: u32, end: u32, o: vec3<f32>, d: vec3<f32>, t: f32, limit: f32
     // OR is the max of its children and an AND the min.
     var vb = NOT_SURE;
     var vs = NONE;
+    var ve = 0.0;
     var pos = start;
     var sp = 0u;
     loop {
@@ -144,12 +145,14 @@ fn bound_of(start: u32, end: u32, o: vec3<f32>, d: vec3<f32>, t: f32, limit: f32
             let sure = r - t > tol && holds != neg;
             vb = select(NOT_SURE, r, sure);
             vs = select(NONE, s, tn < limit);
+            ve = g_root_err;
             pos += 1u;
         } else {
             let is_or = ((w & OR) != 0u) != neg;
             cstack_end[sp] = (pos + 1u + (w & MASK)) | select(0u, STACK_OR, is_or);
             cstack_bound[sp] = select(limit, NOT_SURE, is_or);
             sstack[sp] = NONE;
+            estack[sp] = 0.0;
             sp += 1u;
             pos += 2u;
             continue;
@@ -166,12 +169,14 @@ fn bound_of(start: u32, end: u32, o: vec3<f32>, d: vec3<f32>, t: f32, limit: f32
             if (is_or && vb > kb) || (!is_or && vb < kb) {
                 cstack_bound[k] = vb;
                 sstack[k] = vs;
+                estack[k] = ve;
             }
             if pos < (cstack_end[k] & ~STACK_OR) {
                 break;
             }
             vb = cstack_bound[k];
             vs = sstack[k];
+            ve = estack[k];
             sp = k;
         }
         if sp == 0u {
@@ -184,9 +189,7 @@ fn bound_of(start: u32, end: u32, o: vec3<f32>, d: vec3<f32>, t: f32, limit: f32
     if vs == NONE {
         return Crossing(vb, NONE, 0.0);
     }
-    // Its root error (not kept per node): the same root again.
-    _ = shape_next(vs, o, d, t, limit);
-    return Crossing(vb, vs, g_root_err);
+    return Crossing(vb, vs, ve);
 }
 
 // Where solid `s`'s program can first stop holding the ray (in the solid's
