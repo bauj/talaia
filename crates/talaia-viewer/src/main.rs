@@ -16,6 +16,9 @@ struct Args {
     /// Save the window as a PNG once it is traced, then quit.
     #[arg(long)]
     screenshot: Option<PathBuf>,
+    /// Orbit for this many seconds, then refine to full resolution, print timings and quit.
+    #[arg(long)]
+    orbit: Option<f64>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -27,6 +30,7 @@ fn main() -> std::process::ExitCode {
             choice,
             talaia_viewer::DevOptions {
                 screenshot: args.screenshot,
+                orbit: args.orbit,
             },
         )
     });

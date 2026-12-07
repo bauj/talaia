@@ -22,6 +22,28 @@ use crate::{gizmo, inspector, navigation};
 pub struct DevOptions {
     /// Save the window as a PNG once traced, then quit.
     pub screenshot: Option<PathBuf>,
+    /// Orbit smoothly for this many seconds, then wait for full resolution, report
+    /// timings on stderr and quit.
+    pub orbit: Option<f64>,
+}
+
+enum OrbitPhase {
+    Waiting,
+    Orbiting {
+        started: Instant,
+        last_frame: Instant,
+        previews_start: u64,
+        frame_ms: Vec<f64>,
+        ui_ms: Vec<f64>,
+    },
+    Settling {
+        stopped: Instant,
+        elapsed_s: f64,
+        previews: u64,
+        frame_ms: Vec<f64>,
+        ui_ms: Vec<f64>,
+    },
+    Done,
 }
 
 enum Screen {
@@ -40,6 +62,7 @@ pub struct ViewerApp {
     log: Vec<String>,
     settings: Settings,
     screenshot_asked: bool,
+    orbit_phase: OrbitPhase,
     maximised: Option<Where>,
 }
 
@@ -87,6 +110,7 @@ impl ViewerApp {
             log: Vec::new(),
             settings,
             screenshot_asked: false,
+            orbit_phase: OrbitPhase::Waiting,
             maximised: None,
         };
         if let Some(p) = input {
@@ -122,6 +146,7 @@ impl ViewerApp {
 
 impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
         // Files dropped on the window.
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty())) {
@@ -168,7 +193,11 @@ impl eframe::App for ViewerApp {
             }
             Screen::Ready(_) => self.document_ui(ui, &ctx),
         }
-        self.dev_hooks(&ctx);
+        let ui_ms = frame_start.elapsed().as_secs_f64() * 1e3;
+        if ui_ms > 8.0 {
+            log::debug!(target: "talaia_viewer::frames", "slow UI frame: {ui_ms:.2} ms");
+        }
+        self.dev_hooks(&ctx, ui_ms);
     }
 
     fn on_exit(&mut self) {
@@ -451,7 +480,10 @@ impl ViewerApp {
         }
     }
 
-    fn dev_hooks(&mut self, ctx: &egui::Context) {
+    fn dev_hooks(&mut self, ctx: &egui::Context, ui_ms: f64) {
+        if let Some(secs) = self.dev.orbit {
+            self.orbit_hook(ctx, secs, ui_ms);
+        }
         let Some(out) = self.dev.screenshot.clone() else {
             return;
         };
@@ -486,6 +518,110 @@ impl ViewerApp {
         }
         ctx.request_repaint_after(Duration::from_millis(30));
     }
+
+    fn orbit_hook(&mut self, ctx: &egui::Context, target_s: f64, ui_ms: f64) {
+        match &mut self.screen {
+            Screen::Start { error: Some(e) } => {
+                eprintln!("{e}");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Screen::Ready(doc) => {
+                let ready = !doc.gpu_pending() && doc.view3d.shot().is_some();
+                let now = Instant::now();
+                match &mut self.orbit_phase {
+                    OrbitPhase::Waiting => {
+                        if ready {
+                            self.orbit_phase = OrbitPhase::Orbiting {
+                                started: now,
+                                last_frame: now,
+                                previews_start: doc.view3d.stats.previews,
+                                frame_ms: Vec::new(),
+                                ui_ms: Vec::new(),
+                            };
+                        }
+                        ctx.request_repaint();
+                    }
+                    OrbitPhase::Orbiting {
+                        started,
+                        last_frame,
+                        previews_start,
+                        frame_ms,
+                        ui_ms: ui_samples,
+                    } => {
+                        let dt = now.duration_since(*last_frame).as_secs_f64();
+                        *last_frame = now;
+                        frame_ms.push(dt * 1e3);
+                        ui_samples.push(ui_ms);
+                        let elapsed = started.elapsed().as_secs_f64();
+                        if elapsed >= target_s {
+                            let previews =
+                                doc.view3d.stats.previews.saturating_sub(*previews_start);
+                            let frame_ms = std::mem::take(frame_ms);
+                            let ui_ms = std::mem::take(ui_samples);
+                            self.orbit_phase = OrbitPhase::Settling {
+                                stopped: now,
+                                elapsed_s: elapsed,
+                                previews,
+                                frame_ms,
+                                ui_ms,
+                            };
+                        } else {
+                            // Smooth orbit at 45 deg/s around the target.
+                            doc.orbit.state.yaw_deg =
+                                (doc.orbit.state.yaw_deg + 45.0 * dt).rem_euclid(360.0);
+                        }
+                        ctx.request_repaint();
+                    }
+                    OrbitPhase::Settling {
+                        stopped,
+                        elapsed_s,
+                        previews,
+                        frame_ms,
+                        ui_ms: ui_samples,
+                    } => {
+                        let settled = !doc.view3d.busy()
+                            && doc
+                                .view3d
+                                .shot()
+                                .is_some_and(|s| !s.preview && s.complete);
+                        if settled {
+                            let still_ms = stopped.elapsed().as_secs_f64() * 1e3;
+                            let p50 = percentile(frame_ms, 0.50);
+                            let p95 = percentile(frame_ms, 0.95);
+                            let ui_p95 = percentile(ui_samples, 0.95);
+                            let pps = *previews as f64 / (*elapsed_s).max(1e-6);
+                            eprintln!(
+                                "orbit ({}): {:.2} s, {} frames, frame p50={p50:.1} ms p95={p95:.1} ms, \
+                                 ui p95={ui_p95:.2} ms, previews={previews} ({pps:.1}/s), \
+                                 still-to-full={still_ms:.1} ms",
+                                doc.view3d.backend_name(),
+                                *elapsed_s,
+                                frame_ms.len(),
+                            );
+                            self.orbit_phase = OrbitPhase::Done;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else {
+                            ctx.request_repaint_after(Duration::from_millis(8));
+                        }
+                    }
+                    OrbitPhase::Done => {}
+                }
+            }
+            _ => {
+                ctx.request_repaint_after(Duration::from_millis(30));
+            }
+        }
+    }
+}
+
+fn percentile(samples: &[f64], p: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut s = samples.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((s.len() as f64 - 1.0) * p).round() as usize;
+    s[idx.min(s.len() - 1)]
 }
 
 fn start_screen(
