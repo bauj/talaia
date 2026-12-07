@@ -100,6 +100,9 @@ pub struct Document {
     pub selection: Option<Selection>,
     selection_gen: u64,
     pub hovered: Option<(Where, Picked)>,
+    /// Target snapshotted at the moment a right-click opens the context menu, so the
+    /// menu never flickers as the pointer moves off the view onto the popup.
+    pub context_target: Option<Picked>,
     picker: Latest<PickDone>,
     framer: Latest<Option<Aabb>>,
     gpu: Option<Task<Result<GpuReady, String>>>,
@@ -162,6 +165,7 @@ impl Document {
             selection: None,
             selection_gen: 0,
             hovered: None,
+            context_target: None,
             picker: Latest::new("pick", Some(ctx.clone())),
             framer: Latest::new("frame", Some(ctx.clone())),
             gpu,

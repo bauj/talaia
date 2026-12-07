@@ -894,6 +894,13 @@ fn view3d_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where
             doc.pick_3d(i, j, true);
         }
     }
+    if response.secondary_clicked() {
+        doc.context_target = doc
+            .hovered
+            .as_ref()
+            .map(|(_, p)| p.clone())
+            .or_else(|| doc.picked.clone());
+    }
     response.context_menu(|ui| view_context_menu(ui, doc));
     let painter = ui.painter_at(rect);
     painter.rect_filled(
@@ -970,6 +977,13 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
     });
     let look = doc.look_slice();
     let (events, response) = doc.slice.ui(ui, look);
+    if response.secondary_clicked() {
+        doc.context_target = doc
+            .hovered
+            .as_ref()
+            .map(|(_, p)| p.clone())
+            .or_else(|| doc.picked.clone());
+    }
     response.context_menu(|ui| view_context_menu(ui, doc));
     if let Some(p) = events.hovered {
         doc.pick_slice(p, false);
@@ -982,11 +996,7 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
 }
 
 fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
-    let target = doc
-        .hovered
-        .as_ref()
-        .map(|(_, p)| p.clone())
-        .or_else(|| doc.picked.clone());
+    let target = doc.context_target.clone();
     if let Some(pk) = target
         && let Some(v) = pk.volume(&doc.g)
     {
