@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use talaia::{Camera, Geometry, Hits, Visibility};
+use talaia_scene::CompiledHiding;
 
 /// A camera to trace: the whole view at full resolution or a reduced preview.
 #[derive(Clone, Debug)]
@@ -20,6 +21,7 @@ pub struct Batch {
     pub generation: u64,
     pub camera: Camera,
     pub preview: bool,
+    pub hiding: Arc<CompiledHiding>,
 }
 
 /// Program words a preview ray walks at most before taking its nearest finished
@@ -184,8 +186,7 @@ pub struct CpuBackend {
 impl CpuBackend {
     pub fn new(g: Arc<Geometry>, repaint: Option<egui::Context>) -> CpuBackend {
         let worker = Worker::new("cpu-trace", repaint, move |b: &Batch| {
-            let vis = Visibility::solid(&g);
-            g.render(&b.camera, &vis)
+            b.hiding.with_visibility(&g, |vis| g.render(&b.camera, vis))
         });
         CpuBackend { worker }
     }
@@ -213,11 +214,30 @@ impl TraceBackend for CpuBackend {
 }
 
 /// The geometry on a GPU device of its own, ready to trace.
+#[derive(Clone)]
 pub struct GpuReady {
     pub gpu: Arc<talaia_gpu::Gpu>,
+    pub export: Arc<talaia::export::Export>,
     pub geometry: Arc<talaia_gpu::GpuGeometry>,
     /// Upload and shader compile, seconds.
     pub seconds: f64,
+}
+
+impl GpuReady {
+    /// Upload `hiding` to the GPU geometry without recompiling the shader. Returns `Err`
+    /// if the rules require more than one state bit per level (caller falls back to CPU).
+    pub fn apply_hiding(&self, g: &Geometry, hiding: &CompiledHiding) -> Result<(), String> {
+        let vis = hiding.base_visibility();
+        let rules = talaia_gpu::InstanceRules {
+            hide: &hiding.hide,
+            only: hiding.isolate.as_ref(),
+        };
+        let gvis = talaia_gpu::GpuVisibility::with_rules(g, &self.export, &vis, &rules)
+            .map_err(|u| u.0)?;
+        self.geometry
+            .set_visibility(&self.gpu, &self.export, &gvis)
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Upload `g` to a device of its own on `adapter` and compile the shader (seconds,
@@ -247,6 +267,7 @@ pub fn prepare_gpu(
         .map_err(|e| e.to_string())?;
     Ok(GpuReady {
         gpu: Arc::new(gpu),
+        export: Arc::new(e),
         geometry: Arc::new(gg),
         seconds: t.elapsed().as_secs_f64(),
     })

@@ -6,13 +6,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use talaia::geometry::VolumeKind;
+use talaia::view::short_name;
 use talaia::Axis;
 use talaia_render::colours::ColourBy;
+use talaia_scene::Rule;
 
-use crate::document::{BackendChoice, Document, Where};
+use crate::document::{BackendChoice, Document, Where, with_contents};
 use crate::loading::{self, Loading};
 use crate::scene::Edit;
 use crate::settings::Settings;
+use crate::sidebar::{self, SidebarAction, SidebarState};
 use crate::slice::{axis_name, plane_axes};
 use crate::view3d::{PICKED, project};
 use crate::{gizmo, inspector, navigation};
@@ -61,6 +65,7 @@ pub struct ViewerApp {
     message: Option<(String, Instant)>,
     log: Vec<String>,
     settings: Settings,
+    sidebar: SidebarState,
     screenshot_asked: bool,
     orbit_phase: OrbitPhase,
     maximised: Option<Where>,
@@ -109,6 +114,7 @@ impl ViewerApp {
             message: None,
             log: Vec::new(),
             settings,
+            sidebar: SidebarState::default(),
             screenshot_asked: false,
             orbit_phase: OrbitPhase::Waiting,
             maximised: None,
@@ -333,6 +339,15 @@ impl ViewerApp {
                     });
                 }
                 ui.menu_button("View", |ui| {
+                    let mut open_sb = self.settings.sidebar_open.unwrap_or(true);
+                    if ui
+                        .checkbox(&mut open_sb, "Sidebar  Ctrl+[")
+                        .changed()
+                    {
+                        self.settings.sidebar_open = Some(open_sb);
+                        self.settings.save();
+                    }
+                    ui.separator();
                     let cur = self.settings.theme();
                     for (t, name) in [
                         (egui::ThemePreference::Dark, "Dark"),
@@ -363,15 +378,37 @@ impl ViewerApp {
         let Screen::Ready(doc) = &mut self.screen else {
             return;
         };
-        // Undo and redo, Esc.
-        let (undo, redo, esc) = ctx.input(|i| {
+        // Shortcuts (undo/redo, Esc, Hide/Isolate/Show all, Frame, Sidebar).
+        let (undo, redo, esc, toggle_sb, key_h, key_shift_h, key_alt_h, key_f) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Z) && i.modifiers.command && !i.modifiers.shift,
                 (i.key_pressed(egui::Key::Z) && i.modifiers.command && i.modifiers.shift)
                     || (i.key_pressed(egui::Key::Y) && i.modifiers.command),
                 i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::OpenBracket) && i.modifiers.command,
+                i.key_pressed(egui::Key::H)
+                    && !i.modifiers.command
+                    && !i.modifiers.shift
+                    && !i.modifiers.alt,
+                i.key_pressed(egui::Key::H)
+                    && !i.modifiers.command
+                    && i.modifiers.shift
+                    && !i.modifiers.alt,
+                i.key_pressed(egui::Key::H)
+                    && !i.modifiers.command
+                    && !i.modifiers.shift
+                    && i.modifiers.alt,
+                i.key_pressed(egui::Key::F)
+                    && !i.modifiers.command
+                    && !i.modifiers.shift
+                    && !i.modifiers.alt,
             )
         });
+        if toggle_sb {
+            let cur = self.settings.sidebar_open.unwrap_or(true);
+            self.settings.sidebar_open = Some(!cur);
+            self.settings.save();
+        }
         if !ctx.egui_wants_keyboard_input() {
             if undo {
                 doc.undo();
@@ -381,6 +418,23 @@ impl ViewerApp {
             }
             if esc {
                 doc.clear_pick();
+                doc.clear_selection();
+            }
+            if key_h
+                && let Some(r) = doc.target_rule()
+            {
+                doc.apply(Edit::HideRule(with_contents(r)));
+            }
+            if key_shift_h
+                && let Some(r) = doc.target_rule()
+            {
+                doc.apply(Edit::Isolate(Some(r)));
+            }
+            if key_alt_h {
+                doc.apply(Edit::ShowAll);
+            }
+            if key_f {
+                doc.frame_target();
             }
         }
         // Tool row.
@@ -402,6 +456,44 @@ impl ViewerApp {
                     });
                 if by != doc.colour_by() {
                     doc.apply(Edit::Colour(by));
+                }
+                ui.separator();
+                let mut show_air = !doc.scene.hiding.hide_air;
+                if ui
+                    .toggle_value(&mut show_air, "Air/Gas")
+                    .on_hover_text("Show or hide air, vacuum and gas volumes")
+                    .changed()
+                {
+                    doc.apply(Edit::HideAir(!show_air));
+                }
+                ui.separator();
+                ui.label("Level");
+                let mut level = doc.scene.hiding.level;
+                let level_label = match level {
+                    None => "All".to_string(),
+                    Some(n) => format!("{n}"),
+                };
+                egui::ComboBox::from_id_salt("level")
+                    .selected_text(level_label)
+                    .width(56.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut level, None, "All");
+                        for n in 0..=doc.max_depth {
+                            ui.selectable_value(&mut level, Some(n), format!("{n}"));
+                        }
+                    });
+                if level != doc.scene.hiding.level {
+                    doc.apply(Edit::Level(level));
+                }
+                if doc.scene.hiding.hides_more_than_air() {
+                    ui.separator();
+                    if ui
+                        .button("Show all")
+                        .on_hover_text("Clear hidden rules, hidden materials and isolate (Alt+H)")
+                        .clicked()
+                    {
+                        doc.apply(Edit::ShowAll);
+                    }
                 }
             });
         });
@@ -458,16 +550,54 @@ impl ViewerApp {
                 });
             });
         });
+        // Left sidebar (Find / Materials).
+        if self.settings.sidebar_open.unwrap_or(true) {
+            let mut sb_action = None;
+            let sb_resp = egui::Panel::left("sidebar")
+                .resizable(true)
+                .default_size(self.settings.sidebar_width.unwrap_or(260.0))
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    sb_action = sidebar::ui(ui, &mut self.sidebar, doc);
+                });
+            self.settings.sidebar_width = Some(sb_resp.response.rect.width());
+            if let Some(act) = sb_action {
+                match act {
+                    SidebarAction::SelectRule(r) => {
+                        if let Err(e) = doc.select_rule(r) {
+                            self.sidebar.rule_error = Some(e);
+                        }
+                    }
+                    SidebarAction::ClearSelection => doc.clear_selection(),
+                    SidebarAction::HideRule(r) => doc.apply(Edit::HideRule(r)),
+                    SidebarAction::RemoveHideRule(i) => doc.apply(Edit::RemoveHideRule(i)),
+                    SidebarAction::Isolate(r) => doc.apply(Edit::Isolate(r)),
+                    SidebarAction::Frame => doc.frame_target(),
+                    SidebarAction::ShowAll => doc.apply(Edit::ShowAll),
+                    SidebarAction::ToggleMaterial(m) => doc.apply(Edit::ToggleMaterial(m)),
+                }
+            }
+        }
         // Inspector.
         let inspector_resp = egui::Panel::right("inspector")
             .resizable(true)
             .default_size(self.settings.inspector_width.unwrap_or(320.0))
             .show(ui, |ui| {
                 ui.add_space(4.0);
-                if let Some(inspector::Asked::Ancestor(n)) =
-                    inspector::ui(ui, &doc.g, doc.picked.as_ref())
-                {
-                    doc.pick_ancestor(n);
+                if let Some(asked) = inspector::ui(ui, &doc.g, doc.picked.as_ref()) {
+                    match asked {
+                        inspector::Asked::Ancestor(n) => doc.pick_ancestor(n),
+                        inspector::Asked::HideVolume(name) => {
+                            doc.apply(Edit::HideRule(with_contents(Rule::Volumes(vec![name]))));
+                        }
+                        inspector::Asked::IsolateVolume(name) => {
+                            doc.apply(Edit::Isolate(Some(Rule::Volumes(vec![name]))));
+                        }
+                        inspector::Asked::ToggleMaterial(name) => {
+                            doc.apply(Edit::ToggleMaterial(name));
+                        }
+                        inspector::Asked::Frame => doc.frame_target(),
+                    }
                 }
             });
         self.settings.inspector_width = Some(inspector_resp.response.rect.width());
@@ -487,6 +617,17 @@ impl ViewerApp {
                     )
                 }
             };
+            // Apply a pending frame box to both views once their rects are known.
+            if let Some(b) = doc.frame_box_pending.take() {
+                let a3 = left
+                    .map(|r| (r.width() / r.height().max(1.0)) as f64)
+                    .unwrap_or(1.5);
+                let as_ = right
+                    .map(|r| (r.width() / r.height().max(1.0)) as f64)
+                    .unwrap_or(1.0);
+                doc.orbit = crate::camera::Orbit::fit(&b, a3);
+                doc.slice.frame_box(&b, as_);
+            }
             if let Some(r) = left {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
                 view3d_ui(&mut child, doc, maximised);
@@ -753,6 +894,7 @@ fn view3d_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where
             doc.pick_3d(i, j, true);
         }
     }
+    response.context_menu(|ui| view_context_menu(ui, doc));
     let painter = ui.painter_at(rect);
     painter.rect_filled(
         rect,
@@ -827,7 +969,8 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
         ui.weak(format!("{} right, {} up", axis_name(a), axis_name(b)));
     });
     let look = doc.look_slice();
-    let events = doc.slice.ui(ui, look);
+    let (events, response) = doc.slice.ui(ui, look);
+    response.context_menu(|ui| view_context_menu(ui, doc));
     if let Some(p) = events.hovered {
         doc.pick_slice(p, false);
     } else if matches!(doc.hovered, Some((Where::Slice, _))) {
@@ -835,5 +978,56 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
     }
     if let Some(p) = events.clicked {
         doc.pick_slice(p, true);
+    }
+}
+
+fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
+    let target = doc
+        .hovered
+        .as_ref()
+        .map(|(_, p)| p.clone())
+        .or_else(|| doc.picked.clone());
+    if let Some(pk) = target
+        && let Some(v) = pk.volume(&doc.g)
+    {
+        let (vname, mname) = {
+            let vol = &doc.g.volumes[v as usize];
+            let mname = match vol.kind {
+                VolumeKind::Solid { material, .. } => Some(doc.g.materials[material as usize].name.clone()),
+                VolumeKind::Assembly => None,
+            };
+            (vol.name.clone(), mname)
+        };
+        let short = short_name(&vname).to_string();
+        if ui.button(format!("Hide {short}")).clicked() {
+            doc.apply(Edit::HideRule(with_contents(Rule::Volumes(vec![vname.clone()]))));
+            ui.close();
+        }
+        if ui.button(format!("Isolate {short}")).clicked() {
+            doc.apply(Edit::Isolate(Some(Rule::Volumes(vec![vname]))));
+            ui.close();
+        }
+        if let Some(mname) = mname {
+            let mshort = short_name(&mname).to_string();
+            let hidden = doc.scene.hiding.is_material_hidden(&mname);
+            let label = if hidden {
+                format!("Show material {mshort}")
+            } else {
+                format!("Hide material {mshort}")
+            };
+            if ui.button(label).clicked() {
+                doc.apply(Edit::ToggleMaterial(mname));
+                ui.close();
+            }
+        }
+        ui.separator();
+    }
+    if ui.button("Frame  F").clicked() {
+        doc.frame_target();
+        ui.close();
+    }
+    if doc.scene.hiding.hides_more_than_air() && ui.button("Show all  Alt+H").clicked() {
+        doc.apply(Edit::ShowAll);
+        ui.close();
     }
 }

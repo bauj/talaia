@@ -12,6 +12,14 @@ use crate::pick::{Picked, instance_box, placements_of};
 pub enum Asked {
     /// Pick the ancestor whose path is this long (a prefix of the pick's).
     Ancestor(usize),
+    /// Hide this volume and everything inside it.
+    HideVolume(String),
+    /// Isolate this volume and everything inside it.
+    IsolateVolume(String),
+    /// Toggle hiding this material.
+    ToggleMaterial(String),
+    /// Frame the picked instance in 3D and slice.
+    Frame,
 }
 
 fn row(ui: &mut egui::Ui, key: &str, value: impl Into<egui::WidgetText>) {
@@ -49,6 +57,43 @@ pub fn ui(ui: &mut egui::Ui, g: &Geometry, picked: Option<&Picked>) -> Option<As
                 ui.visuals().warn_fg_color,
                 format!("{}: {}", l.status.name(), talaia::describe(g, l)),
             );
+        }
+
+        if let Some(v) = l.volume(g) {
+            let vname = &g.volumes[v as usize].name;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .small_button("Hide")
+                    .on_hover_text("Hide this volume and its contents (H)")
+                    .clicked()
+                {
+                    asked = Some(Asked::HideVolume(vname.clone()));
+                }
+                if ui
+                    .small_button("Isolate")
+                    .on_hover_text("Show only this volume and its contents (Shift+H)")
+                    .clicked()
+                {
+                    asked = Some(Asked::IsolateVolume(vname.clone()));
+                }
+                if ui
+                    .small_button("Frame")
+                    .on_hover_text("Frame this instance in 3D and slice (F)")
+                    .clicked()
+                {
+                    asked = Some(Asked::Frame);
+                }
+                if let VolumeKind::Solid { material, .. } = g.volumes[v as usize].kind {
+                    let mname = &g.materials[material as usize].name;
+                    if ui
+                        .small_button("Hide mat")
+                        .on_hover_text(format!("Hide material {mname} (daughters stay visible)"))
+                        .clicked()
+                    {
+                        asked = Some(Asked::ToggleMaterial(mname.clone()));
+                    }
+                }
+            });
         }
 
         ui.separator();

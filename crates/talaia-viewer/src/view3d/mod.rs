@@ -16,6 +16,7 @@ use talaia::{Camera, Geometry, Hits, Vec3};
 use talaia_render::colours::{ColourBy, Paint};
 use talaia_render::looks::Looks;
 use talaia_render::render::render_rgb;
+use talaia_scene::CompiledHiding;
 
 use crate::tasks::Latest;
 use backend::{Batch, Landed, TraceBackend};
@@ -27,14 +28,29 @@ const HOVERED: [u8; 3] = [255, 255, 255];
 pub const BACKGROUND: [u8; 3] = [24, 24, 27];
 
 /// What the composed image shows besides the hits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Look {
     pub by: ColourBy,
     /// Every copy of this volume tinted (the GPU's hits hold no paths, so not one
     /// instance alone; its box is drawn over the image instead).
     pub picked_volume: Option<u32>,
     pub hovered_volume: Option<u32>,
+    /// Monotonic generation of `selected_volumes` (0 when none), for O(1) equality.
+    pub selection_gen: u64,
+    /// Volumes selected by a rule (tinted and outlined in yellow alongside `picked_volume`).
+    pub selected_volumes: Option<Arc<Vec<bool>>>,
 }
+
+impl PartialEq for Look {
+    fn eq(&self, other: &Self) -> bool {
+        self.by == other.by
+            && self.picked_volume == other.picked_volume
+            && self.hovered_volume == other.hovered_volume
+            && self.selection_gen == other.selection_gen
+    }
+}
+
+impl Eq for Look {}
 
 /// A traced camera: its hits, kept to compose again without tracing.
 pub struct Shot {
@@ -99,6 +115,7 @@ pub struct Stats {
 pub struct View3d {
     g: Arc<Geometry>,
     looks: Arc<Looks>,
+    hiding: Arc<CompiledHiding>,
     backend: Box<dyn TraceBackend>,
     generation: u64,
     shot_version: u64,
@@ -128,9 +145,11 @@ impl View3d {
         backend: Box<dyn TraceBackend>,
         repaint: Option<egui::Context>,
     ) -> View3d {
+        let hiding = Arc::new(CompiledHiding::solid(&g));
         View3d {
             g,
             looks,
+            hiding,
             backend,
             generation: 0,
             shot_version: 0,
@@ -166,6 +185,12 @@ impl View3d {
         self.asked = None;
     }
 
+    /// Update the visibility used for subsequent traces; triggers a re-trace.
+    pub fn set_hiding(&mut self, hiding: Arc<CompiledHiding>) {
+        self.hiding = hiding;
+        self.asked = None;
+    }
+
     /// Notices to show (a backend that failed), taken.
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)
@@ -177,7 +202,7 @@ impl View3d {
         self.backend.busy()
             || !self.full_sent
             || self.shot.as_ref().is_none_or(|s| !s.complete)
-            || self.composed_for.map(|c| c.0) != self.shot.as_ref().map(|s| s.version)
+            || self.composed_for.as_ref().map(|c| c.0) != self.shot.as_ref().map(|s| s.version)
     }
 
     /// The last shot landed.
@@ -219,6 +244,7 @@ impl View3d {
                 generation: self.generation,
                 camera: low,
                 preview: true,
+                hiding: self.hiding.clone(),
             });
             self.asked = Some(camera);
             self.full_sent = false;
@@ -228,6 +254,7 @@ impl View3d {
                 generation: self.generation,
                 camera,
                 preview: false,
+                hiding: self.hiding.clone(),
             });
             self.full_sent = true;
         }
@@ -306,29 +333,30 @@ impl View3d {
             }
             self.composed_for = Some((version, look));
         }
-        let (Some(shot), Some(look)) = (self.shot.clone(), self.look) else {
+        let (Some(shot), Some(look)) = (self.shot.clone(), self.look.clone()) else {
             return;
         };
-        let key = (shot.version, look);
-        if self.composed_for == Some(key) || self.composing == Some(key) {
+        let key = (shot.version, look.clone());
+        if self.composed_for.as_ref() == Some(&key) || self.composing.as_ref() == Some(&key) {
             return;
         }
-        self.composing = Some(key);
+        self.composing = Some(key.clone());
         let g = self.g.clone();
         let looks = self.looks.clone();
         let backdrop = (!shot.complete).then(|| self.last_complete.clone()).flatten();
         let complete = shot.complete;
         self.composer.send(move || {
             let t = Instant::now();
-            let image = compose_with_backdrop(&g, &looks, &shot, look, backdrop.as_deref());
+            let image = compose_with_backdrop(&g, &looks, &shot, &look, backdrop.as_deref());
             (key.0, complete, key.1, image, t.elapsed().as_secs_f64())
         });
     }
 }
 
 /// The image of `shot`: shaded as `talaia render` (flat, or realistic with `looks`), the
-/// picked volume tinted and outlined in yellow, the hovered one outlined in white.
-pub fn compose(g: &Geometry, looks: &Looks, shot: &Shot, look: Look) -> egui::ColorImage {
+/// picked volume and selected volumes tinted and outlined in yellow, the hovered one
+/// outlined in white.
+pub fn compose(g: &Geometry, looks: &Looks, shot: &Shot, look: &Look) -> egui::ColorImage {
     compose_with_backdrop(g, looks, shot, look, None)
 }
 
@@ -336,7 +364,7 @@ fn compose_with_backdrop(
     g: &Geometry,
     looks: &Looks,
     shot: &Shot,
-    look: Look,
+    look: &Look,
     backdrop: Option<&egui::ColorImage>,
 ) -> egui::ColorImage {
     let paint = Paint::new(g, look.by).with_looks(looks);
@@ -357,32 +385,49 @@ fn compose_with_backdrop(
             shot.volumes[id as usize]
         }
     };
-    let is = |k: usize, v: Option<u32>| v.is_some_and(|v| vol(k) == v);
-    if look.picked_volume.is_some() || look.hovered_volume.is_some() {
+    let is_selected = |k: usize| -> bool {
+        let v = vol(k);
+        if v == u32::MAX {
+            return false;
+        }
+        look.picked_volume == Some(v)
+            || look
+                .selected_volumes
+                .as_ref()
+                .is_some_and(|s| s.get(v as usize).copied().unwrap_or(false))
+    };
+    let is_hovered = |k: usize| -> bool { look.hovered_volume.is_some_and(|v| vol(k) == v) };
+    let has_sel = look.picked_volume.is_some() || look.selected_volumes.is_some();
+    if has_sel || look.hovered_volume.is_some() {
         let mut out = rgb.clone();
         for j in 0..h {
             for i in 0..w {
                 let k = j * w + i;
-                let edge_of = |v: Option<u32>| {
-                    let here = is(k, v);
-                    let differs = |q: usize| is(q, v) != here;
+                let edge_sel = || {
+                    let here = is_selected(k);
+                    let differs = |q: usize| is_selected(q) != here;
+                    (i + 1 < w && differs(k + 1))
+                        || (i > 0 && differs(k - 1))
+                        || (j + 1 < h && differs(k + w))
+                        || (j > 0 && differs(k - w))
+                };
+                let edge_hov = || {
+                    let here = is_hovered(k);
+                    let differs = |q: usize| is_hovered(q) != here;
                     (i + 1 < w && differs(k + 1))
                         || (i > 0 && differs(k - 1))
                         || (j + 1 < h && differs(k + w))
                         || (j > 0 && differs(k - w))
                 };
                 let px = &mut out[3 * k..3 * k + 3];
-                if is(k, look.picked_volume) {
+                if has_sel && is_selected(k) {
                     for c in 0..3 {
                         px[c] = ((u16::from(rgb[3 * k + c]) + u16::from(PICKED[c])) / 2) as u8;
                     }
                 }
-                if look.picked_volume.is_some() && edge_of(look.picked_volume) {
+                if has_sel && edge_sel() {
                     px.copy_from_slice(&PICKED);
-                } else if look.hovered_volume != look.picked_volume
-                    && look.hovered_volume.is_some()
-                    && edge_of(look.hovered_volume)
-                {
+                } else if look.hovered_volume.is_some() && !is_selected(k) && edge_hov() {
                     px.copy_from_slice(&HOVERED);
                 }
             }

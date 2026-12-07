@@ -7,8 +7,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use talaia::view::short_name;
 use talaia::{Aabb, Camera, Cutaway, Geometry, Vec3};
 use talaia_render::colours::ColourBy;
+use talaia_scene::rule::Matcher;
+use talaia_scene::{CompiledHiding, Rule};
 
 use crate::camera::Orbit;
 use crate::pick::{self, Picked};
@@ -57,13 +60,36 @@ struct PickDone {
     picked: Option<Picked>,
 }
 
+/// A rule-based selection (from the Find panel).
+#[derive(Clone)]
+pub struct Selection {
+    pub rule: Rule,
+    pub matcher: Arc<Matcher>,
+    /// Per logical volume: whether at least one reachable instance matches.
+    pub volumes: Arc<Vec<bool>>,
+    /// Matching volume indices, sorted by short name.
+    pub volume_list: Vec<u32>,
+}
+
+/// Wrap `r` in `in (...)` unless it is already `Rule::Inside`, so hiding a volume or
+/// selection hides its daughters too (as in llevant).
+pub fn with_contents(r: Rule) -> Rule {
+    match r {
+        Rule::Inside(_) => r,
+        other => Rule::Inside(Box::new(other)),
+    }
+}
+
 pub struct Document {
     pub path: PathBuf,
     pub g: Arc<Geometry>,
     pub notices: Vec<String>,
+    /// Maximum hierarchy depth of the geometry (for the Level selector).
+    pub max_depth: u32,
     /// What views frame: the box around the world's daughters.
     pub region: Aabb,
     pub scene: Scene,
+    pub compiled_hiding: Arc<CompiledHiding>,
     pub history: History,
     pub orbit: Orbit,
     pub view3d: View3d,
@@ -71,15 +97,25 @@ pub struct Document {
     /// The 3D view's camera at full size, as last drawn.
     pub camera: Option<Camera>,
     pub picked: Option<Picked>,
+    pub selection: Option<Selection>,
+    selection_gen: u64,
     pub hovered: Option<(Where, Picked)>,
     picker: Latest<PickDone>,
+    framer: Latest<Option<Aabb>>,
     gpu: Option<Task<Result<GpuReady, String>>>,
+    gpu_ready: Option<GpuReady>,
+    /// Whether the 3D view is currently using the CPU only because the active hiding
+    /// rules do not fit on the GPU (switches back automatically once they do).
+    gpu_fallback: bool,
     /// What the 3D view's middle drag turns about.
     pub drag_pivot: Option<Vec3>,
     /// News for the status bar.
     pub messages: Vec<String>,
     /// Fit the 3D view at the next frame (its size is known only then).
     pub fit_pending: bool,
+    /// Pending box to frame in 3D and slice on the next frame (once aspect ratios are known).
+    pub frame_box_pending: Option<Aabb>,
+    ctx: egui::Context,
 }
 
 impl Document {
@@ -93,6 +129,8 @@ impl Document {
         adapter: Option<wgpu::Adapter>,
     ) -> Document {
         let region = talaia_scene::contents_box(&g).unwrap_or_else(|| g.bounds());
+        let max_depth = g.depth() as u32;
+        let compiled_hiding = Arc::new(CompiledHiding::solid(&g));
         let cpu = Box::new(CpuBackend::new(g.clone(), Some(ctx.clone())));
         let mut messages = Vec::new();
         let gpu = match (choice, adapter) {
@@ -113,23 +151,32 @@ impl Document {
             view3d: View3d::new(g.clone(), looks.clone(), cpu, Some(ctx.clone())),
             slice: SliceView::new(g.clone(), looks, region, ctx.clone()),
             orbit: Orbit::fit(&region, 1.5),
+            max_depth,
             region,
             notices,
             scene: Scene::default(),
+            compiled_hiding,
             history: History::default(),
             camera: None,
             picked: None,
+            selection: None,
+            selection_gen: 0,
             hovered: None,
             picker: Latest::new("pick", Some(ctx.clone())),
+            framer: Latest::new("frame", Some(ctx.clone())),
             gpu,
+            gpu_ready: None,
+            gpu_fallback: false,
             drag_pivot: None,
             messages,
             fit_pending: true,
+            frame_box_pending: None,
+            ctx: ctx.clone(),
             g,
         }
     }
 
-    /// Take what landed: the GPU copy, picks.
+    /// Take what landed: the GPU copy, picks, framing boxes.
     pub fn poll(&mut self, ctx: &egui::Context) {
         if let Some(t) = &self.gpu
             && let Some(r) = t.poll().pop()
@@ -140,8 +187,8 @@ impl Document {
                         "GPU ready in {:.1} s (upload and shader): tracing on {}",
                         ready.seconds, ready.gpu.info.name
                     ));
-                    self.view3d
-                        .set_backend(Box::new(GpuBackend::new(&ready, Some(ctx.clone()))));
+                    self.gpu_ready = Some(ready);
+                    self.sync_gpu_visibility(ctx);
                 }
                 Err(why) => self.messages.push(format!("tracing on the CPU: {why}")),
             }
@@ -154,6 +201,12 @@ impl Document {
                 Why::Click => self.picked = done.picked,
             }
         }
+        if let Some(boxed) = self.framer.latest() {
+            match boxed {
+                Some(b) => self.frame_box_pending = Some(b),
+                None => self.messages.push("selection has no finite box to frame".into()),
+            }
+        }
     }
 
     /// Waiting for the GPU copy.
@@ -162,23 +215,146 @@ impl Document {
     }
 
     pub fn apply(&mut self, e: Edit) {
-        self.history.apply(&mut self.scene, e);
+        let old_hiding = self.scene.hiding.clone();
+        if self.history.apply(&mut self.scene, e) && self.scene.hiding != old_hiding {
+            self.sync_hiding();
+        }
     }
 
     pub fn undo(&mut self) {
+        let old_hiding = self.scene.hiding.clone();
         if let Some(n) = self.history.undo(&mut self.scene) {
             self.messages.push(format!("undid {n}"));
+            if self.scene.hiding != old_hiding {
+                self.sync_hiding();
+            }
         }
     }
 
     pub fn redo(&mut self) {
+        let old_hiding = self.scene.hiding.clone();
         if let Some(n) = self.history.redo(&mut self.scene) {
             self.messages.push(format!("redid {n}"));
+            if self.scene.hiding != old_hiding {
+                self.sync_hiding();
+            }
+        }
+    }
+
+    fn sync_hiding(&mut self) {
+        match self.scene.hiding.compile(&self.g) {
+            Ok(compiled) => {
+                self.compiled_hiding = Arc::new(compiled);
+                self.slice.set_depth(self.compiled_hiding.depth());
+                self.view3d.set_hiding(self.compiled_hiding.clone());
+                let ctx = self.ctx.clone();
+                self.sync_gpu_visibility(&ctx);
+            }
+            Err(why) => {
+                self.messages.push(format!("visibility rule error: {why}"));
+            }
+        }
+    }
+
+    /// Upload the current visibility to the GPU if available, falling back to CPU when
+    /// the rules exceed the GPU's 1-bit-per-level limit and switching back once they fit.
+    fn sync_gpu_visibility(&mut self, ctx: &egui::Context) {
+        let Some(ready) = &self.gpu_ready else {
+            return;
+        };
+        match ready.apply_hiding(&self.g, &self.compiled_hiding) {
+            Ok(()) => {
+                if !self.view3d.on_gpu() {
+                    if self.gpu_fallback {
+                        self.messages.push(format!(
+                            "back on GPU ({})",
+                            ready.gpu.info.name
+                        ));
+                    }
+                    self.gpu_fallback = false;
+                    self.view3d
+                        .set_backend(Box::new(GpuBackend::new(ready, Some(ctx.clone()))));
+                }
+            }
+            Err(why) => {
+                if self.view3d.on_gpu() || !self.gpu_fallback {
+                    self.messages
+                        .push(format!("tracing on the CPU for these rules: {why}"));
+                }
+                self.gpu_fallback = true;
+                if self.view3d.on_gpu() {
+                    self.view3d.set_backend(Box::new(CpuBackend::new(
+                        self.g.clone(),
+                        Some(ctx.clone()),
+                    )));
+                }
+            }
         }
     }
 
     pub fn colour_by(&self) -> ColourBy {
         self.scene.colour_by
+    }
+
+    /// Select all instances matching `rule`.
+    pub fn select_rule(&mut self, rule: Rule) -> Result<(), String> {
+        let matcher = rule.compile(&self.g)?;
+        let volumes = matcher.matching_volumes(&self.g);
+        let mut volume_list: Vec<u32> = volumes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| m.then_some(i as u32))
+            .collect();
+        volume_list.sort_by(|&a, &b| {
+            short_name(&self.g.volumes[a as usize].name)
+                .cmp(short_name(&self.g.volumes[b as usize].name))
+        });
+        self.selection_gen += 1;
+        self.selection = Some(Selection {
+            rule,
+            matcher: Arc::new(matcher),
+            volumes: Arc::new(volumes),
+            volume_list,
+        });
+        Ok(())
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selection_gen += 1;
+    }
+
+    /// The rule currently targeted by `H` / `Shift+H` / `F`: the Find rule selection if
+    /// active, else the picked volume (`lv <name>`).
+    pub fn target_rule(&self) -> Option<Rule> {
+        if let Some(sel) = &self.selection {
+            return Some(sel.rule.clone());
+        }
+        let v = self.picked.as_ref()?.volume(&self.g)?;
+        Some(Rule::Volumes(vec![self.g.volumes[v as usize].name.clone()]))
+    }
+
+    /// Frame the current selection or pick (or the whole region if nothing is selected).
+    pub fn frame_target(&mut self) {
+        if let Some(sel) = &self.selection {
+            let g = self.g.clone();
+            let matcher = sel.matcher.clone();
+            self.framer.send(move || {
+                let mut b = Aabb::EMPTY;
+                talaia_scene::for_each_placed(&g, &matcher, |_, _, _, placed| {
+                    b = b.union(&placed.global);
+                });
+                (!b.is_empty() && b.is_finite()).then_some(b)
+            });
+            return;
+        }
+        if let Some(pk) = &self.picked
+            && let Some(b) = pk.world_box.or_else(|| pick::instance_box(&self.g, &pk.label.path))
+        {
+            self.frame_box_pending = Some(b);
+            return;
+        }
+        self.frame_box_pending = Some(self.region);
     }
 
     /// What the 3D view highlights.
@@ -191,6 +367,12 @@ impl Document {
                 .hovered
                 .as_ref()
                 .and_then(|(_, p)| p.volume(g)),
+            selection_gen: if self.selection.is_some() {
+                self.selection_gen
+            } else {
+                0
+            },
+            selected_volumes: self.selection.as_ref().map(|s| s.volumes.clone()),
         }
     }
 
@@ -199,6 +381,12 @@ impl Document {
             by: self.scene.colour_by,
             picked: self.picked.as_ref().map(|p| p.label.clone()),
             hovered: self.hovered.as_ref().map(|(_, p)| p.label.clone()),
+            selection_gen: if self.selection.is_some() {
+                self.selection_gen
+            } else {
+                0
+            },
+            selection: self.selection.as_ref().map(|s| s.matcher.clone()),
         }
     }
 
@@ -213,20 +401,22 @@ impl Document {
             return;
         };
         let g = self.g.clone();
+        let hiding = self.compiled_hiding.clone();
         self.picker.send(move || PickDone {
             why: if click { Why::Click } else { Why::Hover },
             at: Where::View3d,
-            picked: pick::pick_pixel(&g, &cam, i, j),
+            picked: pick::pick_pixel(&g, &cam, &hiding, i, j),
         });
     }
 
     /// Ask what is at point `p` of the slice.
     pub fn pick_slice(&self, p: Vec3, click: bool) {
         let g = self.g.clone();
+        let depth = self.compiled_hiding.depth();
         self.picker.send(move || PickDone {
             why: if click { Why::Click } else { Why::Hover },
             at: Where::Slice,
-            picked: Some(pick::pick_point(&g, p)),
+            picked: Some(pick::pick_point(&g, p, depth)),
         });
     }
 

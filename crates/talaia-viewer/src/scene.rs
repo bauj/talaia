@@ -1,19 +1,21 @@
 //! What is shown (llevant `scene.rs`, `command.rs`): the [`Scene`], changed only by
 //! [`Edit`]s, which a [`History`] undoes as whole scenes. Moving the camera or the
-//! slice is not an edit. First version: the colouring alone; hiding, cuts, looks and the
-//! rest join as new fields and edits.
+//! slice is not an edit.
 
 use talaia_render::colours::ColourBy;
+use talaia_scene::{Hiding, Rule};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
     pub colour_by: ColourBy,
+    pub hiding: Hiding,
 }
 
 impl Default for Scene {
     fn default() -> Scene {
         Scene {
             colour_by: ColourBy::Volume,
+            hiding: Hiding::default(),
         }
     }
 }
@@ -22,18 +24,50 @@ impl Default for Scene {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
     Colour(ColourBy),
+    HideAir(bool),
+    ToggleMaterial(String),
+    HideRule(Rule),
+    RemoveHideRule(usize),
+    Isolate(Option<Rule>),
+    Level(Option<u32>),
+    ShowAll,
 }
 
 impl Edit {
     pub fn name(&self) -> String {
         match self {
             Edit::Colour(by) => format!("colour by {}", by.name()),
+            Edit::HideAir(true) => "hide air/gas".into(),
+            Edit::HideAir(false) => "show air/gas".into(),
+            Edit::ToggleMaterial(m) => format!("toggle material {m}"),
+            Edit::HideRule(r) => format!("hide {r}"),
+            Edit::RemoveHideRule(_) => "remove hide rule".into(),
+            Edit::Isolate(Some(r)) => format!("isolate {r}"),
+            Edit::Isolate(None) => "stop isolating".into(),
+            Edit::Level(Some(n)) => format!("level {n}"),
+            Edit::Level(None) => "all levels".into(),
+            Edit::ShowAll => "show all".into(),
         }
     }
 
     fn apply(&self, s: &mut Scene) {
         match self {
             Edit::Colour(by) => s.colour_by = *by,
+            Edit::HideAir(b) => s.hiding.hide_air = *b,
+            Edit::ToggleMaterial(m) => s.hiding.toggle_material(m),
+            Edit::HideRule(r) => {
+                if !s.hiding.hide.contains(r) {
+                    s.hiding.hide.push(r.clone());
+                }
+            }
+            Edit::RemoveHideRule(i) => {
+                if *i < s.hiding.hide.len() {
+                    s.hiding.hide.remove(*i);
+                }
+            }
+            Edit::Isolate(r) => s.hiding.isolate = r.clone(),
+            Edit::Level(l) => s.hiding.level = *l,
+            Edit::ShowAll => s.hiding.show_all(),
         }
     }
 }

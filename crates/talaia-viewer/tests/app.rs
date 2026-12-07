@@ -11,6 +11,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use talaia::{Cutaway, Status};
 use talaia_render::colours::ColourBy;
+use talaia_scene::Rule;
 use talaia_viewer::pick::pick_pixel;
 use talaia_viewer::scene::Edit;
 use talaia_viewer::{BackendChoice, DevOptions, ViewerApp, wgpu_options};
@@ -144,7 +145,7 @@ fn open_orbit_pick_inspector_undo_and_backend_switch() {
         let (i, j, expected) = (0..cam.height)
             .step_by(4)
             .flat_map(|j| (0..cam.width).step_by(4).map(move |i| (i, j)))
-            .find_map(|(i, j)| pick_pixel(&doc.g, &cam, i, j).map(|p| (i, j, p)))
+            .find_map(|(i, j)| pick_pixel(&doc.g, &cam, &doc.compiled_hiding, i, j).map(|p| (i, j, p)))
             .expect("a visible solid pixel in 3D");
         (
             rect_3d.min + egui::vec2(i as f32 + 0.5, j as f32 + 0.5),
@@ -225,4 +226,74 @@ fn open_orbit_pick_inspector_undo_and_backend_switch() {
         h.state().document().unwrap().colour_by(),
         ColourBy::Material
     );
+
+    // 7. Selection rule, Hide (H), Undo/Redo, Isolate (Shift+H), Show all (Alt+H),
+    //    Materials toggle, Level, and Esc clearing selection.
+    let target_vol = {
+        let doc = h.state().document().unwrap();
+        doc.g
+            .volumes
+            .iter()
+            .enumerate()
+            .find(|&(i, _)| i as u32 != doc.g.world)
+            .map(|(_, v)| v.name.clone())
+            .expect("a non-world volume")
+    };
+    let rule = Rule::Volumes(vec![target_vol]);
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .select_rule(rule.clone())
+        .expect("select rule");
+    h.step();
+    assert!(
+        h.state()
+            .document()
+            .unwrap()
+            .selection
+            .as_ref()
+            .is_some_and(|s| !s.volume_list.is_empty())
+    );
+
+    // H hides the selected rule (with contents), Ctrl+Z undoes, Ctrl+Shift+Z redoes.
+    shortcut(&mut h, egui::Key::H, egui::Modifiers::NONE);
+    assert_eq!(h.state().document().unwrap().scene.hiding.hide.len(), 1);
+    shortcut(&mut h, egui::Key::Z, ctrl);
+    assert!(h.state().document().unwrap().scene.hiding.hide.is_empty());
+    shortcut(&mut h, egui::Key::Z, ctrl | egui::Modifiers::SHIFT);
+    assert_eq!(h.state().document().unwrap().scene.hiding.hide.len(), 1);
+
+    // Shift+H isolates the selected rule.
+    shortcut(&mut h, egui::Key::H, egui::Modifiers::SHIFT);
+    assert_eq!(
+        h.state().document().unwrap().scene.hiding.isolate.as_ref(),
+        Some(&rule)
+    );
+
+    // Alt+H shows all (clears hide & isolate).
+    shortcut(&mut h, egui::Key::H, egui::Modifiers::ALT);
+    assert!(!h.state().document().unwrap().scene.hiding.hides_more_than_air());
+
+    // Material toggle and Level change sync into compiled_hiding and undo cleanly.
+    let mat_name = h.state().document().unwrap().g.materials[0].name.clone();
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .apply(Edit::ToggleMaterial(mat_name.clone()));
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .apply(Edit::Level(Some(0)));
+    h.step();
+    {
+        let doc = h.state().document().unwrap();
+        assert!(doc.scene.hiding.is_material_hidden(&mat_name));
+        assert_eq!(doc.compiled_hiding.level, Some(0));
+    }
+    shortcut(&mut h, egui::Key::Z, ctrl);
+    assert_eq!(h.state().document().unwrap().compiled_hiding.level, None);
+
+    // Esc clears rule selection too.
+    shortcut(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.state().document().unwrap().selection.is_none());
 }

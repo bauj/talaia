@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use talaia::{Axis, Cutaway, Geometry, Status, Visibility};
+use talaia::{Axis, Cutaway, Depth, Geometry, Status, Visibility};
 use talaia_render::colours::{ColourBy, Outlines, Paint, slice_rgb};
 use talaia_render::looks::Looks;
 use talaia_render::render::render_rgb;
-use talaia_scene::Store;
+use talaia_scene::{CompiledHiding, Hiding, Rule, Store};
 use talaia_viewer::camera::Orbit;
 use talaia_viewer::pick::{pick_pixel, pick_point};
 use talaia_viewer::slice::{self, SliceLook, SliceShot, SliceState};
@@ -59,6 +59,7 @@ fn cpu_3d_image_matches_cli_render() {
         generation: 1,
         camera: cam.clone(),
         preview: false,
+        hiding: Arc::new(CompiledHiding::solid(&g)),
     });
     let fin = wait_one(&mut backend);
     assert_eq!(fin.generation, 1);
@@ -85,10 +86,12 @@ fn cpu_3d_image_matches_cli_render() {
             &g,
             &looks,
             &shot,
-            Look {
+            &Look {
                 by,
                 picked_volume: None,
                 hovered_volume: None,
+                selection_gen: 0,
+                selected_volumes: None,
             },
         );
         let paint = Paint::new(&g, by).with_looks(&looks);
@@ -131,6 +134,8 @@ fn slice_image_and_picks_match_engine() {
                 by,
                 picked: None,
                 hovered: None,
+                selection_gen: 0,
+                selection: None,
             },
         );
         let paint = Paint::new(&g, by).with_looks(&looks);
@@ -156,7 +161,7 @@ fn slice_image_and_picks_match_engine() {
             let from_shot = shot.label_at(p).expect("in slice");
             let located = g.locate_point(p);
             assert_eq!(*from_shot, located, "slice label differs at ({i},{j})");
-            let pick = pick_point(&g, p);
+            let pick = pick_point(&g, p, Depth::All);
             assert_eq!(pick.label, located);
             if pick.label.status == Status::Inside {
                 hits += 1;
@@ -183,12 +188,13 @@ fn pick_3d_matches_first_hits_and_box() {
     let vis = Visibility::solid(&g);
     let full = g.render(&cam, &vis).expect("full render");
 
+    let hiding = CompiledHiding::solid(&g);
     let mut picked = 0usize;
     for j in (5..cam.height).step_by(10) {
         for i in (5..cam.width).step_by(10) {
             let k = j * cam.width + i;
             let expected_id = full.ids[k];
-            let p = pick_pixel(&g, &cam, i, j);
+            let p = pick_pixel(&g, &cam, &hiding, i, j);
             if expected_id == talaia::hit::NO_HIT {
                 assert!(p.is_none(), "unexpected pick at background pixel ({i},{j})");
             } else {
@@ -216,6 +222,7 @@ fn stale_batches_are_dropped_and_cancelled() {
     let (g, _) = load("talaia-root/tests/data/rootgeom.talaia.json");
     let region = talaia_scene::contents_box(&g).expect("region");
     let orbit = Orbit::fit(&region, 1.0);
+    let hiding = Arc::new(CompiledHiding::solid(&g));
     let mut backend = CpuBackend::new(g, None);
 
     // Generation 1 starts immediately; 2 and 3 queue behind it, with 3 replacing 2.
@@ -223,17 +230,20 @@ fn stale_batches_are_dropped_and_cancelled() {
         generation: 1,
         camera: orbit.camera(64, 64, Cutaway::none()),
         preview: true,
+        hiding: hiding.clone(),
     });
     backend.start(Batch {
         generation: 2,
         camera: orbit.camera(64, 64, Cutaway::none()),
         preview: false,
+        hiding: hiding.clone(),
     });
     backend.cancel_full_before(3);
     backend.start(Batch {
         generation: 3,
         camera: orbit.camera(32, 32, Cutaway::none()),
         preview: true,
+        hiding,
     });
 
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -279,6 +289,7 @@ fn gpu_backend_matches_talaia_gpu_when_adapter_present() {
         generation: 1,
         camera: cam.clone(),
         preview: false,
+        hiding: Arc::new(CompiledHiding::solid(&g)),
     });
     let fin = wait_one(&mut backend);
 
@@ -293,4 +304,68 @@ fn gpu_backend_matches_talaia_gpu_when_adapter_present() {
     );
     assert_eq!(fin.hits.ids, direct.ids);
     assert_eq!(fin.hits.labels, direct.labels);
+}
+
+#[test]
+fn hide_isolate_and_level_match_engine_and_pick_through() {
+    let (g, _) = load("talaia-root/tests/data/rootgeom.talaia.json");
+    let region = talaia_scene::contents_box(&g).expect("region");
+    let orbit = Orbit::fit(&region, 120.0 / 90.0);
+    let cam = orbit.camera(120, 90, Cutaway::none());
+
+    // Find a visible pixel and its volume.
+    let solid = CompiledHiding::solid(&g);
+    let (hi, hj, first_pick) = (0..cam.height)
+        .step_by(3)
+        .flat_map(|j| (0..cam.width).step_by(3).map(move |i| (i, j)))
+        .find_map(|(i, j)| pick_pixel(&g, &cam, &solid, i, j).map(|p| (i, j, p)))
+        .expect("a visible pixel");
+    let v = first_pick.volume(&g).expect("volume");
+    let vname = g.volumes[v as usize].name.clone();
+
+    // Hiding that volume (and contents) lets pick_pixel see through it.
+    let mut h_hide = Hiding::default();
+    h_hide
+        .hide
+        .push(Rule::Inside(Box::new(Rule::Volumes(vec![vname.clone()]))));
+    let compiled_hide = Arc::new(h_hide.compile(&g).expect("compile hide"));
+    let through = pick_pixel(&g, &cam, &compiled_hide, hi, hj);
+    assert_ne!(
+        through.as_ref().and_then(|p| p.volume(&g)),
+        Some(v),
+        "picking through hidden volume should not hit it"
+    );
+
+    // CpuBackend with hide, isolate, and level matches Geometry::render directly.
+    let h_iso = Hiding {
+        isolate: Some(Rule::Volumes(vec![vname])),
+        ..Hiding::default()
+    };
+    let compiled_iso = Arc::new(h_iso.compile(&g).expect("compile isolate"));
+
+    let h_lvl = Hiding {
+        level: Some(0),
+        ..Hiding::default()
+    };
+    let compiled_lvl = Arc::new(h_lvl.compile(&g).expect("compile level"));
+
+    let mut backend = CpuBackend::new(g.clone(), None);
+    for (gen_id, ch) in [
+        (1, compiled_hide),
+        (2, compiled_iso),
+        (3, compiled_lvl),
+    ] {
+        backend.start(Batch {
+            generation: gen_id,
+            camera: cam.clone(),
+            preview: false,
+            hiding: ch.clone(),
+        });
+        let fin = wait_one(&mut backend);
+        let expected = ch
+            .with_visibility(&g, |vis| g.render(&cam, vis))
+            .expect("engine render");
+        assert_eq!(fin.hits.ids, expected.ids);
+        assert_eq!(fin.hits.labels, expected.labels);
+    }
 }

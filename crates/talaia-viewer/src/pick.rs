@@ -3,7 +3,8 @@
 //! the full path from the world (design note 2026-11-25).
 
 use talaia::geometry::VolumeKind;
-use talaia::{Aabb, Affine, Camera, Geometry, Label, Status, Vec3, Visibility};
+use talaia::{Aabb, Affine, Camera, Depth, Geometry, Label, Status, Vec3};
+use talaia_scene::CompiledHiding;
 
 /// What is at a place, exactly.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,20 +36,30 @@ impl Picked {
 
 /// The first visible hit through pixel `(i, j)` of `camera`, with what the 3D view
 /// shows: `None` over the background.
-pub fn pick_pixel(g: &Geometry, camera: &Camera, i: usize, j: usize) -> Option<Picked> {
+pub fn pick_pixel(
+    g: &Geometry,
+    camera: &Camera,
+    hiding: &CompiledHiding,
+    i: usize,
+    j: usize,
+) -> Option<Picked> {
     if i >= camera.width || j >= camera.height {
         return None;
     }
-    let vis = Visibility::solid(g);
-    let hits = g.pixel_hits(camera, &[(i, j)], &vis).ok()?;
+    let hits = hiding.with_visibility(g, |vis| g.pixel_hits(camera, &[(i, j)], vis)).ok()?;
     let label = hits.label(0)?.clone();
     let point = camera.point(i, j, hits.t[0]);
     Some(Picked::new(g, label, point))
 }
 
-/// What is at `p` (a point of the slice).
-pub fn pick_point(g: &Geometry, p: Vec3) -> Picked {
-    Picked::new(g, g.locate_point(p), p)
+/// What is at `p` (a point of the slice) down to `depth`.
+pub fn pick_point(g: &Geometry, p: Vec3, depth: Depth) -> Picked {
+    let l = g.locate_point(p);
+    let label = match depth {
+        Depth::All => l,
+        Depth::Level(n) => l.at_level(g, n),
+    };
+    Picked::new(g, label, p)
 }
 
 /// World → local of the instance at `path`.
@@ -100,7 +111,7 @@ mod tests {
         for seed in 0..30 {
             let g = testkit::scene(seed);
             for p in testkit::points(&g, seed, 200) {
-                let pk = pick_point(&g, p);
+                let pk = pick_point(&g, p, Depth::All);
                 if pk.label.status != Status::Inside {
                     continue;
                 }

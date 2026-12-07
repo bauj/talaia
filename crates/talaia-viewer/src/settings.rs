@@ -19,6 +19,10 @@ pub struct Settings {
     pub theme: Option<String>,
     /// Width of the right-hand inspector panel in logical points.
     pub inspector_width: Option<f32>,
+    /// Width of the left-hand sidebar panel in logical points.
+    pub sidebar_width: Option<f32>,
+    /// Whether the left-hand sidebar is shown (`true` by default).
+    pub sidebar_open: Option<bool>,
 }
 
 impl Settings {

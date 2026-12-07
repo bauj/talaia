@@ -6,9 +6,10 @@
 
 use std::sync::Arc;
 
-use talaia::{Aabb, Axis, Geometry, Label, Slice, Status, Vec3};
+use talaia::{Aabb, Axis, Depth, Geometry, Label, Slice, Status, Vec3};
 use talaia_render::colours::{ColourBy, Outlines, Paint, slice_rgb};
 use talaia_render::looks::Looks;
+use talaia_scene::rule::Matcher;
 
 use crate::tasks::Latest;
 use crate::view3d::{BACKGROUND, PICKED};
@@ -103,11 +104,23 @@ impl SliceShot {
 }
 
 /// What the slice image shows besides the labels.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct SliceLook {
     pub by: ColourBy,
     pub picked: Option<Label>,
     pub hovered: Option<Label>,
+    /// Monotonic generation of `selection` (0 when none), for O(1) equality.
+    pub selection_gen: u64,
+    pub selection: Option<Arc<Matcher>>,
+}
+
+impl PartialEq for SliceLook {
+    fn eq(&self, other: &Self) -> bool {
+        self.by == other.by
+            && self.picked == other.picked
+            && self.hovered == other.hovered
+            && self.selection_gen == other.selection_gen
+    }
 }
 
 /// What a frame of the slice reports.
@@ -117,16 +130,19 @@ pub struct SliceEvents {
     pub hovered: Option<Vec3>,
     /// A left click there.
     pub clicked: Option<Vec3>,
+    /// A right click there (for the context menu).
+    pub right_clicked: Option<Vec3>,
 }
 
 pub struct SliceView {
     g: Arc<Geometry>,
     looks: Arc<Looks>,
     pub state: SliceState,
+    depth: Depth,
     region: Aabb,
     tracer: Latest<SliceShot>,
     composer: Latest<(usize, SliceLook, egui::ColorImage)>,
-    asked: Option<(SliceState, usize, usize)>,
+    asked: Option<(SliceState, Depth, usize, usize)>,
     full_sent: bool,
     shot: Option<Arc<SliceShot>>,
     /// Shots landed, to tell which one an image was composed from.
@@ -145,6 +161,7 @@ impl SliceView {
         SliceView {
             looks,
             state: SliceState::fit(&region, Axis::Z, 1.0),
+            depth: Depth::All,
             g,
             region,
             tracer: Latest::new("slice", Some(ctx.clone())),
@@ -179,6 +196,24 @@ impl SliceView {
         self.fit(aspect);
     }
 
+    pub fn set_depth(&mut self, depth: Depth) {
+        if self.depth != depth {
+            self.depth = depth;
+            self.asked = None;
+        }
+    }
+
+    /// Centre the slice on `b` (keeping the current axis).
+    pub fn frame_box(&mut self, b: &Aabb, aspect: f64) {
+        let (a, c_ax) = plane_axes(self.state.axis);
+        let c = b.center();
+        let (wa, wb) = (b.hi[a] - b.lo[a], b.hi[c_ax] - b.lo[c_ax]);
+        self.state.at = c[self.state.axis.index()];
+        self.state.centre = [c[a], c[c_ax]];
+        self.state.width = 1.15 * wa.max(wb * aspect).max(1e-3);
+        self.fitted = true;
+    }
+
     /// The range the plane's position can take: the region along its axis.
     pub fn at_range(&self) -> (f64, f64) {
         let k = self.state.axis.index();
@@ -195,7 +230,7 @@ impl SliceView {
 
     /// Lay the slice out over the rest of `ui`, handle panning, zooming and stepping the
     /// plane, and draw it.
-    pub fn ui(&mut self, ui: &mut egui::Ui, look: SliceLook) -> SliceEvents {
+    pub fn ui(&mut self, ui: &mut egui::Ui, look: SliceLook) -> (SliceEvents, egui::Response) {
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         response.widget_info(|| {
@@ -255,6 +290,9 @@ impl SliceView {
             if response.clicked_by(egui::PointerButton::Primary) {
                 events.clicked = Some(p);
             }
+            if response.clicked_by(egui::PointerButton::Secondary) {
+                events.right_clicked = Some(p);
+            }
         }
         let ppp = ui.ctx().pixels_per_point();
         let (nx, ny) = (
@@ -265,18 +303,19 @@ impl SliceView {
         self.land();
         self.compose(&look);
         self.draw(ui.painter_at(rect), rect);
-        events
+        (events, response)
     }
 
     fn ask(&mut self, nx: usize, ny: usize) {
-        let want = (self.state, nx, ny);
+        let want = (self.state, self.depth, nx, ny);
         let send = |this: &mut SliceView, nx: usize, ny: usize| {
             let g = this.g.clone();
             let state = this.state;
+            let depth = this.depth;
             this.tracer.send(move || {
                 let t = std::time::Instant::now();
                 let slice = state.slice(nx, ny);
-                let (labels, ids) = match g.slice(&slice) {
+                let (labels, ids) = match g.slice_to(&slice, depth) {
                     Ok(tr) => {
                         let ids = slice.pixels(&tr);
                         (tr.labels, ids)
@@ -399,14 +438,38 @@ pub fn compose(g: &Geometry, looks: &Looks, shot: &SliceShot, look: &SliceLook) 
         shot.labels.iter().position(|x| x == l).map(|k| k as u32)
     };
     let (picked, hovered) = (id_of(&look.picked), id_of(&look.hovered));
-    if picked.is_some() || hovered.is_some() {
+    let selected_ids: Option<Vec<bool>> = look.selection.as_ref().map(|m| {
+        shot.labels
+            .iter()
+            .map(|l| l.status == Status::Inside && m.selects_path(g, &l.path))
+            .collect()
+    });
+    let has_sel = picked.is_some()
+        || selected_ids
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|&b| b));
+    if has_sel || hovered.is_some() {
         let (w, h) = (s.nx, s.ny);
         let ids = &shot.ids;
+        let is_sel = |id: u32| -> bool {
+            picked == Some(id)
+                || selected_ids
+                    .as_ref()
+                    .is_some_and(|v| v.get(id as usize).copied().unwrap_or(false))
+        };
         let base = rgb.clone();
         for j in 0..h {
             for i in 0..w {
                 let k = j * w + i;
-                let edge_of = |v: Option<u32>| {
+                let edge_sel = || {
+                    let here = is_sel(ids[k]);
+                    let differs = |q: usize| is_sel(ids[q]) != here;
+                    (i + 1 < w && differs(k + 1))
+                        || (i > 0 && differs(k - 1))
+                        || (j + 1 < h && differs(k + w))
+                        || (j > 0 && differs(k - w))
+                };
+                let edge_hov = |v: Option<u32>| {
                     let Some(v) = v else { return false };
                     let here = ids[k] == v;
                     let differs = |q: usize| (ids[q] == v) != here;
@@ -416,14 +479,14 @@ pub fn compose(g: &Geometry, looks: &Looks, shot: &SliceShot, look: &SliceLook) 
                         || (j > 0 && differs(k - w))
                 };
                 let px = &mut rgb[3 * k..3 * k + 3];
-                if picked == Some(ids[k]) {
+                if has_sel && is_sel(ids[k]) {
                     for c in 0..3 {
                         px[c] = ((u16::from(base[3 * k + c]) + u16::from(PICKED[c])) / 2) as u8;
                     }
                 }
-                if edge_of(picked) {
+                if has_sel && edge_sel() {
                     px.copy_from_slice(&PICKED);
-                } else if hovered != picked && edge_of(hovered) {
+                } else if hovered.is_some() && !is_sel(ids[k]) && edge_hov(hovered) {
                     px.copy_from_slice(&[255, 255, 255]);
                 }
             }

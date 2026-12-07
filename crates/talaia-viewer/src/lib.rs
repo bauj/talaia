@@ -13,6 +13,7 @@ pub mod navigation;
 pub mod pick;
 pub mod scene;
 pub mod settings;
+pub mod sidebar;
 pub mod slice;
 pub mod tasks;
 pub mod view3d;
