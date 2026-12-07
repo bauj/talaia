@@ -1291,6 +1291,11 @@ Taken from llevant's viewer, adapted to volumes and placements:
 - **Rules kept from llevant:**
   - the UI thread does no model-sized work (decision 0008);
   - tracing aims for low latency, and stale work is given up (decision 0013).
+- **First version built (2026-12-07, `crates/talaia-viewer`, `talaia view` behind CLI feature `viewer`):**
+  - opens `.gdml`, `.talaia.json`, and `.root` (exported on demand by `talaia_scene::root_export` via isolated `python3 -s -P`, cached under `exports/`), from the CLI, start screen, File → Open / Open recent, or drag-and-drop;
+  - 3D view (`--backend auto|gpu|cpu`, starts on CPU while the GPU shader compiles) with fixed preview scale (0.5 GPU / 0.25 CPU), GPU preview work cap (`PREVIEW_WORK = 2048` with nearest-neighbour give-up fill), full-resolution centre-out 8×8 block landing (`CameraJob`) with immediate abort on newer cameras, flat + realistic colouring, CAD navigation + gizmo;
+  - exact 2D slice side by side (x/y/z, pan/zoom, progressive half-res while moving), exact CPU picking in both views (instance box overlay + volume tint in 3D, exact instance outline in slice), inspector with clickable ancestor path, undo/redo history, settings file (`~/.config/talaia/viewer.json`, `TALAIA_VIEWER_SETTINGS`), `--screenshot` and `--orbit` timing hooks.
+  - Preview scheduler (`budget.rs`) and reprojection (`reproject.rs`) deferred: ATLAS `--orbit` already gives 36.3 previews/s on the RX 580 and 50.6/s on 12 CPU threads with UI p95 ≤ 1.5 ms (section 12).
 
 ### 8.2 What can be edited
 
@@ -2212,6 +2217,17 @@ part comes first, the GPU port after it on top of the same answers.
   - **Found on the way:** the isolated view took 0.81 s while locate descended into
     hidden subtrees (rays walked ~200 pieces of the endcap calorimeter); it stops now at
     an entry with nothing drawn (section 9).
+- **Milestone 6 (viewer, first version; 2026-12-07):** `talaia-viewer --orbit 4` in release
+  (1500×860 window, 3D pane ~half width, RX 580 vs 12 CPU threads):
+
+  | Geometry | Backend | Frame p50 / p95 | UI p95 | Previews/s | Still-to-full |
+  |---|---|---|---|---|---|
+  | `rootgeom.talaia.json` | GPU (0.5×) | 16.7 / 17.0 ms | 0.39 ms | 57.8 / s | 308.6 ms |
+  | `rootgeom.talaia.json` | CPU (12 thr, 0.25×) | 16.7 / 17.0 ms | 0.36 ms | 55.5 / s | 298.7 ms |
+  | `geomAtlas.root` export | GPU (0.5×) | 17.2 / 33.7 ms | 1.01 ms | 36.3 / s | 367.9 ms |
+  | `geomAtlas.root` export | CPU (12 thr, 0.25×) | 16.7 / 20.8 ms | 1.51 ms | 50.6 / s | 234.2 ms |
+
+  Both backends stay interactive without a preview scheduler or reprojection.
 
 1. **Core maths:** workspace skeleton; port `vec3`, `transform` (extended), `surface`,
    `expr`, `bvh` with their tests.
