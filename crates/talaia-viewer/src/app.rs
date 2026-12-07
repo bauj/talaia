@@ -513,7 +513,7 @@ impl ViewerApp {
                         doc.view3d.backend_name(),
                         if doc.gpu_pending() { " (GPU compiling…)" } else { "" }
                     );
-                    ui.label(egui::RichText::new(chip).small()).on_hover_text(format!(
+                    ui.label(chip).on_hover_text(format!(
                         "preview {:.1} ms ({} so far), full {:.1} ms ({}), composing {:.1} ms\n\
                          preview scale {} (GPU) / {} (CPU)",
                         1e3 * s.preview_s,

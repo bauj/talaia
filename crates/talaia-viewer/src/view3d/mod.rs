@@ -9,7 +9,11 @@
 pub mod backend;
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How long the camera must stay still before starting a full-resolution trace, so
+/// scrolling and brief pauses while panning stay on fast previews.
+const STILL_DELAY: Duration = Duration::from_millis(150);
 
 use talaia::hit::NO_HIT;
 use talaia::{Camera, Geometry, Hits, Vec3};
@@ -119,8 +123,10 @@ pub struct View3d {
     backend: Box<dyn TraceBackend>,
     generation: u64,
     shot_version: u64,
-    /// The full-resolution camera last asked for, and whether its full batch was sent.
+    /// The full-resolution camera last asked for, when it changed, and whether its full
+    /// batch was sent.
     asked: Option<Camera>,
+    last_move: Instant,
     full_sent: bool,
     shot: Option<Arc<Shot>>,
     look: Option<Look>,
@@ -154,6 +160,7 @@ impl View3d {
             generation: 0,
             shot_version: 0,
             asked: None,
+            last_move: Instant::now() - STILL_DELAY,
             full_sent: false,
             shot: None,
             look: None,
@@ -231,6 +238,7 @@ impl View3d {
         if self.asked.as_ref() != Some(&camera) {
             // Moving (or a first view): a preview of the whole view.
             self.generation += 1;
+            let first = self.asked.is_none();
             let s = if self.backend.is_gpu() {
                 self.preview_scale_gpu
             } else {
@@ -247,16 +255,26 @@ impl View3d {
                 hiding: self.hiding.clone(),
             });
             self.asked = Some(camera);
+            self.last_move = if first {
+                Instant::now() - STILL_DELAY
+            } else {
+                Instant::now()
+            };
             self.full_sent = false;
         } else if !self.full_sent {
-            // Still for a frame: the whole view at full resolution.
-            self.backend.start(Batch {
-                generation: self.generation,
-                camera,
-                preview: false,
-                hiding: self.hiding.clone(),
-            });
-            self.full_sent = true;
+            let elapsed = self.last_move.elapsed();
+            if elapsed >= STILL_DELAY {
+                // Still long enough: the whole view at full resolution.
+                self.backend.start(Batch {
+                    generation: self.generation,
+                    camera,
+                    preview: false,
+                    hiding: self.hiding.clone(),
+                });
+                self.full_sent = true;
+            } else if let Some(ctx) = &self.repaint {
+                ctx.request_repaint_after(STILL_DELAY - elapsed);
+            }
         }
     }
 

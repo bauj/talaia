@@ -220,8 +220,15 @@ impl Document {
 
     pub fn apply(&mut self, e: Edit) {
         let old_hiding = self.scene.hiding.clone();
+        let isolate_target = match &e {
+            Edit::Isolate(Some(r)) => Some(r.clone()),
+            _ => None,
+        };
         if self.history.apply(&mut self.scene, e) && self.scene.hiding != old_hiding {
             self.sync_hiding();
+            if let Some(r) = isolate_target {
+                self.frame_rule(&r);
+            }
         }
     }
 
@@ -338,6 +345,21 @@ impl Document {
         Some(Rule::Volumes(vec![self.g.volumes[v as usize].name.clone()]))
     }
 
+    /// Frame all instances matching `rule` in 3D and slice (off the UI thread).
+    pub fn frame_rule(&mut self, rule: &Rule) {
+        let Ok(matcher) = rule.compile(&self.g) else {
+            return;
+        };
+        let g = self.g.clone();
+        self.framer.send(move || {
+            let mut b = Aabb::EMPTY;
+            talaia_scene::for_each_placed(&g, &matcher, |_, _, _, placed| {
+                b = b.union(&placed.global);
+            });
+            (!b.is_empty() && b.is_finite()).then_some(b)
+        });
+    }
+
     /// Frame the current selection or pick (or the whole region if nothing is selected).
     pub fn frame_target(&mut self) {
         if let Some(sel) = &self.selection {
@@ -350,6 +372,12 @@ impl Document {
                 });
                 (!b.is_empty() && b.is_finite()).then_some(b)
             });
+            return;
+        }
+        if let Some(iso) = self.scene.hiding.isolate.clone()
+            && self.picked.is_none()
+        {
+            self.frame_rule(&iso);
             return;
         }
         if let Some(pk) = &self.picked

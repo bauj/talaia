@@ -90,11 +90,23 @@ impl Hiding {
         if let Some(w) = drawn.get_mut(g.world as usize) {
             *w = false;
         }
-        let hide: Vec<Matcher> = self
-            .hide
-            .iter()
-            .map(|r| r.compile(g))
-            .collect::<Result<_, _>>()?;
+        // Merge `in A`, `in B`, … into one `in (A | B | …)` rule so hiding multiple
+        // subtrees uses a single state bit per level and stays on the GPU.
+        let mut inside_inners: Vec<Rule> = Vec::new();
+        let mut plain_hides: Vec<Rule> = Vec::new();
+        for r in &self.hide {
+            match r {
+                Rule::Inside(inner) => inside_inners.push((**inner).clone()),
+                other => plain_hides.push(other.clone()),
+            }
+        }
+        let mut hide = Vec::new();
+        if let Some(combined) = plain_hides.into_iter().reduce(Rule::or) {
+            hide.push(combined.compile(g)?);
+        }
+        if let Some(combined) = inside_inners.into_iter().reduce(Rule::or) {
+            hide.push(Rule::Inside(Box::new(combined)).compile(g)?);
+        }
         let isolate = match &self.isolate {
             Some(r) => Some(Rule::Inside(Box::new(r.clone())).compile(g)?),
             None => None,
@@ -288,14 +300,18 @@ mod tests {
         let g = sample_geometry();
         let mut h = Hiding::default();
         h.hide.push("in lv Outer".parse().unwrap());
+        h.hide.push("in lv GasBox".parse().unwrap());
         let c = h.compile(&g).unwrap();
+        assert_eq!(c.hide.len(), 1, "multiple `in` hide rules merge into one");
         let p_outer = g.first_placement(g.world);
         let outer_vol = g.placements[p_outer as usize].volume;
         let p_inner = g.first_placement(outer_vol);
+        let p_gas = p_outer + 1;
         c.with_visibility(&g, |vis| {
             let f = vis.instances.expect("filter");
             assert!(!f(&[p_outer]));
             assert!(!f(&[p_outer, p_inner]));
+            assert!(!f(&[p_gas]));
         });
 
         let h2 = Hiding {
