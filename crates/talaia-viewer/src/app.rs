@@ -12,6 +12,7 @@ use talaia_render::colours::ColourBy;
 use crate::document::{BackendChoice, Document, Where};
 use crate::loading::{self, Loading};
 use crate::scene::Edit;
+use crate::settings::Settings;
 use crate::slice::{axis_name, plane_axes};
 use crate::view3d::{PICKED, project};
 use crate::{gizmo, inspector, navigation};
@@ -37,6 +38,7 @@ pub struct ViewerApp {
     /// The last status message and when it came.
     message: Option<(String, Instant)>,
     log: Vec<String>,
+    settings: Settings,
     screenshot_asked: bool,
     maximised: Option<Where>,
 }
@@ -74,6 +76,8 @@ impl ViewerApp {
         dev: DevOptions,
     ) -> ViewerApp {
         let adapter = cc.wgpu_render_state.as_ref().map(|rs| rs.adapter.clone());
+        let settings = Settings::load();
+        cc.egui_ctx.set_theme(settings.theme());
         let mut app = ViewerApp {
             screen: Screen::Start { error: None },
             choice,
@@ -81,6 +85,7 @@ impl ViewerApp {
             dev,
             message: None,
             log: Vec::new(),
+            settings,
             screenshot_asked: false,
             maximised: None,
         };
@@ -127,9 +132,20 @@ impl eframe::App for ViewerApp {
         match &mut self.screen {
             Screen::Start { error } => {
                 let error = error.clone();
-                start_screen(ui, error.as_deref(), &mut || {});
-                if ui.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.command) {
+                let recent = self.settings.recent.clone();
+                let mut picked_file = None;
+                let mut want_open = false;
+                start_screen(
+                    ui,
+                    error.as_deref(),
+                    &recent,
+                    &mut want_open,
+                    &mut picked_file,
+                );
+                if want_open || ui.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.command) {
                     self.open_dialog(&ctx);
+                } else if let Some(p) = picked_file {
+                    self.open(p, &ctx);
                 }
             }
             Screen::Loading { path, task } => {
@@ -153,6 +169,10 @@ impl eframe::App for ViewerApp {
             Screen::Ready(_) => self.document_ui(ui, &ctx),
         }
         self.dev_hooks(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.settings.save();
     }
 }
 
@@ -181,6 +201,8 @@ impl ViewerApp {
                             })
                     );
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                    self.settings.opened(&o.path);
+                    self.settings.save();
                     let doc = Document::new(
                         o.path,
                         o.geometry,
@@ -209,6 +231,8 @@ impl ViewerApp {
 
     fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut open = false;
+        let mut open_path: Option<PathBuf> = None;
+        let mut new_theme: Option<egui::ThemePreference> = None;
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
@@ -216,6 +240,26 @@ impl ViewerApp {
                         open = true;
                         ui.close();
                     }
+                    if !self.settings.recent.is_empty() {
+                        ui.menu_button("Open recent", |ui| {
+                            for p in &self.settings.recent {
+                                let label = p
+                                    .file_name()
+                                    .map_or_else(|| p.display().to_string(), |n| {
+                                        n.to_string_lossy().into()
+                                    });
+                                if ui
+                                    .button(label)
+                                    .on_hover_text(p.display().to_string())
+                                    .clicked()
+                                {
+                                    open_path = Some(p.clone());
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    ui.separator();
                     if ui.button("Quit").clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -238,9 +282,29 @@ impl ViewerApp {
                         }
                     });
                 }
+                ui.menu_button("View", |ui| {
+                    let cur = self.settings.theme();
+                    for (t, name) in [
+                        (egui::ThemePreference::Dark, "Dark"),
+                        (egui::ThemePreference::Light, "Light"),
+                        (egui::ThemePreference::System, "System"),
+                    ] {
+                        if ui.selectable_label(cur == t, name).clicked() {
+                            new_theme = Some(t);
+                            ui.close();
+                        }
+                    }
+                });
             });
         });
-        if open || ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.command) {
+        if let Some(t) = new_theme {
+            self.settings.set_theme(t);
+            self.settings.save();
+            ctx.set_theme(t);
+        }
+        if let Some(p) = open_path {
+            self.open(p, ctx);
+        } else if open || ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.command) {
             self.open_dialog(ctx);
         }
     }
@@ -345,9 +409,9 @@ impl ViewerApp {
             });
         });
         // Inspector.
-        egui::Panel::right("inspector")
+        let inspector_resp = egui::Panel::right("inspector")
             .resizable(true)
-            .default_size(320.0)
+            .default_size(self.settings.inspector_width.unwrap_or(320.0))
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 if let Some(inspector::Asked::Ancestor(n)) =
@@ -356,6 +420,7 @@ impl ViewerApp {
                     doc.pick_ancestor(n);
                 }
             });
+        self.settings.inspector_width = Some(inspector_resp.response.rect.width());
         // The views.
         let maximised = &mut self.maximised;
         egui::CentralPanel::default_margins().show(ui, |ui| {
@@ -423,15 +488,42 @@ impl ViewerApp {
     }
 }
 
-fn start_screen(ui: &mut egui::Ui, error: Option<&str>, _open: &mut dyn FnMut()) {
+fn start_screen(
+    ui: &mut egui::Ui,
+    error: Option<&str>,
+    recent: &[PathBuf],
+    want_open: &mut bool,
+    picked: &mut Option<PathBuf>,
+) {
     egui::CentralPanel::default_margins().show(ui, |ui| {
         ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.3);
+            ui.add_space(ui.available_height() * 0.25);
             ui.heading("talaia");
-            ui.label("Open a geometry: File → Open… (Ctrl+O), or drop a .gdml, .talaia.json or .root file on the window.");
+            ui.add_space(8.0);
+            if ui.button("Open…").clicked() {
+                *want_open = true;
+            }
+            ui.add_space(4.0);
+            ui.weak("Or drop a .gdml, .talaia.json or .root file on the window (Ctrl+O).");
             if let Some(e) = error {
                 ui.add_space(12.0);
                 ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            if !recent.is_empty() {
+                ui.add_space(16.0);
+                ui.strong("Recent");
+                for p in recent {
+                    let label = p
+                        .file_name()
+                        .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into());
+                    if ui
+                        .link(label)
+                        .on_hover_text(p.display().to_string())
+                        .clicked()
+                    {
+                        *picked = Some(p.clone());
+                    }
+                }
             }
         });
     });

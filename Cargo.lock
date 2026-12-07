@@ -2628,6 +2628,7 @@ dependencies = [
  "talaia-render",
  "talaia-root",
  "talaia-scene",
+ "talaia-viewer",
  "wgpu",
 ]
 
@@ -2707,6 +2708,8 @@ dependencies = [
  "log",
  "rayon",
  "rfd",
+ "serde",
+ "serde_json",
  "talaia",
  "talaia-gpu",
  "talaia-render",
