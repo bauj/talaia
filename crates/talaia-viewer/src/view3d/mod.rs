@@ -46,6 +46,23 @@ pub struct Shot {
     volumes: Vec<u32>,
 }
 
+impl Shot {
+    pub fn new(g: &Geometry, generation: u64, camera: Camera, preview: bool, hits: Hits) -> Shot {
+        let volumes = hits
+            .labels
+            .iter()
+            .map(|l| l.volume(g).unwrap_or(u32::MAX))
+            .collect();
+        Shot {
+            generation,
+            camera,
+            preview,
+            hits,
+            volumes,
+        }
+    }
+}
+
 /// Timings of the last batches, for the backend chip.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
@@ -212,20 +229,13 @@ impl View3d {
                         f.camera.height,
                         1e3 * f.seconds
                     );
-                    let g = &self.g;
-                    let volumes = f
-                        .hits
-                        .labels
-                        .iter()
-                        .map(|l| l.volume(g).unwrap_or(u32::MAX))
-                        .collect();
-                    self.shot = Some(Arc::new(Shot {
-                        generation: f.generation,
-                        camera: f.camera,
-                        preview: f.preview,
-                        hits: f.hits,
-                        volumes,
-                    }));
+                    self.shot = Some(Arc::new(Shot::new(
+                        &self.g,
+                        f.generation,
+                        f.camera,
+                        f.preview,
+                        f.hits,
+                    )));
                 }
                 Landed::Failed(why) => {
                     self.notices
