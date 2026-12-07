@@ -60,6 +60,7 @@ pub struct ViewerApp {
     screen: Screen,
     choice: BackendChoice,
     adapter: Option<wgpu::Adapter>,
+    render_state: Option<egui_wgpu::RenderState>,
     dev: DevOptions,
     /// The last status message and when it came.
     message: Option<(String, Instant)>,
@@ -103,13 +104,15 @@ impl ViewerApp {
         choice: BackendChoice,
         dev: DevOptions,
     ) -> ViewerApp {
-        let adapter = cc.wgpu_render_state.as_ref().map(|rs| rs.adapter.clone());
+        let render_state = cc.wgpu_render_state.clone();
+        let adapter = render_state.as_ref().map(|rs| rs.adapter.clone());
         let settings = Settings::load();
         cc.egui_ctx.set_theme(settings.theme());
         let mut app = ViewerApp {
             screen: Screen::Start { error: None },
             choice,
             adapter,
+            render_state,
             dev,
             message: None,
             log: Vec::new(),
@@ -267,6 +270,7 @@ impl ViewerApp {
                         ctx,
                         self.choice,
                         self.adapter.clone(),
+                        self.render_state.clone(),
                     );
                     self.screen = Screen::Ready(Box::new(doc));
                 }
@@ -860,6 +864,10 @@ fn view3d_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where
         if ui.toggle_value(&mut ortho, "Ortho").changed() {
             doc.orbit.state.ortho = ortho;
         }
+        ui.menu_button("Display", |ui| {
+            ui.checkbox(&mut doc.view3d.outlines, "Outlines");
+            ui.checkbox(&mut doc.view3d.reproject, "Reproject while moving");
+        });
     });
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());

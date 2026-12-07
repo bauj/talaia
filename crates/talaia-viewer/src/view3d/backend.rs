@@ -15,6 +15,8 @@ use std::time::Instant;
 use talaia::{Camera, Geometry, Hits, Visibility};
 use talaia_scene::CompiledHiding;
 
+use super::passes::{pack_cpu_hits, pack_gpu_hits};
+
 /// A camera to trace: the whole view at full resolution or a reduced preview.
 #[derive(Clone, Debug)]
 pub struct Batch {
@@ -37,6 +39,9 @@ pub struct Finished {
     /// `true` when every pixel of this batch has landed.
     pub complete: bool,
     pub hits: Hits,
+    /// Packed `G_WORDS`-per-pixel G-buffer words ready for GPU upload (built off the UI
+    /// thread).
+    pub packed: Vec<u32>,
     /// Present only when `!complete`: which pixels of `hits` have landed so far.
     pub filled: Option<Vec<bool>>,
     /// Seconds the trace took so far.
@@ -89,7 +94,7 @@ impl Worker {
     fn new(
         name: &str,
         repaint: Option<egui::Context>,
-        mut trace: impl FnMut(&Batch) -> Result<Hits, String> + Send + 'static,
+        mut trace: impl FnMut(&Batch) -> Result<(Hits, Vec<u32>), String> + Send + 'static,
     ) -> Worker {
         let shared = Arc::new(Shared {
             slot: Mutex::new(Slot::default()),
@@ -116,12 +121,13 @@ impl Worker {
                     };
                     let t = Instant::now();
                     let landed = match trace(&batch) {
-                        Ok(hits) => Landed::Done(Box::new(Finished {
+                        Ok((hits, packed)) => Landed::Done(Box::new(Finished {
                             generation: batch.generation,
                             camera: batch.camera,
                             preview: batch.preview,
                             complete: true,
                             hits,
+                            packed,
                             filled: None,
                             seconds: t.elapsed().as_secs_f64(),
                         })),
@@ -186,7 +192,9 @@ pub struct CpuBackend {
 impl CpuBackend {
     pub fn new(g: Arc<Geometry>, repaint: Option<egui::Context>) -> CpuBackend {
         let worker = Worker::new("cpu-trace", repaint, move |b: &Batch| {
-            b.hiding.with_visibility(&g, |vis| g.render(&b.camera, vis))
+            let hits = b.hiding.with_visibility(&g, |vis| g.render(&b.camera, vis))?;
+            let packed = pack_cpu_hits(&g, &hits);
+            Ok((hits, packed))
         });
         CpuBackend { worker }
     }
@@ -418,11 +426,11 @@ fn run_gpu_batch(
             }
             slices = (2 * slices).min(32);
         }
-        let mut raw = match job.read_hits(gpu) {
+        let raw = match job.read_hits(gpu) {
             Ok(h) => h,
             Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
         };
-        resolve_preview_giveups(&mut raw, w, h);
+        let packed = pack_gpu_hits(gg, &raw);
         let hits = gg.to_hits(&raw);
         return send_landed(
             tx,
@@ -433,6 +441,7 @@ fn run_gpu_batch(
                 preview: true,
                 complete: true,
                 hits,
+                packed,
                 filled: None,
                 seconds: t.elapsed().as_secs_f64(),
             })),
@@ -490,6 +499,7 @@ fn run_gpu_batch(
                     }
                 }
             }
+            let packed = pack_gpu_hits(gg, &raw);
             let hits = gg.to_hits(&raw);
             let done = prog.done;
             let stop = send_landed(
@@ -501,6 +511,7 @@ fn run_gpu_batch(
                     preview: false,
                     complete: done,
                     hits,
+                    packed,
                     filled: (!done).then(|| filled.clone()),
                     seconds: t.elapsed().as_secs_f64(),
                 })),

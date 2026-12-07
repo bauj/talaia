@@ -7,6 +7,8 @@
 //! flat shading, as `talaia render`); the G-buffer and its GPU passes come later.
 
 pub mod backend;
+pub mod passes;
+pub mod reproject;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +26,7 @@ use talaia_scene::CompiledHiding;
 
 use crate::tasks::Latest;
 use backend::{Batch, Landed, TraceBackend};
+use passes::GpuDisplay;
 
 /// Yellow of the selection, as llevant's.
 pub const PICKED: [u8; 3] = [255, 214, 10];
@@ -133,9 +136,16 @@ pub struct View3d {
     composed_for: Option<(u64, Look)>,
     composing: Option<(u64, Look)>,
     composer: Latest<(u64, bool, Look, egui::ColorImage, f64)>,
-    /// Last completed image, used as backdrop under incoming full-res blocks.
+    /// Last completed image, used as backdrop under incoming full-res blocks (CPU display fallback).
     last_complete: Option<Arc<egui::ColorImage>>,
     texture: Option<egui::TextureHandle>,
+    /// GPU display pipeline (resolve, reproject, colour/outline/highlight passes) on
+    /// eframe's wgpu device, when available.
+    display: Option<GpuDisplay>,
+    /// Whether to draw outlines on the GPU display pipeline.
+    pub outlines: bool,
+    /// Whether to reproject the last traced G-buffer while the camera moves.
+    pub reproject: bool,
     /// Scale of previews on the GPU and the CPU.
     pub preview_scale_gpu: f64,
     pub preview_scale_cpu: f64,
@@ -150,8 +160,10 @@ impl View3d {
         looks: Arc<Looks>,
         backend: Box<dyn TraceBackend>,
         repaint: Option<egui::Context>,
+        render_state: Option<egui_wgpu::RenderState>,
     ) -> View3d {
         let hiding = Arc::new(CompiledHiding::solid(&g));
+        let display = render_state.map(|rs| GpuDisplay::new(rs, g.depth() as u32));
         View3d {
             g,
             looks,
@@ -169,6 +181,9 @@ impl View3d {
             composer: Latest::new("compose-3d", repaint.clone()),
             last_complete: None,
             texture: None,
+            display,
+            outlines: true,
+            reproject: true,
             preview_scale_gpu: 0.5,
             preview_scale_cpu: 0.25,
             stats: Stats::default(),
@@ -206,10 +221,15 @@ impl View3d {
     /// Working: a batch in flight or waiting, partial blocks still landing, or an image
     /// not composed yet.
     pub fn busy(&self) -> bool {
+        let compose_pending = if self.display.is_some() {
+            false
+        } else {
+            self.composed_for.as_ref().map(|c| c.0) != self.shot.as_ref().map(|s| s.version)
+        };
         self.backend.busy()
             || !self.full_sent
             || self.shot.as_ref().is_none_or(|s| !s.complete)
-            || self.composed_for.as_ref().map(|c| c.0) != self.shot.as_ref().map(|s| s.version)
+            || compose_pending
     }
 
     /// The last shot landed.
@@ -218,11 +238,37 @@ impl View3d {
     }
 
     /// One frame: ask for what `camera` (at the view's full size in pixels) needs, take
-    /// what landed, compose, and draw the image over `rect`.
+    /// what landed, compose (on the GPU display pipeline when available, else CPU), and
+    /// draw the image over `rect`.
     pub fn frame(&mut self, painter: &egui::Painter, rect: egui::Rect, camera: Camera, look: Look) {
-        self.look = Some(look);
-        self.ask(camera);
-        self.land();
+        self.look = Some(look.clone());
+        self.ask(camera.clone());
+        self.land(&camera);
+        if let Some(disp) = &mut self.display {
+            let t = Instant::now();
+            let id = disp.render(
+                &self.g,
+                &self.looks,
+                &camera,
+                look.by,
+                look.picked_volume,
+                look.hovered_volume,
+                look.selection_gen,
+                look.selected_volumes.as_deref().map(Vec::as_slice),
+                self.outlines,
+                self.reproject,
+            );
+            self.stats.compose_s = t.elapsed().as_secs_f64();
+            if let Some(id) = id {
+                painter.image(
+                    id,
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            return;
+        }
         self.compose();
         if let Some(t) = &self.texture {
             painter.image(
@@ -278,7 +324,7 @@ impl View3d {
         }
     }
 
-    fn land(&mut self) {
+    fn land(&mut self, full_camera: &Camera) {
         for l in self.backend.poll() {
             match l {
                 Landed::Done(f) => {
@@ -310,6 +356,18 @@ impl View3d {
                         if f.complete { "complete" } else { "partial" },
                         1e3 * f.seconds
                     );
+                    if let Some(disp) = &mut self.display {
+                        disp.upload_shot(
+                            &f.packed,
+                            f.camera.width as u32,
+                            f.camera.height as u32,
+                            full_camera.width as u32,
+                            full_camera.height as u32,
+                            f.preview,
+                            f.filled.as_deref(),
+                            &f.camera,
+                        );
+                    }
                     self.shot = Some(Arc::new(Shot::with_progress(
                         &self.g,
                         f.generation,

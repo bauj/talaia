@@ -122,6 +122,7 @@ pub struct Document {
 }
 
 impl Document {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         path: PathBuf,
         g: Arc<Geometry>,
@@ -130,6 +131,7 @@ impl Document {
         ctx: &egui::Context,
         choice: BackendChoice,
         adapter: Option<wgpu::Adapter>,
+        render_state: Option<egui_wgpu::RenderState>,
     ) -> Document {
         let region = talaia_scene::contents_box(&g).unwrap_or_else(|| g.bounds());
         let max_depth = g.depth() as u32;
@@ -151,7 +153,7 @@ impl Document {
         };
         Document {
             path,
-            view3d: View3d::new(g.clone(), looks.clone(), cpu, Some(ctx.clone())),
+            view3d: View3d::new(g.clone(), looks.clone(), cpu, Some(ctx.clone()), render_state),
             slice: SliceView::new(g.clone(), looks, region, ctx.clone()),
             orbit: Orbit::fit(&region, 1.5),
             max_depth,
