@@ -15,6 +15,8 @@ mod locate;
 mod materials;
 mod render;
 mod slice;
+#[cfg(feature = "viewer")]
+mod view;
 
 use clap::{Parser, Subcommand};
 
@@ -58,6 +60,9 @@ enum Cmd {
     /// Overlaps and protrusions, each logical volume once, exact along lines. Exits
     /// with 1 when it finds any.
     Check(check::CheckArgs),
+    /// Interactive viewer window (built with `--features viewer`).
+    #[cfg(feature = "viewer")]
+    View(view::ViewArgs),
 }
 
 /// Runs the command line `args` (the first is the program name) and returns the exit
@@ -112,6 +117,8 @@ impl Cmd {
             Cmd::Check(a) => a.format,
             Cmd::Materials(a) => a.format,
             Cmd::Slice(_) | Cmd::Render(_) => return false,
+            #[cfg(feature = "viewer")]
+            Cmd::View(_) => return false,
         };
         f == Format::Json
     }
@@ -127,5 +134,7 @@ fn run(cmd: Cmd, open: &common::Open) -> Result<u8, String> {
         Cmd::Render(a) => a.run(open),
         Cmd::Check(a) => a.run(open),
         Cmd::Materials(a) => a.run(open),
+        #[cfg(feature = "viewer")]
+        Cmd::View(a) => a.run(),
     }
 }

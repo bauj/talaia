@@ -22,9 +22,14 @@ talaia-gpu = { path = "../talaia-gpu" }
 talaia-render = { path = "../talaia-render" }
 talaia-root = { path = "../talaia-root" }
 talaia-scene = { path = "../talaia-scene" }
+talaia-viewer = { path = "../talaia-viewer", optional = true }
 rayon = "1.12.0"
 serde_json = "1.0.151"
 wgpu = "30.0.1"
+
+[features]
+# `view`: the interactive viewer window (egui and winit, off by default).
+viewer = ["dep:talaia-viewer"]
 
 [lints]
 workspace = true
