@@ -76,13 +76,21 @@ impl Hiding {
 
     /// Compile for `g`. Returns an error if any rule fails to compile against `g`.
     pub fn compile(&self, g: &Geometry) -> Result<CompiledHiding, String> {
+        let isolated_mats: Option<&[String]> = match &self.isolate {
+            Some(Rule::Materials(v)) => Some(v.as_slice()),
+            _ => None,
+        };
         let mut drawn: Vec<bool> = g
             .volumes
             .iter()
             .map(|v| match v.kind {
                 VolumeKind::Solid { material, .. } => {
                     let m = &g.materials[material as usize];
-                    (!self.hide_air || !is_gas(m)) && !self.is_material_hidden(&m.name)
+                    let forced = isolated_mats.is_some_and(|pats| {
+                        pats.iter()
+                            .any(|p| crate::rule::glob(p, &m.name) || crate::rule::glob(p, crate::rule::short(&m.name)))
+                    });
+                    forced || ((!self.hide_air || !is_gas(m)) && !self.is_material_hidden(&m.name))
                 }
                 VolumeKind::Assembly => false,
             })
@@ -107,8 +115,17 @@ impl Hiding {
         if let Some(combined) = inside_inners.into_iter().reduce(Rule::or) {
             hide.push(Rule::Inside(Box::new(combined)).compile(g)?);
         }
+        // Isolating a material shows strictly volumes of that material (not daughters of
+        // other materials inside them); isolating a container/volume shows it and its
+        // contents (`in ...`).
         let isolate = match &self.isolate {
-            Some(r) => Some(Rule::Inside(Box::new(r.clone())).compile(g)?),
+            Some(r) => {
+                let eff = match r {
+                    Rule::Materials(_) | Rule::Inside(_) => r.clone(),
+                    other => Rule::Inside(Box::new(other.clone())),
+                };
+                Some(eff.compile(g)?)
+            }
             None => None,
         };
         Ok(CompiledHiding {
@@ -323,7 +340,19 @@ mod tests {
             let f = vis.instances.expect("filter");
             assert!(f(&[p_outer]));
             assert!(f(&[p_outer, p_inner]));
-            let p_gas = p_outer + 1;
+            assert!(!f(&[p_gas]));
+        });
+
+        // Isolating a material shows strictly that material, not daughters of other materials.
+        let h_mat = Hiding {
+            isolate: Some(Rule::Materials(vec!["G4_Fe".into()])),
+            ..Hiding::default()
+        };
+        let c_mat = h_mat.compile(&g).unwrap();
+        c_mat.with_visibility(&g, |vis| {
+            let f = vis.instances.expect("filter");
+            assert!(f(&[p_outer]));
+            assert!(!f(&[p_outer, p_inner]), "Al daughter must not show when isolating Fe");
             assert!(!f(&[p_gas]));
         });
     }

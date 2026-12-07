@@ -596,6 +596,9 @@ impl ViewerApp {
                         inspector::Asked::ToggleMaterial(name) => {
                             doc.apply(Edit::ToggleMaterial(name));
                         }
+                        inspector::Asked::IsolateMaterial(name) => {
+                            doc.apply(Edit::Isolate(Some(Rule::Materials(vec![name]))));
+                        }
                         inspector::Asked::Frame => doc.frame_target(),
                     }
                 }
@@ -1026,7 +1029,11 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
                 format!("Hide material {mshort}")
             };
             if ui.button(label).clicked() {
-                doc.apply(Edit::ToggleMaterial(mname));
+                doc.apply(Edit::ToggleMaterial(mname.clone()));
+                ui.close();
+            }
+            if ui.button(format!("Isolate material {mshort}")).clicked() {
+                doc.apply(Edit::Isolate(Some(Rule::Materials(vec![mname]))));
                 ui.close();
             }
         }

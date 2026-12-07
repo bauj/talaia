@@ -18,6 +18,8 @@ pub enum Asked {
     IsolateVolume(String),
     /// Toggle hiding this material.
     ToggleMaterial(String),
+    /// Isolate strictly volumes of this material.
+    IsolateMaterial(String),
     /// Frame the picked instance in 3D and slice.
     Frame,
 }
@@ -91,6 +93,13 @@ pub fn ui(ui: &mut egui::Ui, g: &Geometry, picked: Option<&Picked>) -> Option<As
                         .clicked()
                     {
                         asked = Some(Asked::ToggleMaterial(mname.clone()));
+                    }
+                    if ui
+                        .small_button("Isolate mat")
+                        .on_hover_text(format!("Show only volumes made of {mname}"))
+                        .clicked()
+                    {
+                        asked = Some(Asked::IsolateMaterial(mname.clone()));
                     }
                 }
             });

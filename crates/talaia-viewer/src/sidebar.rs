@@ -76,22 +76,14 @@ fn swatch(ui: &mut egui::Ui, rgb: [u8; 3]) {
 }
 
 pub fn ui(ui: &mut egui::Ui, state: &mut SidebarState, doc: &Document) -> Option<SidebarAction> {
+    let mut action = None;
     ui.horizontal(|ui| {
         ui.selectable_value(&mut state.tab, SidebarTab::Find, "Find");
         ui.selectable_value(&mut state.tab, SidebarTab::Materials, "Materials");
     });
     ui.separator();
 
-    match state.tab {
-        SidebarTab::Find => find_tab(ui, state, doc),
-        SidebarTab::Materials => materials_tab(ui, state, doc),
-    }
-}
-
-fn find_tab(ui: &mut egui::Ui, state: &mut SidebarState, doc: &Document) -> Option<SidebarAction> {
-    let mut action = None;
-
-    // Active isolate banner.
+    // Active isolate banner (visible on both tabs).
     if let Some(iso) = &doc.scene.hiding.isolate {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -104,6 +96,16 @@ fn find_tab(ui: &mut egui::Ui, state: &mut SidebarState, doc: &Document) -> Opti
         });
         ui.add_space(4.0);
     }
+
+    let tab_action = match state.tab {
+        SidebarTab::Find => find_tab(ui, state, doc),
+        SidebarTab::Materials => materials_tab(ui, state, doc),
+    };
+    tab_action.or(action)
+}
+
+fn find_tab(ui: &mut egui::Ui, state: &mut SidebarState, doc: &Document) -> Option<SidebarAction> {
+    let mut action = None;
 
     // Active hide rules.
     if !doc.scene.hiding.hide.is_empty() {
@@ -325,6 +327,17 @@ fn materials_tab(
                         state.rule_error = None;
                         action = Some(SidebarAction::SelectRule(r));
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Isolate")
+                            .on_hover_text(format!("Show only volumes made of {}", mat.name))
+                            .clicked()
+                        {
+                            action = Some(SidebarAction::Isolate(Some(Rule::Materials(vec![
+                                mat.name.clone(),
+                            ]))));
+                        }
+                    });
                 });
             }
         });
