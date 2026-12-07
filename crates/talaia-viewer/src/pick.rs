@@ -18,9 +18,14 @@ pub struct Picked {
 
 impl Picked {
     fn new(g: &Geometry, label: Label, point: Vec3) -> Picked {
-        let world_box = (label.status == Status::Inside)
-            .then(|| instance_box(g, &label.path))
-            .flatten();
+        let box_path = if label.status == Status::Inside {
+            Some(label.path.as_slice())
+        } else if label.status == Status::Overlap {
+            label.involved.first().map(Vec::as_slice)
+        } else {
+            None
+        };
+        let world_box = box_path.and_then(|p| instance_box(g, p));
         Picked {
             label,
             point,
@@ -28,9 +33,21 @@ impl Picked {
         }
     }
 
-    /// The volume holding the point, when inside one.
+    /// The volume holding the point, when inside one (or the first overlapping daughter
+    /// when `Status::Overlap`, so overlapping volumes can still be highlighted, hidden
+    /// and inspected).
     pub fn volume(&self, g: &Geometry) -> Option<u32> {
-        self.label.volume(g)
+        self.label.volume(g).or_else(|| {
+            (self.label.status == Status::Overlap)
+                .then(|| {
+                    self.label
+                        .involved
+                        .first()
+                        .and_then(|p| p.last())
+                        .map(|&pl| g.placements[pl as usize].volume)
+                })
+                .flatten()
+        })
     }
 }
 

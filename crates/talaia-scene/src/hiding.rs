@@ -194,17 +194,10 @@ impl CompiledHiding {
                     .as_ref()
                     .is_none_or(|iso| iso.selects_path(g, path))
         };
-        let problems_of = |path: &[u32]| {
-            self.isolate
-                .as_ref()
-                .is_none_or(|iso| iso.selects_path(g, path))
-        };
         let mut vis = self.base_visibility();
         if self.has_instance_rules() {
             vis.instances = Some(&filter);
-        }
-        if self.isolate.is_some() {
-            vis.problems_of = Some(&problems_of);
+            vis.problems_of = Some(&filter);
         }
         f(&vis)
     }

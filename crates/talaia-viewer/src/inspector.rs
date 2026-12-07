@@ -50,7 +50,7 @@ pub fn ui(ui: &mut egui::Ui, g: &Geometry, picked: Option<&Picked>) -> Option<As
     let mut asked = None;
     let l = &pk.label;
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.heading(match l.volume(g) {
+        ui.heading(match pk.volume(g) {
             Some(v) => short_name(&g.volumes[v as usize].name).to_string(),
             None => l.status.name().to_string(),
         });
@@ -61,7 +61,7 @@ pub fn ui(ui: &mut egui::Ui, g: &Geometry, picked: Option<&Picked>) -> Option<As
             );
         }
 
-        if let Some(v) = l.volume(g) {
+        if let Some(v) = pk.volume(g) {
             let vname = &g.volumes[v as usize].name;
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -142,7 +142,7 @@ pub fn ui(ui: &mut egui::Ui, g: &Geometry, picked: Option<&Picked>) -> Option<As
             ui.ctx().copy_text(g.path_text(&l.path));
         }
 
-        if let Some(v) = l.volume(g) {
+        if let Some(v) = pk.volume(g) {
             let vol = &g.volumes[v as usize];
             ui.separator();
             ui.strong("Volume");
