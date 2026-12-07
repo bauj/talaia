@@ -35,6 +35,20 @@ pub fn find_root() -> Result<Root, String> {
     find_root_with(std::env::var_os("TALAIA_ROOT"), Path::new("python3"))
 }
 
+/// Clear `PYTHON*` environment variables on `cmd`, optionally keeping `PYTHONPATH`
+/// (needed when running a `python3` whose caller already sourced `thisroot.sh`).
+/// `-I` cannot be used because it ignores `PYTHONPATH`, which `thisroot.sh` sets for
+/// PyROOT; `-s -P` + this cleanup + setting `current_dir` to the exports dir isolates
+/// Python as far as ROOT allows.
+fn strip_python_env(cmd: &mut Command, keep_pythonpath: bool) {
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy();
+        if name.starts_with("PYTHON") && !(keep_pythonpath && name == "PYTHONPATH") {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
 /// [`find_root`] with `TALAIA_ROOT`'s value and the Python to try given.
 pub fn find_root_with(talaia_root: Option<OsString>, python: &Path) -> Result<Root, String> {
     if let Some(v) = talaia_root.filter(|v| !v.is_empty()) {
@@ -52,8 +66,11 @@ pub fn find_root_with(talaia_root: Option<OsString>, python: &Path) -> Result<Ro
             p.display()
         ));
     }
-    let ok = Command::new(python)
-        .args(["-c", "import ROOT"])
+    let mut cmd = Command::new(python);
+    strip_python_env(&mut cmd, true);
+    let ok = cmd
+        .args(["-s", "-P", "-c", "import ROOT"])
+        .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -141,7 +158,7 @@ pub fn export(input: &Path, store: &Store, cancelled: &dyn Fn() -> bool) -> Resu
             .map_err(|e| format!("{}: {e}", script.display()))?;
     }
     let partial = out.with_extension(format!("{}.tmp", std::process::id()));
-    let result = run(&root, &script, input, &partial, cancelled);
+    let result = run(&root, &dir, &script, input, &partial, cancelled);
     if let Err(e) = result {
         let _ = fs::remove_file(&partial);
         return Err(e);
@@ -160,25 +177,44 @@ pub fn export(input: &Path, store: &Store, cancelled: &dyn Fn() -> bool) -> Resu
 /// The directory of exports under the cache directory.
 pub const EXPORTS: &str = "exports";
 
+fn abs(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 fn run(
     root: &Root,
+    work_dir: &Path,
     script: &Path,
     input: &Path,
     out: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    let script = abs(script);
+    let input = abs(input);
+    let out = abs(out);
     let mut cmd = match root {
         Root::ThisRoot(sh) => {
             let mut c = Command::new("bash");
+            strip_python_env(&mut c, false);
             c.arg("-c")
-                .arg(r#"source "$1" >/dev/null 2>&1 || exit 97; shift; exec python3 "$@""#)
+                .arg(r#"source "$1" >/dev/null 2>&1 || exit 97; shift; exec python3 -s -P "$@""#)
                 .arg("talaia-export")
-                .arg(sh);
+                .arg(abs(sh));
             c
         }
-        Root::Python(py) => Command::new(py),
+        Root::Python(py) => {
+            let mut c = Command::new(py);
+            strip_python_env(&mut c, true);
+            c.args(["-s", "-P"]);
+            c
+        }
     };
-    cmd.arg(script).arg(input).arg("-o").arg(out).args(ARGS);
+    cmd.current_dir(work_dir)
+        .arg(&script)
+        .arg(&input)
+        .arg("-o")
+        .arg(&out)
+        .args(ARGS);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -283,6 +319,7 @@ mod tests {
         let out = d.join("out.talaia.json");
         let e = run(
             &Root::Python(py),
+            &d,
             Path::new("export.py"),
             Path::new("x.root"),
             &out,
@@ -291,6 +328,65 @@ mod tests {
         .unwrap_err();
         assert!(e.contains("no such file"), "{e}");
         assert!(!out.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn python_runs_isolated_from_cwd_script_and_input_dirs() {
+        let d = scratch("isolated");
+        let work_dir = d.join("exports");
+        let input_dir = d.join("input");
+        let script_dir = d.join("scripts");
+        let root_lib = d.join("root_lib");
+        for p in [&work_dir, &input_dir, &script_dir, &root_lib] {
+            fs::create_dir_all(p).unwrap();
+        }
+        // Plant shadowing `json.py` in every directory that must NOT be on sys.path.
+        for p in [&work_dir, &input_dir, &script_dir] {
+            fs::write(p.join("json.py"), "raise SystemExit('poisoned import')\n").unwrap();
+        }
+        // Fake ROOT module that only works when thisroot.sh sets PYTHONPATH.
+        fs::write(root_lib.join("fake_root_mod.py"), "OK = True\n").unwrap();
+        let thisroot = d.join("thisroot.sh");
+        fs::write(
+            &thisroot,
+            format!("export PYTHONPATH=\"{}\"\n", root_lib.display()),
+        )
+        .unwrap();
+        let input = input_dir.join("geom.root");
+        fs::write(&input, b"").unwrap();
+        let script = script_dir.join("check_iso.py");
+        fs::write(
+            &script,
+            r#"import json, os, sys
+assert sys.flags.no_user_site == 1, f"no_user_site={sys.flags.no_user_site}"
+assert sys.flags.safe_path == 1, f"safe_path={sys.flags.safe_path}"
+assert "" not in sys.path, f"cwd in sys.path: {sys.path}"
+assert os.path.dirname(os.path.abspath(__file__)) not in sys.path, sys.path
+import fake_root_mod
+assert fake_root_mod.OK
+out = sys.argv[sys.argv.index("-o") + 1]
+with open(out, "w") as f:
+    json.dump({"cwd": os.getcwd()}, f)
+"#,
+        )
+        .unwrap();
+        let out = work_dir.join("out.talaia.json");
+        run(
+            &Root::ThisRoot(thisroot),
+            &work_dir,
+            &script,
+            &input,
+            &out,
+            &|| false,
+        )
+        .unwrap();
+        let body = fs::read_to_string(&out).unwrap();
+        assert!(
+            body.contains(work_dir.to_str().unwrap()),
+            "expected cwd in work_dir, got {body}"
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
