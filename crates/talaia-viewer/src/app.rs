@@ -119,6 +119,27 @@ impl ViewerApp {
         app
     }
 
+    pub fn document(&self) -> Option<&Document> {
+        match &self.screen {
+            Screen::Ready(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    pub fn document_mut(&mut self) -> Option<&mut Document> {
+        match &mut self.screen {
+            Screen::Ready(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match &self.screen {
+            Screen::Start { error } => error.as_deref(),
+            _ => None,
+        }
+    }
+
     fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
         self.say(format!("opening {}", path.display()));
         let task = loading::start(path.clone(), ctx.clone());
@@ -698,6 +719,7 @@ fn view3d_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where
     });
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "3D view"));
     let ppp = ui.ctx().pixels_per_point();
     let (w, h) = (
         ((rect.width() * ppp).round() as usize).max(1),

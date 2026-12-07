@@ -198,6 +198,9 @@ impl SliceView {
     pub fn ui(&mut self, ui: &mut egui::Ui, look: SliceLook) -> SliceEvents {
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "slice view")
+        });
         if !self.fitted && rect.width() > 1.0 {
             self.fit((rect.width() / rect.height().max(1.0)) as f64);
         }
