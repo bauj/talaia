@@ -438,6 +438,60 @@ impl Matcher {
     pub fn state_len(&self) -> usize {
         self.slots.len()
     }
+
+    /// Per logical volume, whether at least one reachable instance of it is selected by
+    /// this rule. Memoises `(volume, state)` (plus depth when `path` slots exist) so
+    /// deep repeated trees like ATLAS (29 M instances, 9.5 k volumes) finish in a few
+    /// milliseconds.
+    pub fn matching_volumes(&self, g: &Geometry) -> Vec<bool> {
+        use std::collections::HashSet;
+        let has_path = self.slots.iter().any(|s| matches!(s, Slot::Path(_)));
+        let mut matched = vec![false; g.volumes.len()];
+        let world_node = Node {
+            depth: 0,
+            placement: None,
+            volume: g.world,
+        };
+        let world_state = self.world_state(g);
+        if self.selects(&world_node, &world_state) {
+            matched[g.world as usize] = true;
+        }
+        // Key: (volume, depth_if_path, state).
+        let mut seen: HashSet<(u32, usize, Vec<bool>)> = HashSet::new();
+        let mut stack: Vec<(u32, usize, Vec<bool>)> = Vec::new();
+        let root_key = (g.world, 0, world_state);
+        seen.insert(root_key.clone());
+        stack.push(root_key);
+        let n_slots = self.slots.len();
+        let mut cur = vec![false; n_slots];
+        while let Some((vol, depth, parent_state)) = stack.pop() {
+            if !self.may_select_below(vol, &parent_state) {
+                continue;
+            }
+            let first = g.first_placement(vol);
+            for (k, pl) in g.placements_of(vol).iter().enumerate() {
+                let p = first + k as u32;
+                let next_depth = depth + 1;
+                let node = Node {
+                    depth: next_depth,
+                    placement: Some(p),
+                    volume: pl.volume,
+                };
+                self.state(g, &node, Some(&parent_state), &mut cur);
+                if self.selects(&node, &cur) {
+                    matched[pl.volume as usize] = true;
+                }
+                if !g.placements_of(pl.volume).is_empty() && self.may_select_below(pl.volume, &cur)
+                {
+                    let key = (pl.volume, if has_path { next_depth } else { 0 }, cur.clone());
+                    if seen.insert(key.clone()) {
+                        stack.push(key);
+                    }
+                }
+            }
+        }
+        matched
+    }
 }
 
 /// Per volume, whether a placement below it (at any depth) is one `hit` holds for.
