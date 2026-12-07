@@ -34,9 +34,10 @@ fn load(rel: &str) -> (Arc<Geometry>, Arc<Looks>) {
 fn wait_one(backend: &mut dyn TraceBackend) -> talaia_viewer::view3d::backend::Finished {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Some(landed) = backend.poll().into_iter().next() {
+        for landed in backend.poll() {
             match landed {
-                Landed::Done(f) => return *f,
+                Landed::Done(f) if f.complete => return *f,
+                Landed::Done(_) => {}
                 Landed::Failed(e) => panic!("backend failed: {e}"),
             }
         }

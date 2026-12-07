@@ -39,15 +39,35 @@ pub struct Look {
 /// A traced camera: its hits, kept to compose again without tracing.
 pub struct Shot {
     pub generation: u64,
+    /// Monotonic version of this shot (increments on each partial block update).
+    pub version: u64,
     pub camera: Camera,
     pub preview: bool,
+    /// `true` once every pixel of this shot has landed.
+    pub complete: bool,
     pub hits: Hits,
+    /// Present only while `!complete`: which pixels have landed so far.
+    pub filled: Option<Vec<bool>>,
     /// The volume each label is in (`u32::MAX`: none).
     volumes: Vec<u32>,
 }
 
 impl Shot {
     pub fn new(g: &Geometry, generation: u64, camera: Camera, preview: bool, hits: Hits) -> Shot {
+        Shot::with_progress(g, generation, 0, camera, preview, true, hits, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_progress(
+        g: &Geometry,
+        generation: u64,
+        version: u64,
+        camera: Camera,
+        preview: bool,
+        complete: bool,
+        hits: Hits,
+        filled: Option<Vec<bool>>,
+    ) -> Shot {
         let volumes = hits
             .labels
             .iter()
@@ -55,9 +75,12 @@ impl Shot {
             .collect();
         Shot {
             generation,
+            version,
             camera,
             preview,
+            complete,
             hits,
+            filled,
             volumes,
         }
     }
@@ -78,14 +101,17 @@ pub struct View3d {
     looks: Arc<Looks>,
     backend: Box<dyn TraceBackend>,
     generation: u64,
+    shot_version: u64,
     /// The full-resolution camera last asked for, and whether its full batch was sent.
     asked: Option<Camera>,
     full_sent: bool,
     shot: Option<Arc<Shot>>,
     look: Option<Look>,
-    composed_for: Option<(u64, bool, Look)>,
-    composing: Option<(u64, bool, Look)>,
+    composed_for: Option<(u64, Look)>,
+    composing: Option<(u64, Look)>,
     composer: Latest<(u64, bool, Look, egui::ColorImage, f64)>,
+    /// Last completed image, used as backdrop under incoming full-res blocks.
+    last_complete: Option<Arc<egui::ColorImage>>,
     texture: Option<egui::TextureHandle>,
     /// Scale of previews on the GPU and the CPU.
     pub preview_scale_gpu: f64,
@@ -107,6 +133,7 @@ impl View3d {
             looks,
             backend,
             generation: 0,
+            shot_version: 0,
             asked: None,
             full_sent: false,
             shot: None,
@@ -114,6 +141,7 @@ impl View3d {
             composed_for: None,
             composing: None,
             composer: Latest::new("compose-3d", repaint.clone()),
+            last_complete: None,
             texture: None,
             preview_scale_gpu: 0.5,
             preview_scale_cpu: 0.25,
@@ -143,10 +171,13 @@ impl View3d {
         std::mem::take(&mut self.notices)
     }
 
-    /// Working: a batch in flight or waiting, or an image not composed yet.
+    /// Working: a batch in flight or waiting, partial blocks still landing, or an image
+    /// not composed yet.
     pub fn busy(&self) -> bool {
-        self.backend.busy() || !self.full_sent || self.composed_for.map(|c| (c.0, c.1))
-            != self.shot.as_ref().map(|s| (s.generation, s.preview))
+        self.backend.busy()
+            || !self.full_sent
+            || self.shot.as_ref().is_none_or(|s| !s.complete)
+            || self.composed_for.map(|c| c.0) != self.shot.as_ref().map(|s| s.version)
     }
 
     /// The last shot landed.
@@ -209,32 +240,40 @@ impl View3d {
                     if f.preview {
                         self.stats.preview_s = f.seconds;
                         self.stats.previews += 1;
-                    } else {
+                    } else if f.complete {
                         self.stats.full_s = f.seconds;
                         self.stats.fulls += 1;
                     }
                     // An older preview is still worth showing over nothing newer; a
-                    // preview never replaces the full image of its own camera.
+                    // preview never replaces the full image of its own camera, and a
+                    // partial chunk never replaces a completed full image.
                     let keep = self.shot.as_ref().is_some_and(|s| {
                         s.generation > f.generation
-                            || (s.generation == f.generation && !s.preview && f.preview)
+                            || (s.generation == f.generation
+                                && !s.preview
+                                && (f.preview || (s.complete && !f.complete)))
                     });
                     if keep {
                         continue;
                     }
+                    self.shot_version += 1;
                     log::debug!(
-                        "{} {}×{} traced in {:.1} ms",
+                        "{} {}×{} ({}) traced in {:.1} ms",
                         if f.preview { "preview" } else { "full" },
                         f.camera.width,
                         f.camera.height,
+                        if f.complete { "complete" } else { "partial" },
                         1e3 * f.seconds
                     );
-                    self.shot = Some(Arc::new(Shot::new(
+                    self.shot = Some(Arc::new(Shot::with_progress(
                         &self.g,
                         f.generation,
+                        self.shot_version,
                         f.camera,
                         f.preview,
+                        f.complete,
                         f.hits,
+                        f.filled,
                     )));
                 }
                 Landed::Failed(why) => {
@@ -251,8 +290,11 @@ impl View3d {
     }
 
     fn compose(&mut self) {
-        if let Some((generation, preview, look, image, secs)) = self.composer.latest() {
+        if let Some((version, complete, look, image, secs)) = self.composer.latest() {
             self.stats.compose_s = secs;
+            if complete {
+                self.last_complete = Some(Arc::new(image.clone()));
+            }
             match &mut self.texture {
                 Some(t) => t.set(image, egui::TextureOptions::LINEAR),
                 None => {
@@ -262,22 +304,24 @@ impl View3d {
                     }
                 }
             }
-            self.composed_for = Some((generation, preview, look));
+            self.composed_for = Some((version, look));
         }
         let (Some(shot), Some(look)) = (self.shot.clone(), self.look) else {
             return;
         };
-        let key = (shot.generation, shot.preview, look);
+        let key = (shot.version, look);
         if self.composed_for == Some(key) || self.composing == Some(key) {
             return;
         }
         self.composing = Some(key);
         let g = self.g.clone();
         let looks = self.looks.clone();
+        let backdrop = (!shot.complete).then(|| self.last_complete.clone()).flatten();
+        let complete = shot.complete;
         self.composer.send(move || {
             let t = Instant::now();
-            let image = compose(&g, &looks, &shot, look);
-            (key.0, key.1, key.2, image, t.elapsed().as_secs_f64())
+            let image = compose_with_backdrop(&g, &looks, &shot, look, backdrop.as_deref());
+            (key.0, complete, key.1, image, t.elapsed().as_secs_f64())
         });
     }
 }
@@ -285,6 +329,16 @@ impl View3d {
 /// The image of `shot`: shaded as `talaia render` (flat, or realistic with `looks`), the
 /// picked volume tinted and outlined in yellow, the hovered one outlined in white.
 pub fn compose(g: &Geometry, looks: &Looks, shot: &Shot, look: Look) -> egui::ColorImage {
+    compose_with_backdrop(g, looks, shot, look, None)
+}
+
+fn compose_with_backdrop(
+    g: &Geometry,
+    looks: &Looks,
+    shot: &Shot,
+    look: Look,
+    backdrop: Option<&egui::ColorImage>,
+) -> egui::ColorImage {
     let paint = Paint::new(g, look.by).with_looks(looks);
     let cam = &shot.camera;
     let mut rgb = render_rgb(&paint, &shot.hits, cam);
@@ -334,6 +388,22 @@ pub fn compose(g: &Geometry, looks: &Looks, shot: &Shot, look: Look) -> egui::Co
             }
         }
         rgb = out;
+    }
+    if let (Some(mask), Some(bg)) = (&shot.filled, backdrop) {
+        let [bw, bh] = bg.size;
+        if bw > 0 && bh > 0 && w > 0 && h > 0 {
+            for j in 0..h {
+                let bj = (j * bh / h).min(bh - 1);
+                for i in 0..w {
+                    let k = j * w + i;
+                    if !mask[k] {
+                        let bi = (i * bw / w).min(bw - 1);
+                        let c = bg.pixels[bj * bw + bi];
+                        rgb[3 * k..3 * k + 3].copy_from_slice(&[c.r(), c.g(), c.b()]);
+                    }
+                }
+            }
+        }
     }
     egui::ColorImage::from_rgb([w, h], &rgb)
 }

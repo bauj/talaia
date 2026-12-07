@@ -8,6 +8,7 @@
 //! First version (design note 2026-11-25): a batch is traced whole and lands at once;
 //! landing in blocks from the centre out comes with the GPU job's slices.
 
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -21,13 +22,22 @@ pub struct Batch {
     pub preview: bool,
 }
 
-/// A batch traced.
+/// Program words a preview ray walks at most before taking its nearest finished
+/// neighbour's hit (design note 2026-11-25).
+pub const PREVIEW_WORK: u32 = 2048;
+
+/// A batch traced (or an intermediate full-resolution block chunk when `complete` is
+/// false).
 pub struct Finished {
     pub generation: u64,
     pub camera: Camera,
     pub preview: bool,
+    /// `true` when every pixel of this batch has landed.
+    pub complete: bool,
     pub hits: Hits,
-    /// Seconds the trace took.
+    /// Present only when `!complete`: which pixels of `hits` have landed so far.
+    pub filled: Option<Vec<bool>>,
+    /// Seconds the trace took so far.
     pub seconds: f64,
 }
 
@@ -61,6 +71,7 @@ struct Slot {
     closed: bool,
 }
 
+#[derive(Default)]
 struct Shared {
     slot: Mutex<Slot>,
     wake: Condvar,
@@ -107,7 +118,9 @@ impl Worker {
                             generation: batch.generation,
                             camera: batch.camera,
                             preview: batch.preview,
+                            complete: true,
                             hits,
+                            filled: None,
                             seconds: t.elapsed().as_secs_f64(),
                         })),
                         Err(e) => Landed::Failed(e),
@@ -239,9 +252,62 @@ pub fn prepare_gpu(
     })
 }
 
-/// First hits on the GPU (f32, approximate, design §7.2).
+/// Replace preview rays that gave up (`Status::Steps`) with their nearest finished
+/// neighbour within `MAX_RADIUS` pixels (design note: preview work cap).
+pub fn resolve_preview_giveups(hits: &mut [talaia_gpu::Hit], width: usize, height: usize) {
+    const MAX_RADIUS: i32 = 4;
+    if !hits.iter().any(|h| h.status == talaia_gpu::Status::Steps) {
+        return;
+    }
+    let orig = hits.to_vec();
+    for y in 0..height {
+        for x in 0..width {
+            let k = y * width + x;
+            if orig[k].status != talaia_gpu::Status::Steps {
+                continue;
+            }
+            let mut best: Option<(i32, usize)> = None;
+            for r in 1..=MAX_RADIUS {
+                for dy in -r..=r {
+                    let ny = y as i32 + dy;
+                    if ny < 0 || ny >= height as i32 {
+                        continue;
+                    }
+                    for dx in -r..=r {
+                        if dx.abs().max(dy.abs()) != r {
+                            continue;
+                        }
+                        let nx = x as i32 + dx;
+                        if nx < 0 || nx >= width as i32 {
+                            continue;
+                        }
+                        let nk = (ny as usize) * width + (nx as usize);
+                        if orig[nk].status != talaia_gpu::Status::Steps {
+                            let d2 = dx * dx + dy * dy;
+                            if best.is_none_or(|(bd, _)| d2 < bd) {
+                                best = Some((d2, nk));
+                            }
+                        }
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+            }
+            if let Some((_, nk)) = best {
+                hits[k] = orig[nk];
+            }
+        }
+    }
+}
+
+/// First hits on the GPU (f32, approximate, design §7.2): previews run with a work cap
+/// ([`PREVIEW_WORK`]) and resolve gave-up rays from neighbours; full-resolution frames
+/// land in 8 × 8 blocks from the centre out and abort immediately if a newer camera
+/// arrives.
 pub struct GpuBackend {
-    worker: Worker,
+    shared: Arc<Shared>,
+    rx: Receiver<Landed>,
     name: String,
 }
 
@@ -249,11 +315,184 @@ impl GpuBackend {
     pub fn new(ready: &GpuReady, repaint: Option<egui::Context>) -> GpuBackend {
         let (gpu, gg) = (ready.gpu.clone(), ready.geometry.clone());
         let name = format!("GPU, {}", gpu.info.name);
-        let worker = Worker::new("gpu-trace", repaint, move |b: &Batch| {
-            let frame = gg.render(&gpu, &b.camera).map_err(|e| e.to_string())?;
-            Ok(gg.to_hits(&frame.hits))
-        });
-        GpuBackend { worker, name }
+        let shared = Arc::new(Shared::default());
+        let s = shared.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("gpu-trace".into())
+            .spawn(move || {
+                loop {
+                    let batch = {
+                        let mut slot = s.slot.lock().expect("slot");
+                        loop {
+                            if slot.closed {
+                                return;
+                            }
+                            if let Some(b) = slot.waiting.take() {
+                                slot.in_flight = true;
+                                break b;
+                            }
+                            slot = s.wake.wait(slot).expect("slot");
+                        }
+                    };
+                    let failed = run_gpu_batch(&gpu, &gg, &s, &tx, &repaint, batch);
+                    s.slot.lock().expect("slot").in_flight = false;
+                    if failed {
+                        return;
+                    }
+                }
+            })
+            .expect("a thread");
+        GpuBackend { shared, rx, name }
+    }
+}
+
+fn should_abort(s: &Shared) -> bool {
+    let slot = s.slot.lock().expect("slot");
+    slot.closed || slot.waiting.is_some()
+}
+
+fn send_landed(
+    tx: &mpsc::Sender<Landed>,
+    repaint: &Option<egui::Context>,
+    landed: Landed,
+) -> bool {
+    let failed = matches!(landed, Landed::Failed(_));
+    if tx.send(landed).is_err() {
+        return true;
+    }
+    if let Some(r) = repaint {
+        r.request_repaint();
+    }
+    failed
+}
+
+fn run_gpu_batch(
+    gpu: &talaia_gpu::Gpu,
+    gg: &talaia_gpu::GpuGeometry,
+    s: &Shared,
+    tx: &mpsc::Sender<Landed>,
+    repaint: &Option<egui::Context>,
+    batch: Batch,
+) -> bool {
+    let t = Instant::now();
+    let max_work = batch.preview.then_some(PREVIEW_WORK);
+    let job = match gg.start_camera(gpu, &batch.camera, max_work) {
+        Ok(j) => j,
+        Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
+    };
+    let (w, h) = (job.width(), job.height());
+    if batch.preview {
+        let mut slices = 4usize;
+        loop {
+            if should_abort(s) {
+                return false;
+            }
+            let prog = match job.step(gpu, slices) {
+                Ok(p) => p,
+                Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
+            };
+            if prog.done {
+                break;
+            }
+            slices = (2 * slices).min(32);
+        }
+        let mut raw = match job.read_hits(gpu) {
+            Ok(h) => h,
+            Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
+        };
+        resolve_preview_giveups(&mut raw, w, h);
+        let hits = gg.to_hits(&raw);
+        return send_landed(
+            tx,
+            repaint,
+            Landed::Done(Box::new(Finished {
+                generation: batch.generation,
+                camera: batch.camera,
+                preview: true,
+                complete: true,
+                hits,
+                filled: None,
+                seconds: t.elapsed().as_secs_f64(),
+            })),
+        );
+    }
+
+    // Full-resolution: land 8 × 8 blocks from the centre out, ~20 ms per submission,
+    // aborting between submissions if a newer camera arrives.
+    let miss = talaia_gpu::Hit {
+        t: f32::INFINITY,
+        status: talaia_gpu::Status::Miss,
+        entry: talaia_gpu::NONE,
+        surface: talaia_gpu::NONE,
+        levels: 0,
+        path_len: 0,
+        steps: 0,
+        normal: [0.0; 3],
+    };
+    let mut raw = vec![miss; w * h];
+    let mut filled = vec![false; w * h];
+    let blocks = job.blocks().to_vec();
+    let mut landed_block = vec![false; blocks.len()];
+    let mut slices = 2usize;
+
+    loop {
+        if should_abort(s) {
+            return false;
+        }
+        let step_t = Instant::now();
+        let prog = match job.step(gpu, slices) {
+            Ok(p) => p,
+            Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
+        };
+        let step_ms = step_t.elapsed().as_secs_f64() * 1e3;
+        let newly: Vec<usize> = (0..blocks.len())
+            .filter(|&k| !landed_block[k] && prog.blocks_left.get(k).copied().unwrap_or(0) == 0)
+            .collect();
+        if !newly.is_empty() || prog.done {
+            let read = match job.read_blocks(gpu, &newly) {
+                Ok(r) => r,
+                Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
+            };
+            for (idx, b_hits) in read {
+                landed_block[idx] = true;
+                let [bx, by] = blocks[idx];
+                let x0 = (bx * 8) as usize;
+                let y0 = (by * 8) as usize;
+                let bw = (w - x0).min(8);
+                let bh = (h - y0).min(8);
+                for dy in 0..bh {
+                    for dx in 0..bw {
+                        let dst = (y0 + dy) * w + (x0 + dx);
+                        raw[dst] = b_hits[dy * bw + dx];
+                        filled[dst] = true;
+                    }
+                }
+            }
+            let hits = gg.to_hits(&raw);
+            let done = prog.done;
+            let stop = send_landed(
+                tx,
+                repaint,
+                Landed::Done(Box::new(Finished {
+                    generation: batch.generation,
+                    camera: batch.camera.clone(),
+                    preview: false,
+                    complete: done,
+                    hits,
+                    filled: (!done).then(|| filled.clone()),
+                    seconds: t.elapsed().as_secs_f64(),
+                })),
+            );
+            if stop || done {
+                return stop;
+            }
+        }
+        if step_ms < 10.0 {
+            slices = (slices * 2).min(16);
+        } else if step_ms > 30.0 {
+            slices = (slices / 2).max(1);
+        }
     }
 }
 
@@ -265,15 +504,71 @@ impl TraceBackend for GpuBackend {
         true
     }
     fn start(&mut self, b: Batch) {
-        self.worker.start(b);
+        self.shared.slot.lock().expect("slot").waiting = Some(b);
+        self.shared.wake.notify_one();
     }
     fn cancel_full_before(&mut self, g: u64) {
-        self.worker.cancel_full_before(g);
+        let mut slot = self.shared.slot.lock().expect("slot");
+        if slot
+            .waiting
+            .as_ref()
+            .is_some_and(|b| !b.preview && b.generation < g)
+        {
+            slot.waiting = None;
+        }
     }
     fn poll(&mut self) -> Vec<Landed> {
-        self.worker.poll()
+        self.rx.try_iter().collect()
     }
     fn busy(&self) -> bool {
-        self.worker.busy()
+        let slot = self.shared.slot.lock().expect("slot");
+        slot.in_flight || slot.waiting.is_some()
+    }
+}
+
+impl Drop for GpuBackend {
+    fn drop(&mut self) {
+        self.shared.slot.lock().expect("slot").closed = true;
+        self.shared.wake.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use talaia_gpu::{Hit, NONE, Status};
+
+    fn hit(status: Status, entry: u32) -> Hit {
+        Hit {
+            t: 1.0,
+            status,
+            entry,
+            surface: NONE,
+            levels: 1,
+            path_len: 1,
+            steps: 1,
+            normal: [0.0, 0.0, 1.0],
+        }
+    }
+
+    #[test]
+    fn preview_giveup_takes_nearest_finished_neighbour() {
+        // 5x5 grid: (2,2) gave up, (2,1) is finished with entry 7, (0,0) with entry 3.
+        let mut grid = vec![hit(Status::Steps, NONE); 25];
+        grid[0] = hit(Status::Inside, 3);
+        grid[5 + 2] = hit(Status::Inside, 7);
+        resolve_preview_giveups(&mut grid, 5, 5);
+        assert_eq!(grid[2 * 5 + 2].status, Status::Inside);
+        assert_eq!(grid[2 * 5 + 2].entry, 7);
+        assert_eq!(grid[0].entry, 3);
+    }
+
+    #[test]
+    fn isolated_preview_giveup_beyond_radius_stays_steps() {
+        let mut grid = vec![hit(Status::Steps, NONE); 11 * 11];
+        grid[0] = hit(Status::Inside, 9);
+        resolve_preview_giveups(&mut grid, 11, 11);
+        // (10,10) is farther than MAX_RADIUS (4) from (0,0), so it stays Steps.
+        assert_eq!(grid[10 * 11 + 10].status, Status::Steps);
     }
 }

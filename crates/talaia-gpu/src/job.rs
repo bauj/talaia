@@ -256,6 +256,50 @@ impl GpuGeometry {
         Ok(self.trace_frame(gpu, camera)?.1)
     }
 
+    /// Start an incremental camera trace (`max_work`: `None` uses [`GpuGeometry::max_work`],
+    /// `Some(w)` caps each ray's program words, e.g. for previews). Blocks are ordered from
+    /// the centre out ([`image_blocks`]).
+    pub fn start_camera(
+        &self,
+        gpu: &Gpu,
+        camera: &Camera,
+        max_work: Option<u32>,
+    ) -> Result<CameraJob> {
+        let mut params = self.camera_params(camera)?;
+        if let Some(w) = max_work {
+            params.max_work = w;
+        }
+        let (width, height) = (params.width, params.height);
+        let vis: std::sync::Arc<Vis> = self.current_vis();
+        let hits = output_buffer(gpu, (HIT_WORDS * (width * height).max(1) as usize) as u64);
+        let blocks = image_blocks(width, height);
+        let rays = 64 * blocks.len() as u32;
+        let job = self.job(
+            gpu,
+            params,
+            &self.no_rays,
+            &hits,
+            &vis.buffer,
+            &self.render,
+            rays,
+            &blocks,
+        );
+        let progress = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("camera job progress"),
+            size: job.progress_bytes(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Ok(CameraJob {
+            job,
+            hits,
+            progress,
+            blocks,
+            width: width as usize,
+            height: height as usize,
+        })
+    }
+
     fn trace_frame(&self, gpu: &Gpu, camera: &Camera) -> Result<(wgpu::Buffer, f64)> {
         let params = self.camera_params(camera)?;
         let (width, height) = (params.width, params.height);
@@ -407,5 +451,93 @@ impl Progress {
             groups,
             blocks_left: w[CTL_WORDS..].to_vec(),
         }
+    }
+}
+
+/// An incremental camera trace: advance a few slices at a time with [`CameraJob::step`],
+/// check which centre-out 8 × 8 blocks finished, and read only those blocks back with
+/// [`CameraJob::read_blocks`] (or the whole image with [`CameraJob::read_hits`]).
+pub struct CameraJob {
+    job: Job,
+    hits: wgpu::Buffer,
+    progress: wgpu::Buffer,
+    blocks: Vec<[u32; 2]>,
+    width: usize,
+    height: usize,
+}
+
+impl CameraJob {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// The 8 × 8 blocks in centre-out order.
+    pub fn blocks(&self) -> &[[u32; 2]] {
+        &self.blocks
+    }
+
+    /// Run `slices` slices and read back progress (including per-block remaining rays).
+    pub fn step(&self, gpu: &Gpu, slices: usize) -> Result<Progress> {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        self.job.encode_slices(&mut enc, slices);
+        self.job.encode_progress(&mut enc, &self.progress, 0);
+        gpu.queue.submit([enc.finish()]);
+        let words = read_mapped(gpu, &self.progress)?;
+        Ok(Progress::from_words(&words))
+    }
+
+    /// Read back the hits of the listed block indices (indices into [`CameraJob::blocks`]).
+    /// Each returned `(block_idx, hits)` holds `bw * bh` hits in row-major order inside that
+    /// block.
+    pub fn read_blocks(&self, gpu: &Gpu, indices: &[usize]) -> Result<Vec<(usize, Vec<Hit>)>> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hit_bytes = (HIT_WORDS * 4) as u64;
+        let mut layout = Vec::with_capacity(indices.len());
+        let mut total_hits = 0usize;
+        for &idx in indices {
+            let [bx, by] = self.blocks[idx];
+            let x0 = (bx * 8) as usize;
+            let y0 = (by * 8) as usize;
+            let bw = (self.width - x0).min(8);
+            let bh = (self.height - y0).min(8);
+            layout.push((idx, x0, y0, bw, bh, total_hits));
+            total_hits += bw * bh;
+        }
+        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("camera blocks readback"),
+            size: (total_hits as u64) * hit_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        for &(_, x0, y0, bw, bh, base) in &layout {
+            let row_bytes = (bw as u64) * hit_bytes;
+            for dy in 0..bh {
+                let src = (((y0 + dy) * self.width + x0) as u64) * hit_bytes;
+                let dst = ((base + dy * bw) as u64) * hit_bytes;
+                enc.copy_buffer_to_buffer(&self.hits, src, &staging, dst, row_bytes);
+            }
+        }
+        gpu.queue.submit([enc.finish()]);
+        let words = read_mapped(gpu, &staging)?;
+        let all = decode_all(&words, total_hits);
+        let mut out = Vec::with_capacity(layout.len());
+        for (idx, _, _, bw, bh, base) in layout {
+            out.push((idx, all[base..base + bw * bh].to_vec()));
+        }
+        Ok(out)
+    }
+
+    /// Read back all `width × height` hits.
+    pub fn read_hits(&self, gpu: &Gpu) -> Result<Vec<Hit>> {
+        let n = self.width * self.height;
+        let words = read_buffer(gpu, &self.hits)?;
+        Ok(decode_all(&words, n))
     }
 }
