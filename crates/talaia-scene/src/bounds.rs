@@ -14,6 +14,19 @@ use talaia::{Aabb, Affine, Geometry, PlacedBox};
 
 use crate::rule::{Matcher, Node};
 
+/// The box around the world's daughters, where they are placed: what a view frames by
+/// default (a world solid is often far larger than what it holds). `None` when they have
+/// no finite box.
+pub fn contents_box(g: &Geometry) -> Option<Aabb> {
+    let clip = g.bounds();
+    let boxes: Vec<Aabb> = g
+        .placements_of(g.world)
+        .iter()
+        .map(|p| g.placed_volume_box(p.volume, &p.transform, &clip).global)
+        .collect();
+    union_box(&boxes).filter(|b| !b.is_empty() && b.is_finite())
+}
+
 /// Call `f(path, volume, world_to_local)` for every instance `m` selects, in depth-first
 /// order (daughters in definition order), the world first. Nesting deeper than
 /// [`MAX_DEPTH`] is not walked.

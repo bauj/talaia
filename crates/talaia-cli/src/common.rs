@@ -27,56 +27,9 @@ pub(crate) struct Loaded {
 /// off): `.gdml` through the GDML reader, `.talaia.json` (the PyROOT exporter's file)
 /// through talaia-root. A `.root` file is refused with the command that exports it.
 pub(crate) fn load(path: &Path, open: &Open) -> Result<Loaded, String> {
-    let name = path.to_string_lossy().to_ascii_lowercase();
-    let text = |bytes: &[u8]| -> Result<String, String> {
-        String::from_utf8(bytes.to_vec()).map_err(|e| format!("{}: {e}", path.display()))
-    };
     let store = talaia_scene::Store::from_env();
-    let (loaded, reader) = if name.ends_with(".gdml") {
-        let key = format!("gdml {}", talaia_gdml::READER_HASH);
-        let l = store.load(path, &key, |bytes| {
-            let doc = talaia_gdml::read_str(&text(bytes)?)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let (g, built) =
-                talaia_gdml::build(&doc).map_err(|e| format!("{}: {e}", path.display()))?;
-            let notices = doc
-                .notices
-                .iter()
-                .map(|n| n.message.clone())
-                .chain(built.into_iter().map(|n| n.message))
-                .collect();
-            Ok(talaia_scene::store::Built {
-                geometry: g,
-                notices,
-            })
-        })?;
-        (l, "gdml")
-    } else if name.ends_with(".json") {
-        let key = format!("root {}", talaia_root::READER_HASH);
-        let l = store.load(path, &key, |bytes| {
-            let doc = talaia_root::read_str(&text(bytes)?)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let (g, built) =
-                talaia_root::build(&doc).map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok(talaia_scene::store::Built {
-                geometry: g,
-                notices: built.into_iter().map(|n| n.message).collect(),
-            })
-        })?;
-        (l, "root")
-    } else if name.ends_with(".root") {
-        return Err(format!(
-            "{}: export it first with ROOT: python3 tools/root-export/export.py {} \
-             -o geometry.talaia.json",
-            path.display(),
-            path.display()
-        ));
-    } else {
-        return Err(format!(
-            "{}: expected a .gdml file or a .talaia.json export",
-            path.display()
-        ));
-    };
+    let (loaded, reader) = talaia_scene::open::open(path, &store)?;
+    let reader = reader.name();
     let talaia_scene::store::Loaded {
         geometry,
         notices,

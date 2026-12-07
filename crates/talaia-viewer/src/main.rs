@@ -1,0 +1,40 @@
+//! `talaia-viewer [FILE] [--backend auto|gpu|cpu]`: the viewer window.
+
+use std::path::PathBuf;
+
+use clap::Parser;
+
+#[derive(Parser)]
+#[command(version, about = "Interactive viewer of GDML and ROOT geometries")]
+struct Args {
+    /// A .gdml file, a .talaia.json export, or a .root file (exported with ROOT,
+    /// found through TALAIA_ROOT). Without one, the start screen.
+    input: Option<PathBuf>,
+    /// Where the 3D view traces: auto (the GPU on a hardware adapter), gpu or cpu.
+    #[arg(long, default_value = "auto")]
+    backend: String,
+    /// Save the window as a PNG once it is traced, then quit.
+    #[arg(long)]
+    screenshot: Option<PathBuf>,
+}
+
+fn main() -> std::process::ExitCode {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let args = Args::parse();
+    let run = talaia_viewer::BackendChoice::parse(&args.backend).and_then(|choice| {
+        talaia_viewer::run(
+            args.input,
+            choice,
+            talaia_viewer::DevOptions {
+                screenshot: args.screenshot,
+            },
+        )
+    });
+    match run {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("talaia-viewer: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

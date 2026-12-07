@@ -199,27 +199,45 @@ impl Store {
             let _ = fs::remove_file(&tmp);
             return false;
         }
-        let Ok(entries) = fs::read_dir(dir) else {
-            return true;
+        self.trim_keeping(Some(entry));
+        true
+    }
+}
+
+impl Store {
+    /// Drop the least recently used entries and ROOT exports beyond the budget: they
+    /// share it.
+    pub fn trim(&self) {
+        self.trim_keeping(None);
+    }
+
+    /// [`Store::trim`], always keeping `keep` (an entry just written).
+    fn trim_keeping(&self, keep: Option<&Path>) {
+        let Some(dir) = &self.dir else { return };
+        let list = |d: &Path, ext: &str| -> Vec<(SystemTime, u64, PathBuf)> {
+            let Ok(entries) = fs::read_dir(d) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == ext))
+                .filter_map(|e| {
+                    let m = e.metadata().ok()?;
+                    Some((m.modified().ok()?, m.len(), e.path()))
+                })
+                .collect()
         };
-        let mut entries: Vec<(SystemTime, u64, PathBuf)> = entries
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == EXT))
-            .filter_map(|e| {
-                let m = e.metadata().ok()?;
-                Some((m.modified().ok()?, m.len(), e.path()))
-            })
-            .collect();
+        let mut entries = list(dir, EXT);
+        entries.extend(list(&dir.join(crate::root_export::EXPORTS), "json"));
         entries.sort_by_key(|e| std::cmp::Reverse(e.0));
         let mut used = 0u64;
         for (_, len, path) in entries {
             used += len;
-            // The newest entry (just written) always stays.
-            if used > self.budget_bytes && used != len {
+            let kept = keep.is_some_and(|k| k == path) || used == len;
+            if used > self.budget_bytes && !kept {
                 let _ = fs::remove_file(path);
             }
         }
-        true
     }
 }
 

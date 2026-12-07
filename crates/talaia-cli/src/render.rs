@@ -13,7 +13,7 @@ use talaia_render::colours::Paint;
 use talaia_render::png::write_png;
 use talaia_render::render::{problem_pixels, render_rgb};
 use talaia_scene::Rule;
-use talaia_scene::bounds::{for_each_placed, union_box};
+use talaia_scene::bounds::for_each_placed;
 use talaia_scene::rule::Matcher;
 
 use crate::args::{Colour, LookArgs};
@@ -197,18 +197,6 @@ fn parse_size(s: &str) -> Result<(usize, usize), String> {
     }
 }
 
-/// The box around the world's daughters, where they are placed: what a view frames by
-/// default (a world solid is often far larger than what it holds).
-fn contents_box(g: &Geometry) -> Option<Aabb> {
-    let clip = g.bounds();
-    let boxes: Vec<Aabb> = g
-        .placements_of(g.world)
-        .iter()
-        .map(|p| g.placed_volume_box(p.volume, &p.transform, &clip).global)
-        .collect();
-    union_box(&boxes).filter(|b| !b.is_empty() && b.is_finite())
-}
-
 impl RenderArgs {
     pub(crate) fn run(self, open: &crate::common::Open) -> Result<u8, String> {
         let (width, height) = parse_size(&self.size)?;
@@ -256,7 +244,7 @@ impl RenderArgs {
                 );
                 b
             }
-            (None, None) => match contents_box(g) {
+            (None, None) => match talaia_scene::contents_box(g) {
                 Some(b) => b,
                 None => region(g, &None)?,
             },

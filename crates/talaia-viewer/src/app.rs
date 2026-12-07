@@ -1,0 +1,589 @@
+//! The application (llevant `app/`), first version: a start screen, loading in the
+//! background, then one fixed layout: the menu bar and tool row on top, the 3D view and
+//! the slice side by side, the inspector on the right and the status bar below.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use talaia::Axis;
+use talaia_render::colours::ColourBy;
+
+use crate::document::{BackendChoice, Document, Where};
+use crate::loading::{self, Loading};
+use crate::scene::Edit;
+use crate::slice::{axis_name, plane_axes};
+use crate::view3d::{PICKED, project};
+use crate::{gizmo, inspector, navigation};
+
+/// Hooks for tests and timings.
+#[derive(Clone, Debug, Default)]
+pub struct DevOptions {
+    /// Save the window as a PNG once traced, then quit.
+    pub screenshot: Option<PathBuf>,
+}
+
+enum Screen {
+    Start { error: Option<String> },
+    Loading { path: PathBuf, task: Loading },
+    Ready(Box<Document>),
+}
+
+pub struct ViewerApp {
+    screen: Screen,
+    choice: BackendChoice,
+    adapter: Option<wgpu::Adapter>,
+    dev: DevOptions,
+    /// The last status message and when it came.
+    message: Option<(String, Instant)>,
+    log: Vec<String>,
+    screenshot_asked: bool,
+    maximised: Option<Where>,
+}
+
+/// The window device's settings: the adapter's own limits, as llevant's.
+pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
+    use egui_wgpu::{WgpuSetup, WgpuSetupCreateNew};
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("talaia viewer"),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    });
+    setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+        let mut ok: Vec<&wgpu::Adapter> = adapters
+            .iter()
+            .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+            .collect();
+        ok.sort_by_key(|a| talaia_gpu::adapter_rank(&a.get_info()));
+        ok.first()
+            .map(|a| (*a).clone())
+            .ok_or_else(|| "no GPU adapter can show the window".to_string())
+    }));
+    egui_wgpu::WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
+}
+
+impl ViewerApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        input: Option<PathBuf>,
+        choice: BackendChoice,
+        dev: DevOptions,
+    ) -> ViewerApp {
+        let adapter = cc.wgpu_render_state.as_ref().map(|rs| rs.adapter.clone());
+        let mut app = ViewerApp {
+            screen: Screen::Start { error: None },
+            choice,
+            adapter,
+            dev,
+            message: None,
+            log: Vec::new(),
+            screenshot_asked: false,
+            maximised: None,
+        };
+        if let Some(p) = input {
+            app.open(p, &cc.egui_ctx);
+        }
+        app
+    }
+
+    fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.say(format!("opening {}", path.display()));
+        let task = loading::start(path.clone(), ctx.clone());
+        self.screen = Screen::Loading { path, task };
+    }
+
+    fn say(&mut self, m: String) {
+        log::info!("{m}");
+        self.log.push(m.clone());
+        if self.log.len() > 50 {
+            self.log.remove(0);
+        }
+        self.message = Some((m, Instant::now()));
+    }
+
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("geometries", &["gdml", "json", "root"])
+            .pick_file()
+        {
+            self.open(p, ctx);
+        }
+    }
+}
+
+impl eframe::App for ViewerApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // Files dropped on the window.
+        if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty())) {
+            self.open(p, &ctx);
+        }
+        self.poll(&ctx);
+        self.menu(ui, &ctx);
+        match &mut self.screen {
+            Screen::Start { error } => {
+                let error = error.clone();
+                start_screen(ui, error.as_deref(), &mut || {});
+                if ui.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.command) {
+                    self.open_dialog(&ctx);
+                }
+            }
+            Screen::Loading { path, task } => {
+                let step = task.progress().step();
+                let secs = task.started().elapsed().as_secs_f64();
+                let mut cancel = false;
+                egui::CentralPanel::default_margins().show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() * 0.35);
+                        ui.heading(format!("Opening {}", path.display()));
+                        ui.add(egui::Spinner::new());
+                        ui.label(format!("{step} {secs:.1} s"));
+                        cancel = ui.button("Cancel").clicked();
+                    });
+                });
+                if cancel {
+                    self.screen = Screen::Start { error: None };
+                }
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Screen::Ready(_) => self.document_ui(ui, &ctx),
+        }
+        self.dev_hooks(&ctx);
+    }
+}
+
+impl ViewerApp {
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Screen::Loading { task, .. } = &self.screen
+            && let Some(r) = task.poll().pop()
+        {
+            match r {
+                Ok(o) => {
+                    let g = &o.geometry;
+                    self.say(format!(
+                        "opened {} ({} volumes, {} placements) in {:.2} s{}",
+                        o.path.display(),
+                        g.volumes.len(),
+                        g.placements.len(),
+                        o.seconds,
+                        if o.cached { " from the cache" } else { "" }
+                    ));
+                    let title = format!(
+                        "talaia: {}",
+                        o.path
+                            .file_name()
+                            .map_or_else(|| o.path.display().to_string(), |n| {
+                                n.to_string_lossy().into()
+                            })
+                    );
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                    let doc = Document::new(
+                        o.path,
+                        o.geometry,
+                        o.looks,
+                        o.notices,
+                        ctx,
+                        self.choice,
+                        self.adapter.clone(),
+                    );
+                    self.screen = Screen::Ready(Box::new(doc));
+                }
+                Err(e) => {
+                    self.say(e.clone());
+                    self.screen = Screen::Start { error: Some(e) };
+                }
+            }
+        }
+        if let Screen::Ready(doc) = &mut self.screen {
+            doc.poll(ctx);
+            let news: Vec<String> = doc.messages.drain(..).collect();
+            for m in news {
+                self.say(m);
+            }
+        }
+    }
+
+    fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut open = false;
+        egui::Panel::top("menu").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Open…  Ctrl+O").clicked() {
+                        open = true;
+                        ui.close();
+                    }
+                    if ui.button("Quit").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                if let Screen::Ready(doc) = &mut self.screen {
+                    ui.menu_button("Edit", |ui| {
+                        let u = doc.history.undo_name().map(|n| format!("Undo {n}"));
+                        if ui
+                            .add_enabled(u.is_some(), egui::Button::new(u.unwrap_or("Undo".into())))
+                            .clicked()
+                        {
+                            doc.undo();
+                        }
+                        let r = doc.history.redo_name().map(|n| format!("Redo {n}"));
+                        if ui
+                            .add_enabled(r.is_some(), egui::Button::new(r.unwrap_or("Redo".into())))
+                            .clicked()
+                        {
+                            doc.redo();
+                        }
+                    });
+                }
+            });
+        });
+        if open || ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.command) {
+            self.open_dialog(ctx);
+        }
+    }
+
+    fn document_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Screen::Ready(doc) = &mut self.screen else {
+            return;
+        };
+        // Undo and redo, Esc.
+        let (undo, redo, esc) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Z) && i.modifiers.command && !i.modifiers.shift,
+                (i.key_pressed(egui::Key::Z) && i.modifiers.command && i.modifiers.shift)
+                    || (i.key_pressed(egui::Key::Y) && i.modifiers.command),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if !ctx.egui_wants_keyboard_input() {
+            if undo {
+                doc.undo();
+            }
+            if redo {
+                doc.redo();
+            }
+            if esc {
+                doc.clear_pick();
+            }
+        }
+        // Tool row.
+        egui::Panel::top("tools").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Colour");
+                let mut by = doc.colour_by();
+                egui::ComboBox::from_id_salt("colour")
+                    .selected_text(by.name())
+                    .show_ui(ui, |ui| {
+                        for b in [
+                            ColourBy::Volume,
+                            ColourBy::Material,
+                            ColourBy::Depth,
+                            ColourBy::Realistic,
+                        ] {
+                            ui.selectable_value(&mut by, b, b.name());
+                        }
+                    });
+                if by != doc.colour_by() {
+                    doc.apply(Edit::Colour(by));
+                }
+            });
+        });
+        // Status bar.
+        let message = self
+            .message
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(8))
+            .map(|(m, _)| m.clone());
+        let log = &self.log;
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let s = doc.view3d.stats;
+                    let chip = format!(
+                        "{}{}",
+                        doc.view3d.backend_name(),
+                        if doc.gpu_pending() { " (GPU compiling…)" } else { "" }
+                    );
+                    ui.label(egui::RichText::new(chip).small()).on_hover_text(format!(
+                        "preview {:.1} ms ({} so far), full {:.1} ms ({}), composing {:.1} ms\n\
+                         preview scale {} (GPU) / {} (CPU)",
+                        1e3 * s.preview_s,
+                        s.previews,
+                        1e3 * s.full_s,
+                        s.fulls,
+                        1e3 * s.compose_s,
+                        doc.view3d.preview_scale_gpu,
+                        doc.view3d.preview_scale_cpu
+                    ));
+                    ui.separator();
+                    if let Some(m) = &message {
+                        ui.label(m).on_hover_text(log.join("\n"));
+                    } else if !log.is_empty() {
+                        ui.weak("log").on_hover_text(log.join("\n"));
+                    }
+                    ui.separator();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let text = match &doc.hovered {
+                            Some((_, p)) => {
+                                let g = &doc.g;
+                                let mut t = talaia::describe(g, &p.label);
+                                if let Some(talaia::geometry::VolumeKind::Solid { material, .. }) =
+                                    p.label.volume(g).map(|v| &g.volumes[v as usize].kind)
+                                {
+                                    t += &format!("  ·  {}", g.materials[*material as usize].name);
+                                }
+                                t
+                            }
+                            None => "—".into(),
+                        };
+                        ui.add(egui::Label::new(egui::RichText::new(text).monospace()).truncate());
+                    });
+                });
+            });
+        });
+        // Inspector.
+        egui::Panel::right("inspector")
+            .resizable(true)
+            .default_size(320.0)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                if let Some(inspector::Asked::Ancestor(n)) =
+                    inspector::ui(ui, &doc.g, doc.picked.as_ref())
+                {
+                    doc.pick_ancestor(n);
+                }
+            });
+        // The views.
+        let maximised = &mut self.maximised;
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            let gap = 4.0;
+            let (left, right) = match *maximised {
+                Some(Where::View3d) => (Some(rect), None),
+                Some(Where::Slice) => (None, Some(rect)),
+                None => {
+                    let mid = rect.center().x;
+                    (
+                        Some(egui::Rect::from_min_max(rect.min, egui::pos2(mid - gap, rect.max.y))),
+                        Some(egui::Rect::from_min_max(egui::pos2(mid + gap, rect.min.y), rect.max)),
+                    )
+                }
+            };
+            if let Some(r) = left {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                view3d_ui(&mut child, doc, maximised);
+            }
+            if let Some(r) = right {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                slice_ui(&mut child, doc, maximised);
+            }
+        });
+        if doc.busy() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn dev_hooks(&mut self, ctx: &egui::Context) {
+        let Some(out) = self.dev.screenshot.clone() else {
+            return;
+        };
+        let shot = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = shot {
+            let [w, h] = img.size;
+            let rgb: Vec<u8> = img.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
+            match talaia_render::png::write_png(&out, w, h, &rgb) {
+                Ok(()) => eprintln!("wrote {}", out.display()),
+                Err(e) => eprintln!("{e}"),
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let ready = match &self.screen {
+            Screen::Ready(doc) => !doc.busy() && doc.view3d.shot().is_some(),
+            Screen::Start { error: Some(e) } => {
+                eprintln!("{e}");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                false
+            }
+            _ => false,
+        };
+        if ready && !self.screenshot_asked {
+            self.screenshot_asked = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+        ctx.request_repaint_after(Duration::from_millis(30));
+    }
+}
+
+fn start_screen(ui: &mut egui::Ui, error: Option<&str>, _open: &mut dyn FnMut()) {
+    egui::CentralPanel::default_margins().show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.3);
+            ui.heading("talaia");
+            ui.label("Open a geometry: File → Open… (Ctrl+O), or drop a .gdml, .talaia.json or .root file on the window.");
+            if let Some(e) = error {
+                ui.add_space(12.0);
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+        });
+    });
+}
+
+/// A view's header: its name, its own controls, and maximise.
+fn header(
+    ui: &mut egui::Ui,
+    which: Where,
+    maximised: &mut Option<Where>,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        add(ui);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let full = *maximised == Some(which);
+            if ui
+                .small_button(if full { "Restore" } else { "Maximise" })
+                .clicked()
+            {
+                *maximised = if full { None } else { Some(which) };
+            }
+        });
+    });
+}
+
+fn view3d_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>) {
+    let mut fit = false;
+    header(ui, Where::View3d, maximised, |ui| {
+        ui.strong("3D");
+        fit = ui.small_button("Fit").clicked();
+        let mut ortho = doc.orbit.state.ortho;
+        if ui.toggle_value(&mut ortho, "Ortho").changed() {
+            doc.orbit.state.ortho = ortho;
+        }
+    });
+    let rect = ui.available_rect_before_wrap();
+    let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+    let ppp = ui.ctx().pixels_per_point();
+    let (w, h) = (
+        ((rect.width() * ppp).round() as usize).max(1),
+        ((rect.height() * ppp).round() as usize).max(1),
+    );
+    if fit || doc.fit_pending {
+        doc.fit_3d(w as f64 / h as f64);
+        doc.fit_pending = false;
+    }
+    let over_gizmo = gizmo::ui(ui, rect, &mut doc.orbit);
+    if !over_gizmo {
+        navigation::navigate_3d(ui, &response, rect, doc);
+    }
+    let cam = doc.camera_for(w, h);
+    doc.camera = Some(cam.clone());
+    let pixel = |pos: egui::Pos2| -> Option<(usize, usize)> {
+        let x = ((pos.x - rect.min.x) * ppp).floor();
+        let y = ((pos.y - rect.min.y) * ppp).floor();
+        (x >= 0.0 && y >= 0.0 && (x as usize) < w && (y as usize) < h)
+            .then_some((x as usize, y as usize))
+    };
+    if !over_gizmo {
+        if let Some((i, j)) = response.hover_pos().and_then(pixel) {
+            doc.pick_3d(i, j, false);
+        } else if matches!(doc.hovered, Some((Where::View3d, _))) {
+            doc.hovered = None;
+        }
+        if response.clicked_by(egui::PointerButton::Primary)
+            && let Some((i, j)) = response.interact_pointer_pos().and_then(pixel)
+        {
+            doc.pick_3d(i, j, true);
+        }
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        0.0,
+        egui::Color32::from_rgb(
+            crate::view3d::BACKGROUND[0],
+            crate::view3d::BACKGROUND[1],
+            crate::view3d::BACKGROUND[2],
+        ),
+    );
+    let look = doc.look_3d();
+    doc.view3d.frame(&painter, rect, cam.clone(), look);
+    // The picked instance's box, and the pivot of a drag.
+    let to_screen = |p: talaia::Vec3| {
+        project(&cam, p).map(|[x, y]| egui::pos2(rect.min.x + x as f32 / ppp, rect.min.y + y as f32 / ppp))
+    };
+    if let Some(b) = doc.picked.as_ref().and_then(|p| p.world_box) {
+        let corner = |k: usize| {
+            [
+                if k & 1 == 0 { b.lo[0] } else { b.hi[0] },
+                if k & 2 == 0 { b.lo[1] } else { b.hi[1] },
+                if k & 4 == 0 { b.lo[2] } else { b.hi[2] },
+            ]
+        };
+        let c = egui::Color32::from_rgb(PICKED[0], PICKED[1], PICKED[2]);
+        for a in 0..8usize {
+            for bit in [1usize, 2, 4] {
+                let bb = a | bit;
+                if bb == a {
+                    continue;
+                }
+                if let (Some(p), Some(q)) = (to_screen(corner(a)), to_screen(corner(bb))) {
+                    painter.line_segment([p, q], egui::Stroke::new(3.0, egui::Color32::BLACK));
+                    painter.line_segment([p, q], egui::Stroke::new(1.5, c));
+                }
+            }
+        }
+    }
+    if let Some(p) = doc.drag_pivot.and_then(to_screen) {
+        painter.circle_stroke(p, 5.0, egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 150, 255)));
+    }
+}
+
+fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>) {
+    let rect = ui.available_rect_before_wrap();
+    let aspect = (rect.width() / rect.height().max(1.0)) as f64;
+    header(ui, Where::Slice, maximised, |ui| {
+        ui.strong("Slice");
+        let mut axis = doc.slice.state.axis;
+        for (a, n) in [(Axis::X, "x"), (Axis::Y, "y"), (Axis::Z, "z")] {
+            ui.selectable_value(&mut axis, a, n);
+        }
+        if axis != doc.slice.state.axis {
+            doc.slice.set_axis(axis, aspect);
+        }
+        let (lo, hi) = doc.slice.at_range();
+        let span = (hi - lo).abs().max(1.0);
+        ui.add(
+            egui::DragValue::new(&mut doc.slice.state.at)
+                .speed(span / 500.0)
+                .suffix(" mm")
+                .max_decimals(3),
+        )
+        .on_hover_text(format!(
+            "where the plane cuts {} (drag, or PageUp / PageDown over the slice)",
+            axis_name(axis.index())
+        ));
+        if ui.small_button("Fit").clicked() {
+            doc.slice.fit(aspect);
+        }
+        let (a, b) = plane_axes(axis);
+        ui.weak(format!("{} right, {} up", axis_name(a), axis_name(b)));
+    });
+    let look = doc.look_slice();
+    let events = doc.slice.ui(ui, look);
+    if let Some(p) = events.hovered {
+        doc.pick_slice(p, false);
+    } else if matches!(doc.hovered, Some((Where::Slice, _))) {
+        doc.hovered = None;
+    }
+    if let Some(p) = events.clicked {
+        doc.pick_slice(p, true);
+    }
+}

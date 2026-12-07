@@ -1,0 +1,379 @@
+//! The 3D view (llevant `view3d/`): a camera's first hits traced by a backend in
+//! batches, a reduced-scale preview while the camera moves and the whole view at full
+//! resolution once it stops, composed into an image with the pick highlighted.
+//!
+//! First version (design note 2026-11-25): a fixed preview scale (no scheduler, no
+//! reprojection), and the image composed on the CPU from the hits (`talaia-render`'s
+//! flat shading, as `talaia render`); the G-buffer and its GPU passes come later.
+
+pub mod backend;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use talaia::hit::NO_HIT;
+use talaia::{Camera, Geometry, Hits, Vec3};
+use talaia_render::colours::{ColourBy, Paint};
+use talaia_render::looks::Looks;
+use talaia_render::render::render_rgb;
+
+use crate::tasks::Latest;
+use backend::{Batch, Landed, TraceBackend};
+
+/// Yellow of the selection, as llevant's.
+pub const PICKED: [u8; 3] = [255, 214, 10];
+const HOVERED: [u8; 3] = [255, 255, 255];
+/// The views' background, dark as the window (`talaia render` draws on white).
+pub const BACKGROUND: [u8; 3] = [24, 24, 27];
+
+/// What the composed image shows besides the hits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub by: ColourBy,
+    /// Every copy of this volume tinted (the GPU's hits hold no paths, so not one
+    /// instance alone; its box is drawn over the image instead).
+    pub picked_volume: Option<u32>,
+    pub hovered_volume: Option<u32>,
+}
+
+/// A traced camera: its hits, kept to compose again without tracing.
+pub struct Shot {
+    pub generation: u64,
+    pub camera: Camera,
+    pub preview: bool,
+    pub hits: Hits,
+    /// The volume each label is in (`u32::MAX`: none).
+    volumes: Vec<u32>,
+}
+
+/// Timings of the last batches, for the backend chip.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub preview_s: f64,
+    pub full_s: f64,
+    pub previews: u64,
+    pub fulls: u64,
+    pub compose_s: f64,
+}
+
+pub struct View3d {
+    g: Arc<Geometry>,
+    looks: Arc<Looks>,
+    backend: Box<dyn TraceBackend>,
+    generation: u64,
+    /// The full-resolution camera last asked for, and whether its full batch was sent.
+    asked: Option<Camera>,
+    full_sent: bool,
+    shot: Option<Arc<Shot>>,
+    look: Option<Look>,
+    composed_for: Option<(u64, bool, Look)>,
+    composing: Option<(u64, bool, Look)>,
+    composer: Latest<(u64, bool, Look, egui::ColorImage, f64)>,
+    texture: Option<egui::TextureHandle>,
+    /// Scale of previews on the GPU and the CPU.
+    pub preview_scale_gpu: f64,
+    pub preview_scale_cpu: f64,
+    pub stats: Stats,
+    notices: Vec<String>,
+    repaint: Option<egui::Context>,
+}
+
+impl View3d {
+    pub fn new(
+        g: Arc<Geometry>,
+        looks: Arc<Looks>,
+        backend: Box<dyn TraceBackend>,
+        repaint: Option<egui::Context>,
+    ) -> View3d {
+        View3d {
+            g,
+            looks,
+            backend,
+            generation: 0,
+            asked: None,
+            full_sent: false,
+            shot: None,
+            look: None,
+            composed_for: None,
+            composing: None,
+            composer: Latest::new("compose-3d", repaint.clone()),
+            texture: None,
+            preview_scale_gpu: 0.5,
+            preview_scale_cpu: 0.25,
+            stats: Stats::default(),
+            notices: Vec::new(),
+            repaint,
+        }
+    }
+
+    pub fn backend_name(&self) -> String {
+        self.backend.name()
+    }
+
+    pub fn on_gpu(&self) -> bool {
+        self.backend.is_gpu()
+    }
+
+    /// Trace with `b` from now on (the GPU, once its shader is compiled); the view is
+    /// traced again.
+    pub fn set_backend(&mut self, b: Box<dyn TraceBackend>) {
+        self.backend = b;
+        self.asked = None;
+    }
+
+    /// Notices to show (a backend that failed), taken.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// Working: a batch in flight or waiting, or an image not composed yet.
+    pub fn busy(&self) -> bool {
+        self.backend.busy() || !self.full_sent || self.composed_for.map(|c| (c.0, c.1))
+            != self.shot.as_ref().map(|s| (s.generation, s.preview))
+    }
+
+    /// The last shot landed.
+    pub fn shot(&self) -> Option<&Arc<Shot>> {
+        self.shot.as_ref()
+    }
+
+    /// One frame: ask for what `camera` (at the view's full size in pixels) needs, take
+    /// what landed, compose, and draw the image over `rect`.
+    pub fn frame(&mut self, painter: &egui::Painter, rect: egui::Rect, camera: Camera, look: Look) {
+        self.look = Some(look);
+        self.ask(camera);
+        self.land();
+        self.compose();
+        if let Some(t) = &self.texture {
+            painter.image(
+                t.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+    }
+
+    fn ask(&mut self, camera: Camera) {
+        if self.asked.as_ref() != Some(&camera) {
+            // Moving (or a first view): a preview of the whole view.
+            self.generation += 1;
+            let s = if self.backend.is_gpu() {
+                self.preview_scale_gpu
+            } else {
+                self.preview_scale_cpu
+            };
+            let mut low = camera.clone();
+            low.width = ((camera.width as f64 * s).round() as usize).max(1);
+            low.height = ((camera.height as f64 * s).round() as usize).max(1);
+            self.backend.cancel_full_before(self.generation);
+            self.backend.start(Batch {
+                generation: self.generation,
+                camera: low,
+                preview: true,
+            });
+            self.asked = Some(camera);
+            self.full_sent = false;
+        } else if !self.full_sent {
+            // Still for a frame: the whole view at full resolution.
+            self.backend.start(Batch {
+                generation: self.generation,
+                camera,
+                preview: false,
+            });
+            self.full_sent = true;
+        }
+    }
+
+    fn land(&mut self) {
+        for l in self.backend.poll() {
+            match l {
+                Landed::Done(f) => {
+                    if f.preview {
+                        self.stats.preview_s = f.seconds;
+                        self.stats.previews += 1;
+                    } else {
+                        self.stats.full_s = f.seconds;
+                        self.stats.fulls += 1;
+                    }
+                    // An older preview is still worth showing over nothing newer; a
+                    // preview never replaces the full image of its own camera.
+                    let keep = self.shot.as_ref().is_some_and(|s| {
+                        s.generation > f.generation
+                            || (s.generation == f.generation && !s.preview && f.preview)
+                    });
+                    if keep {
+                        continue;
+                    }
+                    log::debug!(
+                        "{} {}×{} traced in {:.1} ms",
+                        if f.preview { "preview" } else { "full" },
+                        f.camera.width,
+                        f.camera.height,
+                        1e3 * f.seconds
+                    );
+                    let g = &self.g;
+                    let volumes = f
+                        .hits
+                        .labels
+                        .iter()
+                        .map(|l| l.volume(g).unwrap_or(u32::MAX))
+                        .collect();
+                    self.shot = Some(Arc::new(Shot {
+                        generation: f.generation,
+                        camera: f.camera,
+                        preview: f.preview,
+                        hits: f.hits,
+                        volumes,
+                    }));
+                }
+                Landed::Failed(why) => {
+                    self.notices
+                        .push(format!("{} failed, tracing on the CPU: {why}", self.backend.name()));
+                    self.backend = Box::new(backend::CpuBackend::new(
+                        self.g.clone(),
+                        self.repaint.clone(),
+                    ));
+                    self.asked = None;
+                }
+            }
+        }
+    }
+
+    fn compose(&mut self) {
+        if let Some((generation, preview, look, image, secs)) = self.composer.latest() {
+            self.stats.compose_s = secs;
+            match &mut self.texture {
+                Some(t) => t.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    if let Some(ctx) = &self.repaint {
+                        self.texture =
+                            Some(ctx.load_texture("view3d", image, egui::TextureOptions::LINEAR));
+                    }
+                }
+            }
+            self.composed_for = Some((generation, preview, look));
+        }
+        let (Some(shot), Some(look)) = (self.shot.clone(), self.look) else {
+            return;
+        };
+        let key = (shot.generation, shot.preview, look);
+        if self.composed_for == Some(key) || self.composing == Some(key) {
+            return;
+        }
+        self.composing = Some(key);
+        let g = self.g.clone();
+        let looks = self.looks.clone();
+        self.composer.send(move || {
+            let t = Instant::now();
+            let image = compose(&g, &looks, &shot, look);
+            (key.0, key.1, key.2, image, t.elapsed().as_secs_f64())
+        });
+    }
+}
+
+/// The image of `shot`: shaded as `talaia render` (flat, or realistic with `looks`), the
+/// picked volume tinted and outlined in yellow, the hovered one outlined in white.
+pub fn compose(g: &Geometry, looks: &Looks, shot: &Shot, look: Look) -> egui::ColorImage {
+    let paint = Paint::new(g, look.by).with_looks(looks);
+    let cam = &shot.camera;
+    let mut rgb = render_rgb(&paint, &shot.hits, cam);
+    let (w, h) = (cam.width, cam.height);
+    // Flat colours sit on the window's background; realistic ones keep their sky.
+    for (k, &id) in shot.hits.ids.iter().enumerate() {
+        if id == NO_HIT && look.by != ColourBy::Realistic {
+            rgb[3 * k..3 * k + 3].copy_from_slice(&BACKGROUND);
+        }
+    }
+    let vol = |k: usize| -> u32 {
+        let id = shot.hits.ids[k];
+        if id == NO_HIT {
+            u32::MAX
+        } else {
+            shot.volumes[id as usize]
+        }
+    };
+    let is = |k: usize, v: Option<u32>| v.is_some_and(|v| vol(k) == v);
+    if look.picked_volume.is_some() || look.hovered_volume.is_some() {
+        let mut out = rgb.clone();
+        for j in 0..h {
+            for i in 0..w {
+                let k = j * w + i;
+                let edge_of = |v: Option<u32>| {
+                    let here = is(k, v);
+                    let differs = |q: usize| is(q, v) != here;
+                    (i + 1 < w && differs(k + 1))
+                        || (i > 0 && differs(k - 1))
+                        || (j + 1 < h && differs(k + w))
+                        || (j > 0 && differs(k - w))
+                };
+                let px = &mut out[3 * k..3 * k + 3];
+                if is(k, look.picked_volume) {
+                    for c in 0..3 {
+                        px[c] = ((u16::from(rgb[3 * k + c]) + u16::from(PICKED[c])) / 2) as u8;
+                    }
+                }
+                if look.picked_volume.is_some() && edge_of(look.picked_volume) {
+                    px.copy_from_slice(&PICKED);
+                } else if look.hovered_volume != look.picked_volume
+                    && look.hovered_volume.is_some()
+                    && edge_of(look.hovered_volume)
+                {
+                    px.copy_from_slice(&HOVERED);
+                }
+            }
+        }
+        rgb = out;
+    }
+    egui::ColorImage::from_rgb([w, h], &rgb)
+}
+
+/// Where `p` is in an image of `camera`, in pixels (x right, y down), if in front of
+/// the eye.
+pub fn project(camera: &Camera, p: Vec3) -> Option<[f64; 2]> {
+    let [f, r, u] = camera.basis();
+    let d = [0, 1, 2].map(|i| p[i] - camera.eye[i]);
+    let dot = |a: Vec3, b: Vec3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let z = dot(d, f);
+    let aspect = camera.width as f64 / camera.height as f64;
+    let (x, y) = match camera.ortho {
+        Some(hh) => (dot(d, r) / (0.5 * hh), dot(d, u) / (0.5 * hh)),
+        None => {
+            if z <= 0.0 {
+                return None;
+            }
+            let h = (0.5 * camera.fov_deg).to_radians().tan();
+            (dot(d, r) / (z * h), dot(d, u) / (z * h))
+        }
+    };
+    Some([
+        (x / aspect + 1.0) * 0.5 * camera.width as f64,
+        (1.0 - y) * 0.5 * camera.height as f64,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use talaia::{Aabb, Cutaway};
+
+    #[test]
+    fn project_inverts_pixel_rays() {
+        let b = Aabb {
+            lo: [-10.0; 3],
+            hi: [10.0; 3],
+        };
+        let o = crate::camera::Orbit::fit(&b, 1.5);
+        for ortho in [false, true] {
+            let mut o = o;
+            o.state.ortho = ortho;
+            let cam = o.camera(300, 200, Cutaway::none());
+            for &(i, j) in &[(0usize, 0usize), (150, 100), (299, 17), (40, 199)] {
+                let p = cam.point(i, j, 0.7 * o.state.distance);
+                let [x, y] = project(&cam, p).expect("in front");
+                assert!((x - (i as f64 + 0.5)).abs() < 1e-6, "{x} {i}");
+                assert!((y - (j as f64 + 0.5)).abs() < 1e-6, "{y} {j}");
+            }
+        }
+    }
+}

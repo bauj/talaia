@@ -10,6 +10,8 @@ license.workspace = true
 bitcode = { version = "0.6.9", features = ["serde"] }
 blake3 = { version = "1.8.5", features = ["rayon"] }
 talaia = { path = "../talaia" }
+talaia-gdml = { path = "../talaia-gdml" }
+talaia-root = { path = "../talaia-root" }
 memmap2 = "0.9.11"
 
 [lints]

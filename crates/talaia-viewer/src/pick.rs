@@ -1,0 +1,116 @@
+//! Exact picks on the CPU (llevant `pick.rs`): what is at a pixel of the 3D view (its
+//! first visible hit) or at a point of the slice (located). A pick is one **instance**:
+//! the full path from the world (design note 2026-11-25).
+
+use talaia::geometry::VolumeKind;
+use talaia::{Aabb, Affine, Camera, Geometry, Label, Status, Vec3, Visibility};
+
+/// What is at a place, exactly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picked {
+    pub label: Label,
+    /// The point picked: the hit in 3D, the point of the plane in the slice.
+    pub point: Vec3,
+    /// The instance's box in the world frame (for an inside label).
+    pub world_box: Option<Aabb>,
+}
+
+impl Picked {
+    fn new(g: &Geometry, label: Label, point: Vec3) -> Picked {
+        let world_box = (label.status == Status::Inside)
+            .then(|| instance_box(g, &label.path))
+            .flatten();
+        Picked {
+            label,
+            point,
+            world_box,
+        }
+    }
+
+    /// The volume holding the point, when inside one.
+    pub fn volume(&self, g: &Geometry) -> Option<u32> {
+        self.label.volume(g)
+    }
+}
+
+/// The first visible hit through pixel `(i, j)` of `camera`, with what the 3D view
+/// shows: `None` over the background.
+pub fn pick_pixel(g: &Geometry, camera: &Camera, i: usize, j: usize) -> Option<Picked> {
+    if i >= camera.width || j >= camera.height {
+        return None;
+    }
+    let vis = Visibility::solid(g);
+    let hits = g.pixel_hits(camera, &[(i, j)], &vis).ok()?;
+    let label = hits.label(0)?.clone();
+    let point = camera.point(i, j, hits.t[0]);
+    Some(Picked::new(g, label, point))
+}
+
+/// What is at `p` (a point of the slice).
+pub fn pick_point(g: &Geometry, p: Vec3) -> Picked {
+    Picked::new(g, g.locate_point(p), p)
+}
+
+/// World → local of the instance at `path`.
+pub fn world_to_local(g: &Geometry, path: &[u32]) -> Affine {
+    let mut t = Affine::IDENTITY;
+    for &p in path {
+        t = g.placements[p as usize].transform.compose(&t);
+    }
+    t
+}
+
+/// The box of the instance at `path` in the world frame: its solid bounded where it is
+/// placed, within the boxes of what holds it.
+pub fn instance_box(g: &Geometry, path: &[u32]) -> Option<Aabb> {
+    let mut t = Affine::IDENTITY;
+    let mut clip = Aabb::INFINITE;
+    let mut b = g.placed_volume_box(g.world, &t, &clip).global;
+    for &p in path {
+        if !matches!(g.volumes[parent_volume(g, p)].kind, VolumeKind::Assembly) {
+            clip = b;
+        }
+        let pl = &g.placements[p as usize];
+        t = pl.transform.compose(&t);
+        b = g.placed_volume_box(pl.volume, &t, &clip).global;
+    }
+    (!b.is_empty() && b.is_finite()).then_some(b)
+}
+
+/// The volume that holds placement `p` (its mother): found from the placement ranges.
+fn parent_volume(g: &Geometry, p: u32) -> usize {
+    g.volumes
+        .iter()
+        .position(|v| v.placements.contains(&p))
+        .unwrap_or(g.world as usize)
+}
+
+/// How many placements in the whole geometry place volume `v`.
+pub fn placements_of(g: &Geometry, v: u32) -> usize {
+    g.placements.iter().filter(|p| p.volume == v).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use talaia::testkit;
+
+    #[test]
+    fn a_located_point_is_inside_its_instance_box() {
+        for seed in 0..30 {
+            let g = testkit::scene(seed);
+            for p in testkit::points(&g, seed, 200) {
+                let pk = pick_point(&g, p);
+                if pk.label.status != Status::Inside {
+                    continue;
+                }
+                let bx = pk.world_box.expect("an inside instance has a box");
+                assert!(
+                    (0..3).all(|i| bx.lo[i] - 1e-6 <= p[i] && p[i] <= bx.hi[i] + 1e-6),
+                    "seed {seed}: {p:?} outside {bx:?} of {:?}",
+                    pk.label
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,36 @@
+[package]
+name = "talaia-viewer"
+description = "Interactive viewer of GDML and ROOT geometries: 3D views and exact 2D slices, built on talaia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "talaia_viewer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "talaia-viewer"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+egui = "0.36"
+egui-wgpu = "0.36"
+rfd = "0.17"
+talaia = { path = "../talaia" }
+talaia-gpu = { path = "../talaia-gpu" }
+talaia-render = { path = "../talaia-render" }
+talaia-scene = { path = "../talaia-scene" }
+wgpu = "30.0.1"
+rayon = "1.12.0"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+talaia = { path = "../talaia", features = ["testkit"] }
