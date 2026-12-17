@@ -162,8 +162,8 @@ Decided 2026-11-25 (user): the viewer runs the PyROOT exporter itself.
 - **The script**: `tools/root-export/export.py` is embedded in the binary
   (`include_str!`), written to the cache directory when run, so an installed viewer does
   not need the repository.
-- **Running it**: `bash -c 'source "$1" >/dev/null 2>&1 || exit 97; shift; exec python3 -s -P "$@"'`
-  (or `python3 -s -P SCRIPT IN -o OUT` in case 2) as a child process with `cwd` set to the
+- **Running it**: `bash -c 'source "$1" >/dev/null 2>&1 || exit 97; shift; PYTHONSAFEPATH=1 exec python3 -s "$@"'`
+  (or `PYTHONSAFEPATH=1 python3 -s SCRIPT IN -o OUT` in case 2) as a child process with `cwd` set to the
   exports directory and `PYTHON*` environment variables cleared (`PYTHONPATH` kept in case 2,
   set only by `thisroot.sh` in case 1; `-I` cannot be used because it ignores `PYTHONPATH`,
   which `thisroot.sh` sets for PyROOT). Its stderr is kept for the error message. The loading

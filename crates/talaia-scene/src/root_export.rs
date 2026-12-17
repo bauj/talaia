@@ -38,8 +38,10 @@ pub fn find_root() -> Result<Root, String> {
 /// Clear `PYTHON*` environment variables on `cmd`, optionally keeping `PYTHONPATH`
 /// (needed when running a `python3` whose caller already sourced `thisroot.sh`).
 /// `-I` cannot be used because it ignores `PYTHONPATH`, which `thisroot.sh` sets for
-/// PyROOT; `-s -P` + this cleanup + setting `current_dir` to the exports dir isolates
-/// Python as far as ROOT allows.
+/// PyROOT; `-P` fails on Python < 3.11 (`Unknown option: -P`), so we pass `-s` and
+/// `PYTHONSAFEPATH=1` (which Python 3.11+ honours and older Python ignores, while
+/// `export.py` drops `sys.path[0]` itself), plus this cleanup and `current_dir` set
+/// to the exports dir.
 fn strip_python_env(cmd: &mut Command, keep_pythonpath: bool) {
     for (k, _) in std::env::vars_os() {
         let name = k.to_string_lossy();
@@ -69,7 +71,12 @@ pub fn find_root_with(talaia_root: Option<OsString>, python: &Path) -> Result<Ro
     let mut cmd = Command::new(python);
     strip_python_env(&mut cmd, true);
     let ok = cmd
-        .args(["-s", "-P", "-c", "import ROOT"])
+        .env("PYTHONSAFEPATH", "1")
+        .args([
+            "-s",
+            "-c",
+            "import sys; sys.path = [p for p in sys.path if p]; import ROOT",
+        ])
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -197,7 +204,9 @@ fn run(
             let mut c = Command::new("bash");
             strip_python_env(&mut c, false);
             c.arg("-c")
-                .arg(r#"source "$1" >/dev/null 2>&1 || exit 97; shift; exec python3 -s -P "$@""#)
+                .arg(
+                    r#"source "$1" >/dev/null 2>&1 || exit 97; shift; PYTHONSAFEPATH=1 exec python3 -s "$@""#,
+                )
                 .arg("talaia-export")
                 .arg(abs(sh));
             c
@@ -205,7 +214,7 @@ fn run(
         Root::Python(py) => {
             let mut c = Command::new(py);
             strip_python_env(&mut c, true);
-            c.args(["-s", "-P"]);
+            c.env("PYTHONSAFEPATH", "1").arg("-s");
             c
         }
     };
@@ -387,6 +396,78 @@ with open(out, "w") as f:
             body.contains(work_dir.to_str().unwrap()),
             "expected cwd in work_dir, got {body}"
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn works_with_python_older_than_3_11_without_dash_p() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("py310");
+        let bin = d.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let py = bin.join("python3");
+        // Reject `-P` just like Python < 3.11 does, require `PYTHONSAFEPATH=1`, and
+        // write the requested `-o` file when run as the exporter.
+        fs::write(
+            &py,
+            r#"#!/bin/sh
+for a in "$@"; do
+    if [ "$a" = "-P" ]; then
+        echo "Unknown option: -P" >&2
+        exit 2
+    fi
+done
+if [ "$PYTHONSAFEPATH" != "1" ]; then
+    echo "missing PYTHONSAFEPATH=1" >&2
+    exit 3
+fi
+out=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ]; then
+        out="$2"
+        shift 2
+        continue
+    fi
+    shift
+done
+if [ -n "$out" ]; then
+    printf '{}' > "$out"
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(find_root_with(None, &py), Ok(Root::Python(py.clone())));
+
+        let out_py = d.join("out_py.talaia.json");
+        run(
+            &Root::Python(py),
+            &d,
+            Path::new("export.py"),
+            Path::new("x.root"),
+            &out_py,
+            &|| false,
+        )
+        .unwrap();
+        assert!(out_py.is_file());
+
+        let thisroot = d.join("thisroot.sh");
+        fs::write(&thisroot, format!("export PATH=\"{}:$PATH\"\n", bin.display())).unwrap();
+        let out_sh = d.join("out_sh.talaia.json");
+        run(
+            &Root::ThisRoot(thisroot),
+            &d,
+            Path::new("export.py"),
+            Path::new("x.root"),
+            &out_sh,
+            &|| false,
+        )
+        .unwrap();
+        assert!(out_sh.is_file());
+
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -34,11 +34,21 @@ Shapes and volumes are told apart by object, not by name or number: division cel
 TGeoVolumeMulti share both.
 """
 
+import sys
+
+if (
+    __name__ == "__main__"
+    and not getattr(sys.flags, "safe_path", False)
+    and not sys.flags.isolated
+    and sys.path
+):
+    # Python < 3.11 ignores PYTHONSAFEPATH; drop the prepended script/cwd entry.
+    sys.path.pop(0)
+
 import argparse
 import json
 import os
 import pathlib
-import sys
 
 FORMAT_VERSION = 1
 
