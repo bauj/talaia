@@ -21,7 +21,10 @@ pub(crate) struct ViewArgs {
 }
 
 impl ViewArgs {
-    pub(crate) fn run(self) -> Result<u8, String> {
+    pub(crate) fn run(
+        self,
+        root_materials: Option<talaia_scene::open::MaterialSource>,
+    ) -> Result<u8, String> {
         let choice = talaia_viewer::BackendChoice::parse(&self.backend)?;
         talaia_viewer::run(
             self.input,
@@ -29,6 +32,7 @@ impl ViewArgs {
             talaia_viewer::DevOptions {
                 screenshot: self.screenshot,
                 orbit: self.orbit,
+                root_materials,
             },
         )?;
         Ok(0)

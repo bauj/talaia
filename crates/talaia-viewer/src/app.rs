@@ -11,9 +11,10 @@ use talaia::view::short_name;
 use talaia::Axis;
 use talaia_render::colours::ColourBy;
 use talaia_scene::Rule;
+use talaia_scene::open::MaterialSource;
 
 use crate::document::{BackendChoice, Document, Where, with_contents};
-use crate::loading::{self, Loading};
+use crate::loading::{self, LoadOutcome, Loading, RootChoice};
 use crate::scene::Edit;
 use crate::settings::Settings;
 use crate::sidebar::{self, SidebarAction, SidebarState};
@@ -29,6 +30,8 @@ pub struct DevOptions {
     /// Orbit smoothly for this many seconds, then wait for full resolution, report
     /// timings on stderr and quit.
     pub orbit: Option<f64>,
+    /// If set, skip the ROOT materials popup and always use this source.
+    pub root_materials: Option<MaterialSource>,
 }
 
 enum OrbitPhase {
@@ -53,6 +56,10 @@ enum OrbitPhase {
 enum Screen {
     Start { error: Option<String> },
     Loading { path: PathBuf, task: Loading },
+    ChooseRootMaterials {
+        choice: RootChoice,
+        selected: MaterialSource,
+    },
     Ready(Box<Document>),
 }
 
@@ -149,9 +156,17 @@ impl ViewerApp {
         }
     }
 
+    pub fn awaiting_root_materials(&self) -> bool {
+        matches!(self.screen, Screen::ChooseRootMaterials { .. })
+    }
+
     fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
         self.say(format!("opening {}", path.display()));
-        let task = loading::start(path.clone(), ctx.clone());
+        let root_materials = self.dev.root_materials.or_else(|| {
+            (self.dev.screenshot.is_some() || self.dev.orbit.is_some())
+                .then_some(MaterialSource::Material)
+        });
+        let task = loading::start(path.clone(), root_materials, ctx.clone());
         self.screen = Screen::Loading { path, task };
     }
 
@@ -221,6 +236,85 @@ impl eframe::App for ViewerApp {
                 }
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
+            Screen::ChooseRootMaterials { choice, selected } => {
+                egui::CentralPanel::default_margins().show(ui, |_| {});
+                let mut confirm = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                let file_name = choice
+                    .path
+                    .file_name()
+                    .map_or_else(|| choice.path.display().to_string(), |n| {
+                        n.to_string_lossy().into_owned()
+                    });
+                let mat_count = choice.summary.material_names.len();
+                let med_count = choice.summary.medium_names.len();
+                let mat_samples = sample_names(&choice.summary.material_names);
+                let med_samples = sample_names(&choice.summary.medium_names);
+                egui::Window::new(format!("ROOT materials — {file_name}"))
+                    .id(egui::Id::new("root_materials_popup"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(&ctx, |ui| {
+                        ui.set_min_width(420.0);
+                        ui.label("How should Talaia name materials for this geometry?");
+                        ui.add_space(8.0);
+                        ui.radio_value(
+                            selected,
+                            MaterialSource::Material,
+                            format!(
+                                "Material (TGeoMaterial) — {} {}",
+                                mat_count,
+                                if mat_count == 1 { "name" } else { "names" }
+                            ),
+                        );
+                        if !mat_samples.is_empty() {
+                            ui.indent("mat_samples", |ui| {
+                                ui.weak(mat_samples);
+                            });
+                        }
+                        ui.add_space(6.0);
+                        ui.radio_value(
+                            selected,
+                            MaterialSource::Medium,
+                            format!(
+                                "Medium (TGeoMedium) — {} {}",
+                                med_count,
+                                if med_count == 1 { "name" } else { "names" }
+                            ),
+                        );
+                        if !med_samples.is_empty() {
+                            ui.indent("med_samples", |ui| {
+                                ui.weak(med_samples);
+                            });
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Open").clicked() {
+                                        confirm = true;
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        cancel = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                if cancel {
+                    self.screen = Screen::Start { error: None };
+                } else if confirm {
+                    let prev =
+                        std::mem::replace(&mut self.screen, Screen::Start { error: None });
+                    if let Screen::ChooseRootMaterials { choice, selected } = prev {
+                        let path = choice.path.clone();
+                        let task = loading::finish_root(choice, selected, ctx.clone());
+                        self.screen = Screen::Loading { path, task };
+                    }
+                }
+            }
             Screen::Ready(_) => self.document_ui(ui, &ctx),
         }
         let ui_ms = frame_start.elapsed().as_secs_f64() * 1e3;
@@ -241,7 +335,13 @@ impl ViewerApp {
             && let Some(r) = task.poll().pop()
         {
             match r {
-                Ok(o) => {
+                Ok(LoadOutcome::ChooseRootMaterials(choice)) => {
+                    self.screen = Screen::ChooseRootMaterials {
+                        choice,
+                        selected: MaterialSource::Material,
+                    };
+                }
+                Ok(LoadOutcome::Opened(o)) => {
                     let g = &o.geometry;
                     self.say(format!(
                         "opened {} ({} volumes, {} placements) in {:.2} s{}",
@@ -1054,5 +1154,18 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
     if doc.scene.hiding.hides_more_than_air() && ui.button("Show all  Alt+H").clicked() {
         doc.apply(Edit::ShowAll);
         ui.close();
+    }
+}
+
+fn sample_names(names: &[String]) -> String {
+    const LIMIT: usize = 5;
+    if names.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<&str> = names.iter().take(LIMIT).map(|s| short_name(s)).collect();
+    if names.len() > LIMIT {
+        format!("e.g. {}, …", shown.join(", "))
+    } else {
+        format!("e.g. {}", shown.join(", "))
     }
 }

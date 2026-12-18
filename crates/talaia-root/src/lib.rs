@@ -9,7 +9,9 @@
 pub mod build;
 pub mod model;
 
-pub use build::{BuildNotice, build};
+pub use build::{
+    BuildNotice, MaterialSource, MaterialSummary, build, build_with, material_summary,
+};
 pub use model::Document;
 
 /// Read an exporter file.

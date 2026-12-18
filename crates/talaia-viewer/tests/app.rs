@@ -109,7 +109,14 @@ fn open_orbit_pick_inspector_undo_and_backend_switch() {
             ViewerApp::new(cc, Some(path.clone()), BackendChoice::Auto, DevOptions::default())
         });
 
-    // 1. Opens and finishes GPU prepare (switching from CPU to GPU when hardware adapter).
+    // 1. Opens: rootgeom.talaia.json has medium "Root Material" != material "Al",
+    //    so the ROOT materials popup appears first; clicking Open uses Material.
+    step_until(&mut h, "ROOT materials popup", |a| {
+        a.awaiting_root_materials() || a.document().is_some() || a.error().is_some()
+    });
+    assert!(h.state().awaiting_root_materials(), "expected ROOT materials popup");
+    h.get_by_label("Open").click();
+    h.run_steps(2);
     step_until(&mut h, "geometry to load", |a| {
         a.document().is_some() || a.error().is_some()
     });
@@ -296,4 +303,80 @@ fn open_orbit_pick_inspector_undo_and_backend_switch() {
     // Esc clears rule selection too.
     shortcut(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
     assert!(h.state().document().unwrap().selection.is_none());
+}
+
+#[test]
+fn root_materials_popup_medium_and_skip_when_identical() {
+    let _one = serial();
+    // 1. Choosing Medium in the popup names materials from TGeoMedium ("Root Material").
+    let path = test_data("talaia-root/tests/data/rootgeom.talaia.json");
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(900.0, 600.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(
+                cc,
+                Some(path.clone()),
+                BackendChoice::Cpu,
+                DevOptions::default(),
+            )
+        });
+    step_until(&mut h, "ROOT materials popup", |a| {
+        a.awaiting_root_materials() || a.document().is_some() || a.error().is_some()
+    });
+    assert!(h.state().awaiting_root_materials());
+    h.get_by_label("Medium (TGeoMedium) — 2 names").click();
+    h.step();
+    h.get_by_label("Open").click();
+    h.run_steps(2);
+    step_until(&mut h, "geometry in medium mode", |a| {
+        a.document().is_some() || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+    let doc = h.state().document().unwrap();
+    assert!(
+        doc.g.materials.iter().any(|m| m.name == "Root Material"),
+        "expected TGeoMedium name in materials: {:?}",
+        doc.g.materials.iter().map(|m| &m.name).collect::<Vec<_>>()
+    );
+    assert!(
+        !doc.g.materials.iter().any(|m| m.name == "Al"),
+        "expected TGeoMaterial name Al to be replaced by medium name"
+    );
+
+    // 2. When every volume's medium matches its material name, the popup is skipped.
+    let identical_path = std::env::temp_dir().join(format!(
+        "talaia_identical_medium_{}.talaia.json",
+        std::process::id()
+    ));
+    let json = r#"{"format":"talaia-root","version":1,"root":"6.40.02","source":"id.root","units":{"length":"cm","angle":"deg","density":"g/cm3"},"top":0,"shapes":[{"name":"B","root_class":"TGeoBBox","kind":"box","dx":10.0,"dy":10.0,"dz":10.0,"origin":[0.0,0.0,0.0]}],"materials":[{"name":"Al","density":2.7,"a":26.98,"z":13.0,"state":1,"temperature":293.15,"elements":[]}],"volumes":[{"name":"TOP","shape":0,"material":0,"medium":"Al","nodes":[],"division":null}]}"#;
+    std::fs::write(&identical_path, json).unwrap();
+    let p2 = identical_path.clone();
+    let mut h2 = Harness::builder()
+        .with_size(egui::vec2(900.0, 600.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(
+                cc,
+                Some(p2.clone()),
+                BackendChoice::Cpu,
+                DevOptions::default(),
+            )
+        });
+    step_until(&mut h2, "identical medium geometry to open directly", |a| {
+        assert!(
+            !a.awaiting_root_materials(),
+            "popup should be skipped when medium names match material names"
+        );
+        a.document().is_some() || a.error().is_some()
+    });
+    let _ = std::fs::remove_file(&identical_path);
+    assert!(h2.state().error().is_none(), "{:?}", h2.state().error());
+    assert!(
+        h2.state()
+            .document()
+            .unwrap()
+            .g
+            .materials
+            .iter()
+            .any(|m| m.name == "Al")
+    );
 }

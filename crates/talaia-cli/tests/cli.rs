@@ -62,6 +62,39 @@ fn info_counts_what_the_geometry_holds() {
 }
 
 #[test]
+fn root_materials_flag_switches_between_material_and_medium() {
+    let o_mat = talaia(&["materials", &root(), "--format", "json"]);
+    assert_eq!(o_mat.status.code(), Some(0));
+    let v_mat = json(&o_mat);
+    let names_mat: Vec<&str> = v_mat["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert!(names_mat.contains(&"Al"), "{names_mat:?}");
+    assert!(!names_mat.contains(&"Root Material"), "{names_mat:?}");
+
+    let o_med = talaia(&[
+        "materials",
+        &root(),
+        "--root-materials",
+        "medium",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o_med.status.code(), Some(0));
+    let v_med = json(&o_med);
+    let med_entry = v_med["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"].as_str() == Some("Root Material"))
+        .expect("expected Root Material in medium mode");
+    assert_eq!(med_entry["density"].as_f64(), Some(2.7));
+}
+
+#[test]
 fn locate_gives_labels_in_every_format() {
     // The centre of the first ellipsoid, and the world beside it.
     let o = talaia(&[

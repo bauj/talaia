@@ -19,21 +19,34 @@ struct Args {
     /// Orbit for this many seconds, then refine to full resolution, print timings and quit.
     #[arg(long)]
     orbit: Option<f64>,
+    /// For ROOT inputs, skip the popup and name materials from `material` or `medium`.
+    #[arg(long)]
+    root_materials: Option<String>,
 }
 
 fn main() -> std::process::ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = Args::parse();
-    let run = talaia_viewer::BackendChoice::parse(&args.backend).and_then(|choice| {
-        talaia_viewer::run(
-            args.input,
-            choice,
-            talaia_viewer::DevOptions {
-                screenshot: args.screenshot,
-                orbit: args.orbit,
-            },
-        )
-    });
+    let run = talaia_viewer::BackendChoice::parse(&args.backend)
+        .and_then(|choice| {
+            let root_materials = args
+                .root_materials
+                .as_deref()
+                .map(talaia_scene::open::MaterialSource::parse)
+                .transpose()?;
+            Ok((choice, root_materials))
+        })
+        .and_then(|(choice, root_materials)| {
+            talaia_viewer::run(
+                args.input,
+                choice,
+                talaia_viewer::DevOptions {
+                    screenshot: args.screenshot,
+                    orbit: args.orbit,
+                    root_materials,
+                },
+            )
+        });
     match run {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {

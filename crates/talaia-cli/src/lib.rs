@@ -20,7 +20,7 @@ mod view;
 
 use clap::{Parser, Subcommand};
 
-use args::Format;
+use args::{Format, RootMaterials};
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +36,10 @@ struct Cli {
     /// holds (a name as written, or without ROOT's 0x… suffix).
     #[arg(long, global = true)]
     volume: Option<String>,
+    /// For ROOT inputs, name materials from TGeoMaterial (`material`) or TGeoMedium
+    /// (`medium`, keeping the underlying material's density and composition).
+    #[arg(long, global = true)]
+    root_materials: Option<RootMaterials>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -82,7 +86,11 @@ where
     };
     let cmd = cli.cmd;
     let json = cmd.json();
-    let open = common::Open { volume: cli.volume };
+    let root_materials_opt = cli.root_materials.map(Into::into);
+    let open = common::Open {
+        volume: cli.volume,
+        root_materials: root_materials_opt.unwrap_or_default(),
+    };
     // A pool for this run only, so every call in one process gets the threads it asks
     // for.
     let result = match cli.threads {
@@ -90,8 +98,8 @@ where
             .num_threads(n)
             .build()
             .map_err(|e| format!("--threads: {e}"))
-            .and_then(|pool| pool.install(move || run(cmd, &open))),
-        None => run(cmd, &open),
+            .and_then(|pool| pool.install(move || run(cmd, &open, root_materials_opt))),
+        None => run(cmd, &open, root_materials_opt),
     };
     match result {
         Ok(code) => code,
@@ -124,7 +132,12 @@ impl Cmd {
     }
 }
 
-fn run(cmd: Cmd, open: &common::Open) -> Result<u8, String> {
+fn run(
+    cmd: Cmd,
+    open: &common::Open,
+    #[cfg_attr(not(feature = "viewer"), allow(unused_variables))]
+    root_materials_opt: Option<talaia_scene::open::MaterialSource>,
+) -> Result<u8, String> {
     match cmd {
         Cmd::Info(a) => a.run(open),
         Cmd::Bbox(a) => a.run(open),
@@ -135,6 +148,6 @@ fn run(cmd: Cmd, open: &common::Open) -> Result<u8, String> {
         Cmd::Check(a) => a.run(open),
         Cmd::Materials(a) => a.run(open),
         #[cfg(feature = "viewer")]
-        Cmd::View(a) => a.run(),
+        Cmd::View(a) => a.run(root_materials_opt),
     }
 }

@@ -9,6 +9,8 @@ use talaia::{Aabb, Geometry};
 pub(crate) struct Open {
     /// `--volume`: a logical volume opened as the world.
     pub(crate) volume: Option<String>,
+    /// `--root-materials`: whether ROOT inputs name materials from `TGeoMaterial` or `TGeoMedium`.
+    pub(crate) root_materials: talaia_scene::open::MaterialSource,
 }
 
 /// A geometry with what its reader and build had to say.
@@ -28,7 +30,13 @@ pub(crate) struct Loaded {
 /// through talaia-root. A `.root` file is refused with the command that exports it.
 pub(crate) fn load(path: &Path, open: &Open) -> Result<Loaded, String> {
     let store = talaia_scene::Store::from_env();
-    let (loaded, reader) = talaia_scene::open::open(path, &store)?;
+    let (loaded, reader) = talaia_scene::open::open_with(
+        path,
+        &store,
+        talaia_scene::open::OpenOptions {
+            root_materials: open.root_materials,
+        },
+    )?;
     let reader = reader.name();
     let talaia_scene::store::Loaded {
         geometry,

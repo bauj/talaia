@@ -84,3 +84,21 @@ impl From<OutlineBy> for Outlines {
         }
     }
 }
+
+/// Which ROOT object names materials for `.talaia.json` / `.root` inputs.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum RootMaterials {
+    /// `TGeoMaterial::GetName()` (default).
+    Material,
+    /// `TGeoMedium::GetName()`, keeping the underlying `TGeoMaterial`'s density and elements.
+    Medium,
+}
+
+impl From<RootMaterials> for talaia_scene::open::MaterialSource {
+    fn from(m: RootMaterials) -> Self {
+        match m {
+            RootMaterials::Material => Self::Material,
+            RootMaterials::Medium => Self::Medium,
+        }
+    }
+}

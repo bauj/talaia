@@ -6,7 +6,16 @@
 
 use std::path::Path;
 
+pub use talaia_root::{MaterialSource, MaterialSummary};
+
 use crate::store::{Built, Loaded, Store};
+
+/// Options that affect how an input is built into a geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenOptions {
+    /// Which ROOT object (`TGeoMaterial` or `TGeoMedium`) names materials for ROOT inputs.
+    pub root_materials: MaterialSource,
+}
 
 /// Which reader read an input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,8 +59,17 @@ pub fn export_command(path: &Path) -> String {
     )
 }
 
-/// Read and build the input at `path`, or read it back from `store`.
+/// Read and build the input at `path` with default options, or read it back from `store`.
 pub fn open(path: &Path, store: &Store) -> Result<(Loaded, Reader), String> {
+    open_with(path, store, OpenOptions::default())
+}
+
+/// Read and build the input at `path` with `options`, or read it back from `store`.
+pub fn open_with(
+    path: &Path,
+    store: &Store,
+    options: OpenOptions,
+) -> Result<(Loaded, Reader), String> {
     let text = |bytes: &[u8]| -> Result<String, String> {
         String::from_utf8(bytes.to_vec()).map_err(|e| format!("{}: {e}", path.display()))
     };
@@ -76,10 +94,14 @@ pub fn open(path: &Path, store: &Store) -> Result<(Loaded, Reader), String> {
             Ok((l, Reader::Gdml))
         }
         Some(Reader::Root) => {
-            let key = format!("root {}", talaia_root::READER_HASH);
+            let key = match options.root_materials {
+                MaterialSource::Material => format!("root {}", talaia_root::READER_HASH),
+                MaterialSource::Medium => format!("root {} medium", talaia_root::READER_HASH),
+            };
             let l = store.load(path, &key, |bytes| {
                 let doc = talaia_root::read_str(&text(bytes)?).map_err(|e| at(&e))?;
-                let (g, built) = talaia_root::build(&doc).map_err(|e| at(&e))?;
+                let (g, built) =
+                    talaia_root::build_with(&doc, options.root_materials).map_err(|e| at(&e))?;
                 Ok(Built {
                     geometry: g,
                     notices: built.into_iter().map(|n| n.message).collect(),
@@ -97,4 +119,10 @@ pub fn open(path: &Path, store: &Store) -> Result<(Loaded, Reader), String> {
             path.display()
         )),
     }
+}
+
+/// Inspect `TGeoMaterial` vs `TGeoMedium` names in a `.talaia.json` export.
+pub fn root_material_summary(path: &Path) -> Result<MaterialSummary, String> {
+    let doc = talaia_root::read_file(path)?;
+    Ok(talaia_root::material_summary(&doc))
 }

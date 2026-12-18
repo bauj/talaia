@@ -5,6 +5,8 @@
 //! Volumes keep the document's indices. A shape becomes one engine solid, or two for a
 //! box with an origin offset (the box, then the box moved to its origin).
 
+use std::collections::{HashMap, HashSet};
+
 use talaia::Affine;
 use talaia::geometry::{self, Builder, Geometry};
 use talaia::solid::{BoolOp as EOp, Phi, Solid, XSection, ZPlane};
@@ -293,9 +295,123 @@ fn convert(k: &ShapeKind, ids: &[u32]) -> Result<Solid, String> {
     })
 }
 
-/// Build the engine's geometry. Fails on references the exporter cannot write, an
-/// unknown format version, or matrices that are not invertible.
+/// Which ROOT object names a volume's material in talaia.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MaterialSource {
+    /// `TGeoMaterial::GetName()` (default).
+    #[default]
+    Material,
+    /// `TGeoMedium::GetName()`, keeping the underlying `TGeoMaterial`'s density and
+    /// element composition.
+    Medium,
+}
+
+impl MaterialSource {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "material" => Ok(Self::Material),
+            "medium" => Ok(Self::Medium),
+            _ => Err(format!(
+                "unknown ROOT material source `{s}` (expected `material` or `medium`)"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Material => "material",
+            Self::Medium => "medium",
+        }
+    }
+}
+
+/// Summary of `TGeoMaterial` vs `TGeoMedium` names used by solid volumes in a document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterialSummary {
+    /// Distinct `TGeoMaterial` names used by solid volumes, in first-seen order.
+    pub material_names: Vec<String>,
+    /// Distinct `TGeoMedium` names used by solid volumes (falling back to the material
+    /// name when a volume has no medium name), in first-seen order.
+    pub medium_names: Vec<String>,
+    /// `true` if at least one solid volume's medium name differs from its material name.
+    pub differs: bool,
+}
+
+/// Inspect the `TGeoMaterial` and `TGeoMedium` names used by solid volumes in `doc`.
+pub fn material_summary(doc: &Document) -> MaterialSummary {
+    let mut material_names = Vec::new();
+    let mut medium_names = Vec::new();
+    let mut seen_mat = HashSet::new();
+    let mut seen_med = HashSet::new();
+    let mut differs = false;
+    for v in &doc.volumes {
+        if v.shape.is_none() {
+            continue;
+        }
+        let mat_name = v
+            .material
+            .and_then(|i| doc.materials.get(i))
+            .map(|m| m.name.as_str());
+        let med_name = v.medium.as_deref().filter(|s| !s.is_empty());
+        let effective_med = med_name.or(mat_name);
+        if effective_med != mat_name {
+            differs = true;
+        }
+        if let Some(name) = mat_name
+            && seen_mat.insert(name)
+        {
+            material_names.push(name.to_owned());
+        }
+        if let Some(name) = effective_med
+            && seen_med.insert(name)
+        {
+            medium_names.push(name.to_owned());
+        }
+    }
+    MaterialSummary {
+        material_names,
+        medium_names,
+        differs,
+    }
+}
+
+fn add_root_material(b: &mut Builder, name: &str, m: &crate::model::Material) -> u32 {
+    let id = b.add_material(name);
+    b.set_density(id, Some(m.density));
+    // A mixture by its elements' mass fractions, else its own Z (design.md,
+    // section 4). Z 0 is ROOT's vacuum, and a fractional Z an average over
+    // elements the file does not give: no composition.
+    let whole = |z: f64| {
+        let n = z.round();
+        ((1.0..=118.0).contains(&n) && (z - n).abs() < 1e-3).then_some(n as u32)
+    };
+    if m.elements.is_empty() {
+        if let Some(z) = whole(m.z) {
+            b.set_elements(id, [(z, 1.0)]);
+        }
+    } else if let Some(e) = m
+        .elements
+        .iter()
+        .map(|e| whole(e.z).map(|z| (z, e.w)))
+        .collect::<Option<Vec<_>>>()
+    {
+        b.set_elements(id, e);
+    }
+    id
+}
+
+/// Build the engine's geometry using `TGeoMaterial` names. Fails on references the
+/// exporter cannot write, an unknown format version, or matrices that are not invertible.
 pub fn build(doc: &Document) -> Result<(Geometry, Vec<BuildNotice>), String> {
+    build_with(doc, MaterialSource::Material)
+}
+
+/// Build the engine's geometry, naming materials from `source` (`TGeoMaterial` or
+/// `TGeoMedium`).
+pub fn build_with(
+    doc: &Document,
+    source: MaterialSource,
+) -> Result<(Geometry, Vec<BuildNotice>), String> {
     if doc.format != "talaia-root" {
         return Err(format!("format {:?} is not talaia-root", doc.format));
     }
@@ -362,48 +478,66 @@ pub fn build(doc: &Document) -> Result<(Geometry, Vec<BuildNotice>), String> {
         ids.push(id);
     }
     let no_medium = b.add_material("(no medium)");
-    let materials: Vec<u32> = doc
-        .materials
-        .iter()
-        .map(|m| {
-            let id = b.add_material(&m.name);
-            b.set_density(id, Some(m.density));
-            // A mixture by its elements' mass fractions, else its own Z (design.md,
-            // section 4). Z 0 is ROOT's vacuum, and a fractional Z an average over
-            // elements the file does not give: no composition.
-            let whole = |z: f64| {
-                let n = z.round();
-                ((1.0..=118.0).contains(&n) && (z - n).abs() < 1e-3).then_some(n as u32)
-            };
-            if m.elements.is_empty() {
-                if let Some(z) = whole(m.z) {
-                    b.set_elements(id, [(z, 1.0)]);
-                }
-            } else if let Some(e) = m
-                .elements
-                .iter()
-                .map(|e| whole(e.z).map(|z| (z, e.w)))
-                .collect::<Option<Vec<_>>>()
-            {
-                b.set_elements(id, e);
-            }
-            id
-        })
-        .collect();
+    let materials: Vec<u32> = match source {
+        MaterialSource::Material => doc
+            .materials
+            .iter()
+            .map(|m| add_root_material(&mut b, &m.name, m))
+            .collect(),
+        MaterialSource::Medium => Vec::new(),
+    };
+    let mut medium_materials: HashMap<(String, Option<usize>), u32> = HashMap::new();
     for v in &doc.volumes {
         let kind = match v.shape {
             None => geometry::VolumeKind::Assembly,
-            Some(s) => geometry::VolumeKind::Solid {
-                solid: *ids
-                    .get(s)
-                    .ok_or_else(|| format!("volume {}: shape {s} does not exist", v.name))?,
-                material: match v.material {
-                    None => no_medium,
-                    Some(m) => *materials
-                        .get(m)
-                        .ok_or_else(|| format!("volume {}: material {m} does not exist", v.name))?,
-                },
-            },
+            Some(s) => {
+                let material = match source {
+                    MaterialSource::Material => match v.material {
+                        None => no_medium,
+                        Some(m) => *materials.get(m).ok_or_else(|| {
+                            format!("volume {}: material {m} does not exist", v.name)
+                        })?,
+                    },
+                    MaterialSource::Medium => {
+                        let med_name = v.medium.as_deref().filter(|s| !s.is_empty());
+                        match v.material {
+                            Some(m_idx) => {
+                                let m = doc.materials.get(m_idx).ok_or_else(|| {
+                                    format!("volume {}: material {m_idx} does not exist", v.name)
+                                })?;
+                                let name = med_name.unwrap_or(&m.name);
+                                let key = (name.to_owned(), Some(m_idx));
+                                if let Some(&id) = medium_materials.get(&key) {
+                                    id
+                                } else {
+                                    let id = add_root_material(&mut b, name, m);
+                                    medium_materials.insert(key, id);
+                                    id
+                                }
+                            }
+                            None => match med_name {
+                                Some(name) => {
+                                    let key = (name.to_owned(), None);
+                                    if let Some(&id) = medium_materials.get(&key) {
+                                        id
+                                    } else {
+                                        let id = b.add_material(name);
+                                        medium_materials.insert(key, id);
+                                        id
+                                    }
+                                }
+                                None => no_medium,
+                            },
+                        }
+                    }
+                };
+                geometry::VolumeKind::Solid {
+                    solid: *ids
+                        .get(s)
+                        .ok_or_else(|| format!("volume {}: shape {s} does not exist", v.name))?,
+                    material,
+                }
+            }
         };
         b.add_volume(geometry::Volume {
             name: v.name.clone(),
@@ -434,4 +568,172 @@ pub fn build(doc: &Document) -> Result<(Geometry, Vec<BuildNotice>), String> {
     }
     let g = b.build(doc.top as u32)?;
     Ok((g, notices))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Element, Material, Node, Shape, Units, Volume};
+
+    fn sample_doc(volumes: Vec<Volume>, materials: Vec<Material>) -> Document {
+        Document {
+            format: "talaia-root".into(),
+            version: crate::model::VERSION,
+            root: "6.40/02".into(),
+            source: "test.root".into(),
+            units: Units {
+                length: "cm".into(),
+                angle: "deg".into(),
+                density: "g/cm3".into(),
+            },
+            top: 0,
+            shapes: vec![Shape {
+                name: "B".into(),
+                root_class: "TGeoBBox".into(),
+                runtime: false,
+                kind: ShapeKind::Box {
+                    dx: 10.0,
+                    dy: 10.0,
+                    dz: 10.0,
+                    origin: [0.0; 3],
+                },
+            }],
+            materials,
+            volumes,
+        }
+    }
+
+    fn mat(name: &str, density: f64, z: f64) -> Material {
+        Material {
+            name: name.into(),
+            density,
+            a: z * 2.0,
+            z,
+            state: 1,
+            temperature: 293.15,
+            elements: vec![Element {
+                name: name.into(),
+                z,
+                a: z * 2.0,
+                w: 1.0,
+            }],
+        }
+    }
+
+    fn vol(name: &str, material: Option<usize>, medium: Option<&str>, nodes: Vec<Node>) -> Volume {
+        Volume {
+            name: name.into(),
+            shape: Some(0),
+            material,
+            medium: medium.map(str::to_owned),
+            nodes,
+            division: None,
+        }
+    }
+
+    #[test]
+    fn summary_identical_when_medium_matches_material() {
+        let doc = sample_doc(
+            vec![
+                vol("World", Some(0), Some("Air"), vec![]),
+                vol("Inner", Some(1), Some("Iron"), vec![]),
+                vol("Fallback", Some(1), None, vec![]),
+            ],
+            vec![mat("Air", 0.0012, 7.0), mat("Iron", 7.87, 26.0)],
+        );
+        let s = material_summary(&doc);
+        assert!(!s.differs);
+        assert_eq!(s.material_names, vec!["Air", "Iron"]);
+        assert_eq!(s.medium_names, vec!["Air", "Iron"]);
+    }
+
+    #[test]
+    fn medium_mode_uses_medium_names_and_keeps_material_properties() {
+        let doc = sample_doc(
+            vec![
+                vol(
+                    "World",
+                    Some(0),
+                    Some("WorldAir"),
+                    vec![
+                        Node {
+                            name: "A_1".into(),
+                            copy: 1,
+                            volume: 1,
+                            matrix: None,
+                            many: false,
+                        },
+                        Node {
+                            name: "B_1".into(),
+                            copy: 1,
+                            volume: 2,
+                            matrix: None,
+                            many: false,
+                        },
+                        Node {
+                            name: "C_1".into(),
+                            copy: 1,
+                            volume: 3,
+                            matrix: None,
+                            many: false,
+                        },
+                        Node {
+                            name: "D_1".into(),
+                            copy: 1,
+                            volume: 4,
+                            matrix: None,
+                            many: false,
+                        },
+                    ],
+                ),
+                // Two volumes sharing (medium="ActiveSi", material=1)
+                vol("A", Some(1), Some("ActiveSi"), vec![]),
+                vol("B", Some(1), Some("ActiveSi"), vec![]),
+                // Same medium name "ActiveSi" but different underlying material (material=2)
+                vol("C", Some(2), Some("ActiveSi"), vec![]),
+                // Missing medium name falls back to material name
+                vol("D", Some(1), Some(""), vec![]),
+            ],
+            vec![
+                mat("Air", 0.0012, 7.0),
+                mat("Silicon", 2.33, 14.0),
+                mat("Copper", 8.96, 29.0),
+            ],
+        );
+
+        let s = material_summary(&doc);
+        assert!(s.differs);
+        assert_eq!(s.material_names, vec!["Air", "Silicon", "Copper"]);
+        assert_eq!(s.medium_names, vec!["WorldAir", "ActiveSi", "Silicon"]);
+
+        let (g, _) = build_with(&doc, MaterialSource::Medium).unwrap();
+        let mat_of = |vi: usize| {
+            let geometry::VolumeKind::Solid { material, .. } = g.volumes[vi].kind else {
+                panic!("expected solid");
+            };
+            (material, &g.materials[material as usize])
+        };
+
+        let (_, m_world) = mat_of(0);
+        assert_eq!(m_world.name, "WorldAir");
+        assert_eq!(m_world.density, Some(0.0012));
+
+        let (id_a, m_a) = mat_of(1);
+        let (id_b, _) = mat_of(2);
+        let (id_c, m_c) = mat_of(3);
+        let (_, m_d) = mat_of(4);
+
+        assert_eq!(id_a, id_b);
+        assert_eq!(m_a.name, "ActiveSi");
+        assert_eq!(m_a.density, Some(2.33));
+        assert_eq!(m_a.elements, vec![(14, 1.0)]);
+
+        assert_ne!(id_a, id_c);
+        assert_eq!(m_c.name, "ActiveSi");
+        assert_eq!(m_c.density, Some(8.96));
+        assert_eq!(m_c.elements, vec![(29, 1.0)]);
+
+        assert_eq!(m_d.name, "Silicon");
+        assert_eq!(m_d.density, Some(2.33));
+    }
 }
