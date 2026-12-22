@@ -135,21 +135,32 @@ pub fn status_name(s: Status) -> &'static str {
     }
 }
 
-/// Whether a stretch is empty space (`Outside`, `OnSurface`, or — when `stop_at_air` is
-/// true — an air/vacuum/gas material).
-fn is_stop_stretch(g: &Geometry, s: &Stretch, stop_at_air: bool) -> bool {
+/// Whether a stretch is non-solid empty space (`Outside`, `OnSurface`, or air/vacuum/gas),
+/// used to skip leading slivers and trim trailing empty space.
+fn is_empty_stretch(g: &Geometry, s: &Stretch) -> bool {
     match s.status {
         Status::Outside | Status::OnSurface => true,
-        Status::Inside => {
-            if !stop_at_air {
-                return false;
-            }
-            match s.material {
-                Some(m) => is_gas(&g.materials[m as usize]),
-                None => true,
-            }
-        }
+        Status::Inside => match s.material {
+            Some(m) => is_gas(&g.materials[m as usize]),
+            None => true,
+        },
         Status::Overlap | Status::Unsupported | Status::TooDeep => false,
+    }
+}
+
+/// Whether a stretch stops a "Through layers" trace. `Status::OnSurface` is a boundary
+/// sliver between two volumes and never stops the ray.
+fn is_stop_stretch(g: &Geometry, s: &Stretch, stop_at_air: bool) -> bool {
+    if !stop_at_air {
+        return false;
+    }
+    match s.status {
+        Status::Outside => true,
+        Status::Inside => match s.material {
+            Some(m) => is_gas(&g.materials[m as usize]),
+            None => true,
+        },
+        Status::OnSurface | Status::Overlap | Status::Unsupported | Status::TooDeep => false,
     }
 }
 
@@ -236,7 +247,7 @@ pub fn through_layers(
     let first = r
         .stretches
         .iter()
-        .position(|s| !is_stop_stretch(g, s, true) && s.length() > 1e-6)?;
+        .position(|s| !is_empty_stretch(g, s) && s.length() > 1e-6)?;
     let end = r.stretches[first..]
         .iter()
         .position(|s| is_stop_stretch(g, s, stop_at_air))
@@ -253,12 +264,10 @@ pub fn through_layers(
     } else {
         Some("outside".to_string())
     };
-    // When not stopping at air, trim any trailing gas/air stretches right before Outside.
+    // Trim any trailing empty/on-surface stretches right before the stop point.
     let mut last_end = end;
-    if !stop_at_air {
-        while last_end > first + 1 && is_stop_stretch(g, &r.stretches[last_end - 1], true) {
-            last_end -= 1;
-        }
+    while last_end > first + 1 && is_empty_stretch(g, &r.stretches[last_end - 1]) {
+        last_end -= 1;
     }
     let (from, to) = (r.stretches[first].from, r.stretches[last_end - 1].to);
     let (a, b) = (r.at(from), r.at(to));
@@ -857,6 +866,21 @@ mod tests {
         // With stop_at_air=false it reaches at least as far.
         let r_all = through_layers(&g, p, [1.0, 0.0, 0.0], Depth::All, false).expect("layers all");
         assert!(r_all.length() >= r.length() - 1e-6);
+        assert_eq!(r_all.stopped_at.as_deref(), Some("outside"));
+    }
+
+    #[test]
+    fn on_surface_sliver_never_stops_through_layers() {
+        let g = testkit::scene(3);
+        let sliver = Stretch {
+            from: 10.0,
+            to: 10.0 + 1e-7,
+            volume: None,
+            material: None,
+            status: Status::OnSurface,
+        };
+        assert!(!is_stop_stretch(&g, &sliver, true));
+        assert!(!is_stop_stretch(&g, &sliver, false));
     }
 
     #[test]
