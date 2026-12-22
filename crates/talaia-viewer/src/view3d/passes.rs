@@ -132,15 +132,15 @@ pub fn build_palette(g: &Geometry, looks: &Looks, by: ColourBy) -> Vec<u32> {
 /// Build the selection bitmask (`marks`, 1 bit per volume).
 pub fn build_marks(
     n_volumes: usize,
-    picked_volume: Option<u32>,
+    picked_volumes: &[u32],
     selected_volumes: Option<&[bool]>,
 ) -> Vec<u32> {
     let words = n_volumes.div_ceil(32).max(1);
     let mut out = vec![0u32; words];
-    if let Some(v) = picked_volume
-        && (v as usize) < n_volumes
-    {
-        out[v as usize / 32] |= 1 << (v % 32);
+    for &v in picked_volumes {
+        if (v as usize) < n_volumes {
+            out[v as usize / 32] |= 1 << (v % 32);
+        }
     }
     if let Some(sel) = selected_volumes {
         for (i, &b) in sel.iter().enumerate().take(n_volumes) {
@@ -164,6 +164,7 @@ struct ResolveUniform {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct FrameUniform {
     size: [u32; 4],
+    hovered: [u32; 4],
     eye: [f32; 4],
     fwd: [f32; 4],
     right: [f32; 4],
@@ -177,12 +178,13 @@ impl FrameUniform {
         c: &Camera,
         w: u32,
         h: u32,
-        hovered: u32,
+        hovered: [u32; 4],
         params: [[f32; 4]; 3],
     ) -> FrameUniform {
         let cam = Cam::new(c);
         FrameUniform {
-            size: [w, h, hovered, 0],
+            size: [w, h, 0, 0],
+            hovered,
             eye: cam.eye,
             fwd: cam.fwd,
             right: cam.right,
@@ -256,8 +258,8 @@ impl Targets {
 struct ShadeKey {
     camera: Camera,
     by: ColourBy,
-    picked: Option<u32>,
-    hovered: Option<u32>,
+    picked: Vec<u32>,
+    hovered: [u32; 4],
     selection_gen: u64,
     outlines: bool,
     reproject: bool,
@@ -288,7 +290,7 @@ pub struct GpuDisplay {
     palette_buf: wgpu::Buffer,
     palette_by: Option<ColourBy>,
     marks_buf: wgpu::Buffer,
-    marks_key: (Option<u32>, u64),
+    marks_key: (Vec<u32>, u64),
     targets: Option<Targets>,
     /// Index of the output texture in `targets` holding the latest finished frame.
     pub output_id: Option<egui::TextureId>,
@@ -409,7 +411,7 @@ impl GpuDisplay {
             palette_buf: storage_buf(device, "palette", 2),
             palette_by: None,
             marks_buf: storage_buf(device, "marks", 1),
-            marks_key: (None, u64::MAX),
+            marks_key: (Vec::new(), u64::MAX),
             targets: None,
             output_id: None,
             shown_camera: None,
@@ -562,8 +564,8 @@ impl GpuDisplay {
         looks: &Looks,
         desired: &Camera,
         by: ColourBy,
-        picked_volume: Option<u32>,
-        hovered_volume: Option<u32>,
+        picked_volumes: &[u32],
+        hovered_volumes: &[u32],
         selection_gen: u64,
         selected_volumes: Option<&[bool]>,
         outlines: bool,
@@ -574,11 +576,15 @@ impl GpuDisplay {
         if w == 0 || h == 0 {
             return None;
         }
+        let mut hovered = [NONE; 4];
+        for (dst, &v) in hovered.iter_mut().zip(hovered_volumes.iter()) {
+            *dst = v;
+        }
         let key = ShadeKey {
             camera: desired.clone(),
             by,
-            picked: picked_volume,
-            hovered: hovered_volume,
+            picked: picked_volumes.to_vec(),
+            hovered,
             selection_gen,
             outlines,
             reproject,
@@ -605,9 +611,9 @@ impl GpuDisplay {
         }
 
         // Upload selection bitmask only when pick/selection changes.
-        let mkey = (picked_volume, selection_gen);
+        let mkey = (picked_volumes.to_vec(), selection_gen);
         if self.marks_key != mkey {
-            let marks = build_marks(g.volumes.len(), picked_volume, selected_volumes);
+            let marks = build_marks(g.volumes.len(), picked_volumes, selected_volumes);
             self.marks_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("marks"),
                 contents: bytemuck::cast_slice(&marks),
@@ -635,7 +641,6 @@ impl GpuDisplay {
         let shade_cam = if do_reproject { &desired_sized } else { &shown };
 
         let targets = self.targets.as_ref()?;
-        let hovered = hovered_volume.unwrap_or(NONE);
 
         // Pass 1: colour -> target 0.
         let colour_params = [
@@ -690,8 +695,8 @@ impl GpuDisplay {
         }
 
         // Pass 3: highlight (if anything is picked, selected, or hovered).
-        let has_sel = picked_volume.is_some() || selected_volumes.is_some();
-        if has_sel || hovered != NONE {
+        let has_sel = !picked_volumes.is_empty() || selected_volumes.is_some();
+        if has_sel || hovered[0] != NONE {
             let next = 1 - cur;
             let hl_params = [
                 [

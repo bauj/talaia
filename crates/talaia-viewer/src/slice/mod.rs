@@ -681,29 +681,73 @@ pub fn compose(g: &Geometry, looks: &Looks, shot: &SliceShot, look: &SliceLook) 
             px.copy_from_slice(&BACKGROUND);
         }
     }
-    let id_of = |l: &Option<Label>| -> Option<u32> {
-        let l = l.as_ref().filter(|l| l.status == Status::Inside)?;
-        shot.labels.iter().position(|x| x == l).map(|k| k as u32)
+    // Group each shot label for picked / hovered highlighting:
+    // - Inside target: group 1 for the exact instance.
+    // - Overlap target: group 1 for the overlap zone itself, and 2 + idx for each
+    //   overlapping daughter instance (so hovering an overlap outlines every volume
+    //   involved individually).
+    let label_groups = |target: &Option<Label>| -> Option<Vec<u32>> {
+        let t = target.as_ref()?;
+        let mut groups = vec![0u32; shot.labels.len()];
+        let mut any = false;
+        match t.status {
+            Status::Inside => {
+                for (k, x) in shot.labels.iter().enumerate() {
+                    if x == t {
+                        groups[k] = 1;
+                        any = true;
+                    }
+                }
+            }
+            Status::Overlap => {
+                for (k, x) in shot.labels.iter().enumerate() {
+                    if x == t {
+                        groups[k] = 1;
+                        any = true;
+                    } else if x.status == Status::Inside
+                        && let Some(idx) = t
+                            .involved
+                            .iter()
+                            .position(|inv| !inv.is_empty() && x.path.starts_with(inv))
+                    {
+                        groups[k] = 2 + idx as u32;
+                        any = true;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        any.then_some(groups)
     };
-    let (picked, hovered) = (id_of(&look.picked), id_of(&look.hovered));
+    let picked_groups = label_groups(&look.picked);
+    let hovered_groups = label_groups(&look.hovered);
     let selected_ids: Option<Vec<bool>> = look.selection.as_ref().map(|m| {
         shot.labels
             .iter()
             .map(|l| l.status == Status::Inside && m.selects_path(g, &l.path))
             .collect()
     });
-    let has_sel = picked.is_some()
+    let has_sel = picked_groups.is_some()
         || selected_ids
             .as_ref()
             .is_some_and(|v| v.iter().any(|&b| b));
-    if has_sel || hovered.is_some() {
+    let has_hov = hovered_groups.is_some();
+    if has_sel || has_hov {
         let (w, h) = (s.nx, s.ny);
         let ids = &shot.ids;
         let is_sel = |id: u32| -> bool {
-            picked == Some(id)
+            picked_groups
+                .as_ref()
+                .is_some_and(|v| v.get(id as usize).copied().unwrap_or(0) != 0)
                 || selected_ids
                     .as_ref()
                     .is_some_and(|v| v.get(id as usize).copied().unwrap_or(false))
+        };
+        let hov_group = |id: u32| -> u32 {
+            hovered_groups
+                .as_ref()
+                .and_then(|v| v.get(id as usize).copied())
+                .unwrap_or(0)
         };
         let base = rgb.clone();
         for j in 0..h {
@@ -717,10 +761,12 @@ pub fn compose(g: &Geometry, looks: &Looks, shot: &SliceShot, look: &SliceLook) 
                         || (j + 1 < h && differs(k + w))
                         || (j > 0 && differs(k - w))
                 };
-                let edge_hov = |v: Option<u32>| {
-                    let Some(v) = v else { return false };
-                    let here = ids[k] == v;
-                    let differs = |q: usize| (ids[q] == v) != here;
+                let edge_hov = || {
+                    let here = hov_group(ids[k]);
+                    let differs = |q: usize| {
+                        let other = hov_group(ids[q]);
+                        other != here && (here != 0 || other != 0)
+                    };
                     (i + 1 < w && differs(k + 1))
                         || (i > 0 && differs(k - 1))
                         || (j + 1 < h && differs(k + w))
@@ -734,7 +780,7 @@ pub fn compose(g: &Geometry, looks: &Looks, shot: &SliceShot, look: &SliceLook) 
                 }
                 if has_sel && edge_sel() {
                     px.copy_from_slice(&PICKED);
-                } else if hovered.is_some() && !is_sel(ids[k]) && edge_hov(hovered) {
+                } else if has_hov && !is_sel(ids[k]) && edge_hov() {
                     px.copy_from_slice(&[255, 255, 255]);
                 }
             }

@@ -577,11 +577,14 @@ impl Document {
         let g = &self.g;
         Look {
             by: self.scene.colour_by,
-            picked_volume: self.picked.as_ref().and_then(|p| p.volume(g)),
-            hovered_volume: self
+            picked_volumes: self
+                .picked
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.volumes(g)),
+            hovered_volumes: self
                 .hovered
                 .as_ref()
-                .and_then(|(_, p)| p.volume(g)),
+                .map_or_else(Vec::new, |(_, p)| p.volumes(g)),
             selection_gen: if self.selection.is_some() {
                 self.selection_gen
             } else {

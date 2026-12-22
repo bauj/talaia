@@ -5,8 +5,11 @@
 // fractions, as egui shows them.
 
 struct Frame {
-    // Image width and height, the volume under the pointer (or NONE), 0.
+    // Image width and height, unused, unused.
     size: vec4<u32>,
+    // Up to 4 hovered volume indices (padded with NONE), so hovering an overlap outlines
+    // every involved volume individually.
+    hovered: vec4<u32>,
     // Eye of the view (w: ray reach), forward (w: tan of half the vertical field of
     // view), right (w: half the height of an orthographic view, 0 through a pinhole) and
     // up unit vectors.

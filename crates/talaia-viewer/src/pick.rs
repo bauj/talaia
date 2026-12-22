@@ -37,17 +37,27 @@ impl Picked {
     /// when `Status::Overlap`, so overlapping volumes can still be highlighted, hidden
     /// and inspected).
     pub fn volume(&self, g: &Geometry) -> Option<u32> {
-        self.label.volume(g).or_else(|| {
-            (self.label.status == Status::Overlap)
-                .then(|| {
-                    self.label
-                        .involved
-                        .first()
-                        .and_then(|p| p.last())
-                        .map(|&pl| g.placements[pl as usize].volume)
-                })
-                .flatten()
-        })
+        self.volumes(g).into_iter().next()
+    }
+
+    /// Every volume involved at this pick: the single volume when `Status::Inside`, or
+    /// every distinct overlapping daughter volume when `Status::Overlap`.
+    pub fn volumes(&self, g: &Geometry) -> Vec<u32> {
+        if let Some(v) = self.label.volume(g) {
+            return vec![v];
+        }
+        let mut out = Vec::new();
+        if self.label.status == Status::Overlap {
+            for p in &self.label.involved {
+                if let Some(&pl) = p.last() {
+                    let v = g.placements[pl as usize].volume;
+                    if !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        out
     }
 }
 

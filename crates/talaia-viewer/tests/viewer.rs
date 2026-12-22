@@ -88,8 +88,8 @@ fn cpu_3d_image_matches_cli_render() {
             &shot,
             &Look {
                 by,
-                picked_volume: None,
-                hovered_volume: None,
+                picked_volumes: Vec::new(),
+                hovered_volumes: Vec::new(),
                 selection_gen: 0,
                 selected_volumes: None,
             },

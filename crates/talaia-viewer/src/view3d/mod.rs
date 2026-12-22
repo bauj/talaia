@@ -38,21 +38,23 @@ pub const BACKGROUND: [u8; 3] = [24, 24, 27];
 #[derive(Clone, Debug)]
 pub struct Look {
     pub by: ColourBy,
-    /// Every copy of this volume tinted (the GPU's hits hold no paths, so not one
-    /// instance alone; its box is drawn over the image instead).
-    pub picked_volume: Option<u32>,
-    pub hovered_volume: Option<u32>,
+    /// Every copy of these volumes tinted (the GPU's hits hold no paths, so not one
+    /// instance alone; its box is drawn over the image instead). Multiple entries when
+    /// clicking an overlap.
+    pub picked_volumes: Vec<u32>,
+    /// Volumes under the pointer (multiple entries when hovering an overlap).
+    pub hovered_volumes: Vec<u32>,
     /// Monotonic generation of `selected_volumes` (0 when none), for O(1) equality.
     pub selection_gen: u64,
-    /// Volumes selected by a rule (tinted and outlined in yellow alongside `picked_volume`).
+    /// Volumes selected by a rule (tinted and outlined in yellow alongside `picked_volumes`).
     pub selected_volumes: Option<Arc<Vec<bool>>>,
 }
 
 impl PartialEq for Look {
     fn eq(&self, other: &Self) -> bool {
         self.by == other.by
-            && self.picked_volume == other.picked_volume
-            && self.hovered_volume == other.hovered_volume
+            && self.picked_volumes == other.picked_volumes
+            && self.hovered_volumes == other.hovered_volumes
             && self.selection_gen == other.selection_gen
     }
 }
@@ -251,8 +253,8 @@ impl View3d {
                 &self.looks,
                 &camera,
                 look.by,
-                look.picked_volume,
-                look.hovered_volume,
+                &look.picked_volumes,
+                &look.hovered_volumes,
                 look.selection_gen,
                 look.selected_volumes.as_deref().map(Vec::as_slice),
                 self.outlines,
@@ -466,15 +468,23 @@ fn compose_with_backdrop(
         if v == u32::MAX {
             return false;
         }
-        look.picked_volume == Some(v)
+        look.picked_volumes.contains(&v)
             || look
                 .selected_volumes
                 .as_ref()
                 .is_some_and(|s| s.get(v as usize).copied().unwrap_or(false))
     };
-    let is_hovered = |k: usize| -> bool { look.hovered_volume.is_some_and(|v| vol(k) == v) };
-    let has_sel = look.picked_volume.is_some() || look.selected_volumes.is_some();
-    if has_sel || look.hovered_volume.is_some() {
+    let hov_group = |k: usize| -> u32 {
+        let v = vol(k);
+        if v != u32::MAX && look.hovered_volumes.contains(&v) {
+            v
+        } else {
+            u32::MAX
+        }
+    };
+    let has_sel = !look.picked_volumes.is_empty() || look.selected_volumes.is_some();
+    let has_hov = !look.hovered_volumes.is_empty();
+    if has_sel || has_hov {
         let mut out = rgb.clone();
         for j in 0..h {
             for i in 0..w {
@@ -488,8 +498,11 @@ fn compose_with_backdrop(
                         || (j > 0 && differs(k - w))
                 };
                 let edge_hov = || {
-                    let here = is_hovered(k);
-                    let differs = |q: usize| is_hovered(q) != here;
+                    let here = hov_group(k);
+                    let differs = |q: usize| {
+                        let other = hov_group(q);
+                        other != here && (here != u32::MAX || other != u32::MAX)
+                    };
                     (i + 1 < w && differs(k + 1))
                         || (i > 0 && differs(k - 1))
                         || (j + 1 < h && differs(k + w))
@@ -503,7 +516,7 @@ fn compose_with_backdrop(
                 }
                 if has_sel && edge_sel() {
                     px.copy_from_slice(&PICKED);
-                } else if look.hovered_volume.is_some() && !is_selected(k) && edge_hov() {
+                } else if has_hov && !is_selected(k) && edge_hov() {
                     px.copy_from_slice(&HOVERED);
                 }
             }
