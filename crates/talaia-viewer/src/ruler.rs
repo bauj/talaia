@@ -218,19 +218,20 @@ pub fn measure(g: &Geometry, a: Vec3, b: Vec3, mode: RulerMode, depth: Depth) ->
     })
 }
 
-/// Trace from `p` along `inward_normal` through solid layers, stopping at `Outside` (and
-/// at the next air/vacuum/gas volume when `stop_at_air` is true) after crossing at least
-/// one solid stretch.
+/// Trace from `p` along `inward_normal` through layers. When `stop_at_air` is true,
+/// measures the solid stack starting at `p` until the first `Outside` or air/vacuum/gas
+/// volume. When `stop_at_air` is false, traces straight from `p` across the whole
+/// geometry until `Outside`.
 pub fn through_layers(
     g: &Geometry,
     p: Vec3,
     inward_normal: Vec3,
     depth: Depth,
     stop_at_air: bool,
-) -> Option<Ruler> {
+) -> Result<Ruler, String> {
     let nlen = norm(inward_normal);
     if !(nlen > 0.0) || !nlen.is_finite() {
-        return None;
+        return Err("Invalid surface normal.".into());
     }
     let n = scale(inward_normal, 1.0 / nlen);
     let b = g.bounds();
@@ -239,15 +240,39 @@ pub fn through_layers(
     } else {
         1e6
     };
-    // Start a hair before the surface so the first layer is the solid behind it.
-    let a = add(p, scale(n, -1e-4));
+    // Start a hair before `p` so we see the boundary crossing at `t = 1e-4`.
+    let lead = 1e-4;
+    let a = add(p, scale(n, -lead));
     let end_pt = add(p, scale(n, reach));
-    let mut r = measure(g, a, end_pt, RulerMode::Layers, depth)?;
-    // Skip any leading sliver / outside / gas stretch before the first solid layer.
-    let first = r
-        .stretches
-        .iter()
-        .position(|s| !is_empty_stretch(g, s) && s.length() > 1e-6)?;
+    let mut r = measure(g, a, end_pt, RulerMode::Layers, depth)
+        .ok_or_else(|| "Could not trace from that surface.".to_string())?;
+    let first = if stop_at_air {
+        let after_face = r
+            .stretches
+            .iter()
+            .position(|s| s.to > lead + 1e-6 && s.status != Status::OnSurface);
+        match after_face {
+            Some(idx) if !is_empty_stretch(g, &r.stretches[idx]) => idx,
+            Some(idx) if r.stretches[idx].status == Status::Inside => {
+                return Err(
+                    "Air/gas at this boundary — untick 'Stop at air/gas' to measure across air."
+                        .into(),
+                );
+            }
+            _ => r
+                .stretches
+                .iter()
+                .position(|s| !is_empty_stretch(g, s) && s.length() > 1e-6)
+                .ok_or_else(|| "No solid layers found at that face.".to_string())?,
+        }
+    } else {
+        r.stretches
+            .iter()
+            .position(|s| {
+                s.to > lead + 1e-6 && !matches!(s.status, Status::Outside | Status::OnSurface)
+            })
+            .ok_or_else(|| "No volumes found along that normal.".to_string())?
+    };
     let end = r.stretches[first..]
         .iter()
         .position(|s| is_stop_stretch(g, s, stop_at_air))
@@ -264,27 +289,41 @@ pub fn through_layers(
     } else {
         Some("outside".to_string())
     };
-    // Trim any trailing empty/on-surface stretches right before the stop point.
+    // Trim trailing outside/on-surface (and trailing air when stop_at_air is true).
     let mut last_end = end;
-    while last_end > first + 1 && is_empty_stretch(g, &r.stretches[last_end - 1]) {
-        last_end -= 1;
+    while last_end > first + 1 {
+        let tail = &r.stretches[last_end - 1];
+        let trim = if stop_at_air {
+            is_empty_stretch(g, tail)
+        } else {
+            matches!(tail.status, Status::Outside | Status::OnSurface)
+        };
+        if trim {
+            last_end -= 1;
+        } else {
+            break;
+        }
     }
-    let (from, to) = (r.stretches[first].from, r.stretches[last_end - 1].to);
+    let from = r.stretches[first].from.max(lead);
+    let to = r.stretches[last_end - 1].to;
     let (a, b) = (r.at(from), r.at(to));
     r.stretches = r.stretches[first..last_end]
         .iter()
-        .filter(|s| s.length() > 0.0)
-        .map(|s| Stretch {
-            from: s.from - from,
-            to: s.to - from,
-            ..s.clone()
+        .filter_map(|s| {
+            let s0 = (s.from - from).max(0.0);
+            let s1 = s.to - from;
+            (s1 > s0).then(|| Stretch {
+                from: s0,
+                to: s1,
+                ..s.clone()
+            })
         })
         .collect();
     r.a = a;
     r.b = b;
     r.origin = Some((p, n));
     r.stopped_at = stopped_at;
-    Some(r)
+    Ok(r)
 }
 
 /// "Through the layers" from a 3D click at pixel `(i, j)`: uses the exact hit point and
@@ -296,14 +335,16 @@ pub fn through_layers_3d(
     i: usize,
     j: usize,
     stop_at_air: bool,
-) -> Option<Ruler> {
+) -> Result<Ruler, String> {
     if i >= camera.width || j >= camera.height {
-        return None;
+        return Err("Click on the geometry.".into());
     }
     let hits = hiding
         .with_visibility(g, |vis| g.pixel_hits(camera, &[(i, j)], vis))
-        .ok()?;
-    let _ = hits.label(0)?;
+        .map_err(|e| e.to_string())?;
+    let _ = hits
+        .label(0)
+        .ok_or_else(|| "Click on a face in 3D.".to_string())?;
     let point = camera.point(i, j, hits.t[0]);
     let n = hits.normal[0];
     // `hits.normal` faces the ray, so `-n` points into the solid behind the face.
@@ -355,7 +396,6 @@ pub fn slice_boundary_at(
             continue;
         };
         let l0 = &tr.labels[tr.ids[first_idx] as usize];
-        let v0 = l0.volume(g);
         let first_t0 = tr.t0[first_idx];
         let first_sout = tr.surface_out[first_idx];
         for s in segs {
@@ -366,8 +406,7 @@ pub fn slice_boundary_at(
             if l1.status == Status::OnSurface {
                 continue;
             }
-            let v1 = l1.volume(g);
-            if v1 != v0 || l1.status != l0.status {
+            if l1 != l0 {
                 let t = tr.t0[s];
                 if best.as_ref().is_none_or(|b| t < b.t) {
                     let shape = if tr.surface_in[s] != NO_SURFACE {
@@ -413,8 +452,9 @@ pub fn through_layers_slice(
     radius: f64,
     depth: Depth,
     stop_at_air: bool,
-) -> Option<Ruler> {
-    let (pt, n) = slice_boundary_at(g, frame, p, radius, depth)?;
+) -> Result<Ruler, String> {
+    let (pt, n) = slice_boundary_at(g, frame, p, radius, depth)
+        .ok_or_else(|| "No boundary within reach — click closer to an edge.".to_string())?;
     through_layers(g, pt, n, depth, stop_at_air)
 }
 

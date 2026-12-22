@@ -754,7 +754,6 @@ impl Document {
         let stop_at_air = self.ruler_stop_at_air;
         self.ruler_worker.send(move || {
             ruler::through_layers_3d(&g, &cam, &hiding, i, j, stop_at_air)
-                .ok_or_else(|| "No solid layers found at that face.".to_string())
         });
     }
 
@@ -766,7 +765,6 @@ impl Document {
         let stop_at_air = self.ruler_stop_at_air;
         self.ruler_worker.send(move || {
             ruler::through_layers_slice(&g, &frame, p, radius, depth, stop_at_air)
-                .ok_or_else(|| "No boundary within reach — click closer to an edge.".to_string())
         });
     }
 
@@ -790,7 +788,6 @@ impl Document {
         let flipped = scale(n, -1.0);
         self.ruler_worker.send(move || {
             ruler::through_layers(&g, p, flipped, depth, stop_at_air)
-                .ok_or_else(|| "No solid layers on the opposite side.".to_string())
         });
     }
 
@@ -804,7 +801,6 @@ impl Document {
         let stop_at_air = self.ruler_stop_at_air;
         self.ruler_worker.send(move || {
             ruler::through_layers(&g, p, n, depth, stop_at_air)
-                .ok_or_else(|| "No solid layers found at that face.".to_string())
         });
     }
 
