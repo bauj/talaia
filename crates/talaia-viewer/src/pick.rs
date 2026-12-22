@@ -3,6 +3,7 @@
 //! the full path from the world (design note 2026-11-25).
 
 use talaia::geometry::VolumeKind;
+use talaia::vec3::norm;
 use talaia::{Aabb, Affine, Camera, Depth, Geometry, Label, Status, Vec3};
 use talaia_scene::CompiledHiding;
 
@@ -12,12 +13,14 @@ pub struct Picked {
     pub label: Label,
     /// The point picked: the hit in 3D, the point of the plane in the slice.
     pub point: Vec3,
+    /// Outward unit surface normal at `point` (facing the ray) for 3D hits.
+    pub normal: Option<Vec3>,
     /// The instance's box in the world frame (for an inside label).
     pub world_box: Option<Aabb>,
 }
 
 impl Picked {
-    fn new(g: &Geometry, label: Label, point: Vec3) -> Picked {
+    fn new(g: &Geometry, label: Label, point: Vec3, normal: Option<Vec3>) -> Picked {
         let box_path = if label.status == Status::Inside {
             Some(label.path.as_slice())
         } else if label.status == Status::Overlap {
@@ -29,6 +32,7 @@ impl Picked {
         Picked {
             label,
             point,
+            normal,
             world_box,
         }
     }
@@ -76,7 +80,9 @@ pub fn pick_pixel(
     let hits = hiding.with_visibility(g, |vis| g.pixel_hits(camera, &[(i, j)], vis)).ok()?;
     let label = hits.label(0)?.clone();
     let point = camera.point(i, j, hits.t[0]);
-    Some(Picked::new(g, label, point))
+    let n = hits.normal[0];
+    let normal = (norm(n) > 0.5).then_some(n);
+    Some(Picked::new(g, label, point, normal))
 }
 
 /// What is at `p` (a point of the slice) down to `depth`.
@@ -86,7 +92,7 @@ pub fn pick_point(g: &Geometry, p: Vec3, depth: Depth) -> Picked {
         Depth::All => l,
         Depth::Level(n) => l.at_level(g, n),
     };
-    Picked::new(g, label, p)
+    Picked::new(g, label, p, None)
 }
 
 /// World → local of the instance at `path`.

@@ -153,12 +153,19 @@ pub struct Document {
     pub tool: Tool,
     /// How the Ruler tool lays a line.
     pub ruler_mode: RulerMode,
+    /// In Layers mode, stop at the first air/vacuum/gas gap (wall thickness).
+    pub ruler_stop_at_air: bool,
     /// Measured ruler line, if any (navigation state: not undoable, not saved).
     pub ruler: Option<Ruler>,
     /// First point of a TwoPoints ruler while waiting for the second point.
     pub ruler_anchor: Option<Vec3>,
+    /// Short feedback note shown inside the Ruler window (e.g. click closer to an edge).
+    pub ruler_note: Option<String>,
+    /// Snapped slice boundary `(point, inward_normal)` under the cursor in Layers mode.
+    pub ruler_slice_hover: Option<(Vec3, Vec3)>,
     ruler_worker: Latest<Result<Ruler, String>>,
     ruler_anchor_worker: Latest<Option<Vec3>>,
+    ruler_probe_worker: Latest<Option<(Vec3, Vec3)>>,
     /// News for the status bar.
     pub messages: Vec<String>,
     /// Fit the 3D view at the next frame (its size is known only then).
@@ -233,10 +240,14 @@ impl Document {
             problems_on_top: false,
             tool: Tool::Select,
             ruler_mode: RulerMode::TwoPoints,
+            ruler_stop_at_air: true,
             ruler: None,
             ruler_anchor: None,
+            ruler_note: None,
+            ruler_slice_hover: None,
             ruler_worker: Latest::new("ruler", Some(ctx.clone())),
             ruler_anchor_worker: Latest::new("ruler-anchor", Some(ctx.clone())),
+            ruler_probe_worker: Latest::new("ruler-probe", Some(ctx.clone())),
             messages,
             fit_pending: true,
             frame_box_pending: None,
@@ -278,15 +289,26 @@ impl Document {
         }
         if let Some(res) = self.ruler_worker.latest() {
             match res {
-                Ok(r) => self.ruler = Some(r),
-                Err(why) => self.messages.push(why),
+                Ok(r) => {
+                    self.ruler = Some(r);
+                    self.ruler_note = None;
+                }
+                Err(why) => {
+                    self.ruler_note = Some(why);
+                }
             }
         }
         if let Some(pt) = self.ruler_anchor_worker.latest() {
             match pt {
-                Some(p) => self.ruler_anchor = Some(p),
-                None => self.messages.push("ruler: click on the geometry".into()),
+                Some(p) => {
+                    self.ruler_anchor = Some(p);
+                    self.ruler_note = None;
+                }
+                None => self.ruler_note = Some("Click on the geometry.".into()),
             }
+        }
+        if let Some(probed) = self.ruler_probe_worker.latest() {
+            self.ruler_slice_hover = probed;
         }
         if let Some(t) = &self.check_task
             && let Some(res) = t.poll().pop()
@@ -675,6 +697,8 @@ impl Document {
     pub fn clear_ruler(&mut self) {
         self.ruler = None;
         self.ruler_anchor = None;
+        self.ruler_note = None;
+        self.ruler_slice_hover = None;
     }
 
     /// Pending ruler preview `(start, optional_end)` while placing the second point.
@@ -690,7 +714,7 @@ impl Document {
         let depth = self.compiled_hiding.depth();
         self.ruler_worker.send(move || {
             ruler::measure(&g, a, b, RulerMode::TwoPoints, depth)
-                .ok_or_else(|| "ruler: points are too close".to_string())
+                .ok_or_else(|| "Points are too close.".to_string())
         });
     }
 
@@ -714,9 +738,9 @@ impl Document {
         let hiding = self.compiled_hiding.clone();
         self.ruler_worker.send(move || {
             let pk = pick::pick_pixel(&g, &cam, &hiding, i, j)
-                .ok_or_else(|| "ruler: click on the geometry".to_string())?;
+                .ok_or_else(|| "Click on the geometry.".to_string())?;
             ruler::measure(&g, a, pk.point, RulerMode::TwoPoints, hiding.depth())
-                .ok_or_else(|| "ruler: points are too close".to_string())
+                .ok_or_else(|| "Points are too close.".to_string())
         });
     }
 
@@ -727,9 +751,10 @@ impl Document {
         };
         let g = self.g.clone();
         let hiding = self.compiled_hiding.clone();
+        let stop_at_air = self.ruler_stop_at_air;
         self.ruler_worker.send(move || {
-            ruler::through_layers_3d(&g, &cam, &hiding, i, j)
-                .ok_or_else(|| "ruler: no solid layers found at that face".to_string())
+            ruler::through_layers_3d(&g, &cam, &hiding, i, j, stop_at_air)
+                .ok_or_else(|| "No solid layers found at that face.".to_string())
         });
     }
 
@@ -738,10 +763,64 @@ impl Document {
         let g = self.g.clone();
         let frame = self.slice.frame();
         let depth = self.compiled_hiding.depth();
+        let stop_at_air = self.ruler_stop_at_air;
         self.ruler_worker.send(move || {
-            ruler::through_layers_slice(&g, &frame, p, radius, depth)
-                .ok_or_else(|| "ruler: click near a boundary in the slice".to_string())
+            ruler::through_layers_slice(&g, &frame, p, radius, depth, stop_at_air)
+                .ok_or_else(|| "No boundary within reach — click closer to an edge.".to_string())
         });
+    }
+
+    /// Probe the nearest slice boundary under the cursor for the live Layers arrow.
+    pub fn probe_ruler_slice(&self, p: Vec3, radius: f64) {
+        let g = self.g.clone();
+        let frame = self.slice.frame();
+        let depth = self.compiled_hiding.depth();
+        self.ruler_probe_worker
+            .send(move || ruler::slice_boundary_at(&g, &frame, p, radius, depth));
+    }
+
+    /// Reverse the normal direction of an active `Layers` ruler and re-measure.
+    pub fn flip_ruler(&mut self) {
+        let Some((p, n)) = self.ruler.as_ref().and_then(|r| r.origin) else {
+            return;
+        };
+        let g = self.g.clone();
+        let depth = self.compiled_hiding.depth();
+        let stop_at_air = self.ruler_stop_at_air;
+        let flipped = scale(n, -1.0);
+        self.ruler_worker.send(move || {
+            ruler::through_layers(&g, p, flipped, depth, stop_at_air)
+                .ok_or_else(|| "No solid layers on the opposite side.".to_string())
+        });
+    }
+
+    /// Re-measure an active `Layers` ruler after changing `ruler_stop_at_air`.
+    pub fn remeasure_ruler_layers(&mut self) {
+        let Some((p, n)) = self.ruler.as_ref().and_then(|r| r.origin) else {
+            return;
+        };
+        let g = self.g.clone();
+        let depth = self.compiled_hiding.depth();
+        let stop_at_air = self.ruler_stop_at_air;
+        self.ruler_worker.send(move || {
+            ruler::through_layers(&g, p, n, depth, stop_at_air)
+                .ok_or_else(|| "No solid layers found at that face.".to_string())
+        });
+    }
+
+    /// Frame the active ruler line in 3D and centre the slice on its midpoint.
+    pub fn frame_ruler(&mut self) {
+        let Some(r) = &self.ruler else {
+            return;
+        };
+        let pad = (0.25 * r.length()).max(5.0);
+        let b = Aabb {
+            lo: [0, 1, 2].map(|i| r.a[i].min(r.b[i]) - pad),
+            hi: [0, 1, 2].map(|i| r.a[i].max(r.b[i]) + pad),
+        };
+        let mid = [0, 1, 2].map(|i| 0.5 * (r.a[i] + r.b[i]));
+        self.frame_box_pending = Some(b);
+        self.slice.slice_through(mid);
     }
 
     /// Pick the ancestor of the pick whose path is `n` placements long.

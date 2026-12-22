@@ -1471,6 +1471,13 @@ fn view3d_ui(
     problems::draw_overlay(&proj, doc, &painter);
     // Ruler line, boundary ticks, and live preview.
     ruler::draw_3d(&proj, doc.ruler.as_ref(), doc.ruler_pending(), &painter);
+    if doc.tool == Tool::Ruler
+        && doc.ruler_mode == RulerMode::Layers
+        && let Some((Where::View3d, pk)) = &doc.hovered
+        && let Some(n) = pk.normal
+    {
+        ruler::draw_hover_normal_3d(&proj, pk.point, talaia::vec3::scale(n, -1.0), &painter);
+    }
     // The picked instance's box, and the pivot of a drag.
     let to_screen = |p: talaia::Vec3| {
         project(&cam, p).map(|[x, y]| egui::pos2(rect.min.x + x as f32 / ppp, rect.min.y + y as f32 / ppp))
@@ -1620,13 +1627,20 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
     }
     let look = doc.look_slice();
     let (events, response) = doc.slice.ui(ui, look);
+    let slice_painter = ui.painter_at(response.rect);
     ruler::draw_slice(
         &doc.slice.state,
         response.rect,
         doc.ruler.as_ref(),
         doc.ruler_pending(),
-        &ui.painter_at(response.rect),
+        &slice_painter,
     );
+    if doc.tool == Tool::Ruler
+        && doc.ruler_mode == RulerMode::Layers
+        && let Some((pt, n)) = doc.ruler_slice_hover
+    {
+        ruler::draw_hover_normal_slice(&doc.slice.state, response.rect, pt, n, &slice_painter);
+    }
     if response.secondary_clicked() {
         doc.context_target = doc
             .hovered
@@ -1635,10 +1649,18 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
             .or_else(|| doc.picked.clone());
     }
     response.context_menu(|ui| view_context_menu(ui, doc));
+    let mpp = doc.slice.state.width / response.rect.width().max(1.0) as f64;
+    let snap_radius = (16.0 * mpp).max(1e-3);
     if let Some(p) = events.hovered {
         doc.pick_slice(p, false);
+        if doc.tool == Tool::Ruler && doc.ruler_mode == RulerMode::Layers {
+            doc.probe_ruler_slice(p, snap_radius);
+        } else {
+            doc.ruler_slice_hover = None;
+        }
     } else if matches!(doc.hovered, Some((Where::Slice, _))) {
         doc.hovered = None;
+        doc.ruler_slice_hover = None;
     }
     match doc.tool {
         Tool::Select => {
@@ -1666,8 +1688,7 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
             }
             RulerMode::Layers => {
                 if let Some(p) = events.clicked {
-                    let mpp = doc.slice.state.width / response.rect.width().max(1.0) as f64;
-                    doc.ruler_layers_slice(p, (12.0 * mpp).max(1e-3));
+                    doc.ruler_layers_slice(p, snap_radius);
                 }
             }
         },

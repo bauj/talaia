@@ -5,9 +5,9 @@
 //! Two modes:
 //! - [`RulerMode::TwoPoints`]: between two points picked (click–click or click–drag) in
 //!   either the 3D view or the 2D slice.
-//! - [`RulerMode::Layers`]: from a surface picked in 3D or near a boundary in the slice,
-//!   along its normal through the solid layers behind it until `Outside` or an air/gas
-//!   volume.
+//! - [`RulerMode::Layers`]: wall-thickness / normal gauge — from a surface picked in 3D
+//!   or near a boundary in the slice, along its normal through the solid layers behind
+//!   it, stopping at the next air/vacuum/gas volume or `Outside` (configurable).
 //!
 //! Navigation state: not undoable and not saved in the scene.
 
@@ -37,8 +37,7 @@ pub enum RulerMode {
     /// Between two points picked.
     #[default]
     TwoPoints,
-    /// From a surface picked, along its normal through the solid layers behind it,
-    /// stopping at `Outside` or the next air/vacuum/gas volume.
+    /// From a surface picked, along its normal through the solid layers behind it.
     Layers,
 }
 
@@ -68,6 +67,11 @@ pub struct Ruler {
     pub b: Vec3,
     pub mode: RulerMode,
     pub stretches: Vec<Stretch>,
+    /// Surface point and inward unit normal used to lay a [`RulerMode::Layers`] ruler
+    /// (kept so Flip and "Stop at air/gas" can re-measure from the exact same face).
+    pub origin: Option<(Vec3, Vec3)>,
+    /// Where a [`RulerMode::Layers`] ruler stopped (e.g. `"Air"`, `"outside"`).
+    pub stopped_at: Option<String>,
 }
 
 impl Ruler {
@@ -131,15 +135,20 @@ pub fn status_name(s: Status) -> &'static str {
     }
 }
 
-/// Whether a stretch is empty space (`Outside`, `OnSurface`, or an air/vacuum/gas
-/// material), used to trim and stop "Through the layers".
-fn is_empty_stretch(g: &Geometry, s: &Stretch) -> bool {
+/// Whether a stretch is empty space (`Outside`, `OnSurface`, or — when `stop_at_air` is
+/// true — an air/vacuum/gas material).
+fn is_stop_stretch(g: &Geometry, s: &Stretch, stop_at_air: bool) -> bool {
     match s.status {
         Status::Outside | Status::OnSurface => true,
-        Status::Inside => match s.material {
-            Some(m) => is_gas(&g.materials[m as usize]),
-            None => true,
-        },
+        Status::Inside => {
+            if !stop_at_air {
+                return false;
+            }
+            match s.material {
+                Some(m) => is_gas(&g.materials[m as usize]),
+                None => true,
+            }
+        }
         Status::Overlap | Status::Unsupported | Status::TooDeep => false,
     }
 }
@@ -193,12 +202,21 @@ pub fn measure(g: &Geometry, a: Vec3, b: Vec3, mode: RulerMode, depth: Depth) ->
         b,
         mode,
         stretches,
+        origin: None,
+        stopped_at: None,
     })
 }
 
-/// Trace from `p` along `inward_normal` through solid layers, stopping at `Outside` or
-/// the next air/vacuum/gas volume after crossing at least one solid volume.
-pub fn through_layers(g: &Geometry, p: Vec3, inward_normal: Vec3, depth: Depth) -> Option<Ruler> {
+/// Trace from `p` along `inward_normal` through solid layers, stopping at `Outside` (and
+/// at the next air/vacuum/gas volume when `stop_at_air` is true) after crossing at least
+/// one solid stretch.
+pub fn through_layers(
+    g: &Geometry,
+    p: Vec3,
+    inward_normal: Vec3,
+    depth: Depth,
+    stop_at_air: bool,
+) -> Option<Ruler> {
     let nlen = norm(inward_normal);
     if !(nlen > 0.0) || !nlen.is_finite() {
         return None;
@@ -214,17 +232,37 @@ pub fn through_layers(g: &Geometry, p: Vec3, inward_normal: Vec3, depth: Depth) 
     let a = add(p, scale(n, -1e-4));
     let end_pt = add(p, scale(n, reach));
     let mut r = measure(g, a, end_pt, RulerMode::Layers, depth)?;
+    // Skip any leading sliver / outside / gas stretch before the first solid layer.
     let first = r
         .stretches
         .iter()
-        .position(|s| !is_empty_stretch(g, s) && s.length() > 1e-6)?;
+        .position(|s| !is_stop_stretch(g, s, true) && s.length() > 1e-6)?;
     let end = r.stretches[first..]
         .iter()
-        .position(|s| is_empty_stretch(g, s))
+        .position(|s| is_stop_stretch(g, s, stop_at_air))
         .map_or(r.stretches.len(), |k| first + k);
-    let (from, to) = (r.stretches[first].from, r.stretches[end - 1].to);
+    let stopped_at = if end < r.stretches.len() {
+        let s = &r.stretches[end];
+        if s.status == Status::Inside {
+            s.material
+                .map(|m| short_name(&g.materials[m as usize].name).to_string())
+                .or_else(|| Some("air/gas".to_string()))
+        } else {
+            Some(status_name(s.status).to_string())
+        }
+    } else {
+        Some("outside".to_string())
+    };
+    // When not stopping at air, trim any trailing gas/air stretches right before Outside.
+    let mut last_end = end;
+    if !stop_at_air {
+        while last_end > first + 1 && is_stop_stretch(g, &r.stretches[last_end - 1], true) {
+            last_end -= 1;
+        }
+    }
+    let (from, to) = (r.stretches[first].from, r.stretches[last_end - 1].to);
     let (a, b) = (r.at(from), r.at(to));
-    r.stretches = r.stretches[first..end]
+    r.stretches = r.stretches[first..last_end]
         .iter()
         .filter(|s| s.length() > 0.0)
         .map(|s| Stretch {
@@ -235,6 +273,8 @@ pub fn through_layers(g: &Geometry, p: Vec3, inward_normal: Vec3, depth: Depth) 
         .collect();
     r.a = a;
     r.b = b;
+    r.origin = Some((p, n));
+    r.stopped_at = stopped_at;
     Some(r)
 }
 
@@ -246,6 +286,7 @@ pub fn through_layers_3d(
     hiding: &CompiledHiding,
     i: usize,
     j: usize,
+    stop_at_air: bool,
 ) -> Option<Ruler> {
     if i >= camera.width || j >= camera.height {
         return None;
@@ -262,19 +303,18 @@ pub fn through_layers_3d(
     } else {
         camera.direction(i, j)
     };
-    through_layers(g, point, inward, hiding.depth())
+    through_layers(g, point, inward, hiding.depth(), stop_at_air)
 }
 
-/// "Through the layers" from a slice click at `p`: probes 16 short rays in the slice
-/// plane (length `radius` mm) to find the nearest boundary crossing and its exact 3D
-/// surface normal.
-pub fn through_layers_slice(
+/// Find the nearest boundary crossing within `radius` mm of `p` in the slice `frame`,
+/// returning `(crossing_point, inward_unit_normal)`.
+pub fn slice_boundary_at(
     g: &Geometry,
     frame: &Frame,
     p: Vec3,
     radius: f64,
     depth: Depth,
-) -> Option<Ruler> {
+) -> Option<(Vec3, Vec3)> {
     if !(radius > 0.0) || !radius.is_finite() {
         return None;
     }
@@ -288,7 +328,6 @@ pub fn through_layers_slice(
     }
     let tr = g.trace_to(&lines, depth).ok()?;
 
-    // Find the nearest crossing where the volume/status changes.
     struct Crossing {
         t: f64,
         point: Vec3,
@@ -353,7 +392,21 @@ pub fn through_layers_slice(
     if same != want_same_as_dir {
         n = scale(n, -1.0);
     }
-    through_layers(g, c.point, n, depth)
+    Some((c.point, n))
+}
+
+/// "Through the layers" from a slice click at `p`: finds the nearest boundary crossing
+/// within `radius` mm and traces along its exact 3D surface normal.
+pub fn through_layers_slice(
+    g: &Geometry,
+    frame: &Frame,
+    p: Vec3,
+    radius: f64,
+    depth: Depth,
+    stop_at_air: bool,
+) -> Option<Ruler> {
+    let (pt, n) = slice_boundary_at(g, frame, p, radius, depth)?;
+    through_layers(g, pt, n, depth, stop_at_air)
 }
 
 /// Colour of the ruler line and ticks.
@@ -392,6 +445,81 @@ fn draw_tick_with_halo(
     let b = p + perp * 5.0;
     painter.line_segment([a, b], egui::Stroke::new(3.0, halo));
     painter.line_segment([a, b], egui::Stroke::new(1.5, color));
+}
+
+fn draw_arrow_2d(
+    painter: &egui::Painter,
+    start: egui::Pos2,
+    dir2: egui::Vec2,
+    color: egui::Color32,
+    halo: egui::Color32,
+) {
+    draw_dot_with_halo(painter, start, color, halo);
+    let len = dir2.length();
+    if len < 1e-3 {
+        return;
+    }
+    let u = dir2 / len;
+    let perp = egui::vec2(-u.y, u.x);
+    let tip = start + u * 28.0;
+    draw_segment_with_halo(painter, start, tip, color, halo);
+    let head = 7.0;
+    let wing = 4.5;
+    let left = tip - u * head + perp * wing;
+    let right = tip - u * head - perp * wing;
+    draw_segment_with_halo(painter, tip, left, color, halo);
+    draw_segment_with_halo(painter, tip, right, color, halo);
+}
+
+/// Draw a live hover arrow on a 3D surface showing where "Through layers" will shoot.
+pub fn draw_hover_normal_3d(
+    proj: &Proj<'_>,
+    p: Vec3,
+    inward_normal: Vec3,
+    painter: &egui::Painter,
+) {
+    let Some(pa) = proj.to_screen(p) else {
+        return;
+    };
+    let step = norm(sub(p, proj.cam.eye)).max(1.0) * 0.02;
+    let dir2 = proj
+        .to_screen(add(p, scale(inward_normal, step)))
+        .map(|pb| pb - pa)
+        .unwrap_or(egui::Vec2::ZERO);
+    draw_arrow_2d(
+        painter,
+        pa,
+        dir2,
+        RULER_COLOR.gamma_multiply(0.9),
+        RULER_HALO,
+    );
+}
+
+/// Draw a live hover arrow on a snapped slice boundary showing where "Through layers" will shoot.
+pub fn draw_hover_normal_slice(
+    state: &SliceState,
+    rect: egui::Rect,
+    p: Vec3,
+    inward_normal: Vec3,
+    painter: &egui::Painter,
+) {
+    let frame = state.frame();
+    let mpp = state.width / rect.width().max(1.0) as f64;
+    let c = rect.center();
+    let ([u, v], _) = frame.coords(p);
+    let pa = egui::pos2(
+        c.x + ((u - state.centre[0]) / mpp) as f32,
+        c.y - ((v - state.centre[1]) / mpp) as f32,
+    );
+    let du = dot(inward_normal, frame.u) as f32;
+    let dv = dot(inward_normal, frame.v) as f32;
+    draw_arrow_2d(
+        painter,
+        pa,
+        egui::vec2(du, -dv),
+        RULER_COLOR.gamma_multiply(0.9),
+        RULER_HALO,
+    );
 }
 
 /// Draw the ruler and any in-progress first point / live preview in the 3D view.
@@ -493,19 +621,22 @@ pub fn draw_slice(
     }
 }
 
-/// Floating Ruler window: mode toggle, total length, Copy (CSV), Clear, and table of
-/// crossed volumes. Open while the Ruler tool is active or a ruler is laid.
+/// Floating Ruler window: mode toggle, total length, Copy (CSV), Frame, Flip, Clear,
+/// and table of crossed volumes. Open while the Ruler tool is active or a ruler is laid.
 pub fn window(ctx: &egui::Context, doc: &mut Document) {
     if doc.tool != Tool::Ruler && doc.ruler.is_none() {
         return;
     }
     let mut select_vol: Option<String> = None;
     let mut clear_ruler = false;
+    let mut frame_ruler = false;
+    let mut flip_ruler = false;
     let mut next_mode = doc.ruler_mode;
+    let mut stop_at_air = doc.ruler_stop_at_air;
 
     egui::Window::new("Ruler")
         .id(egui::Id::new("ruler_window"))
-        .default_width(340.0)
+        .default_width(360.0)
         .default_pos(ctx.content_rect().right_bottom() + egui::vec2(-680.0, -240.0))
         .resizable(true)
         .collapsible(true)
@@ -513,12 +644,26 @@ pub fn window(ctx: &egui::Context, doc: &mut Document) {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut next_mode, RulerMode::TwoPoints, "Two points")
                     .on_hover_text("Click one point then the other, or drag between them");
-                ui.selectable_value(&mut next_mode, RulerMode::Layers, "Through the layers")
-                    .on_hover_text(
-                        "Click a face in 3D (or near a boundary in the slice): along the \
-                         surface normal through solid layers until outside or air/gas",
-                    );
+                ui.selectable_value(
+                    &mut next_mode,
+                    RulerMode::Layers,
+                    "Through layers (normal)",
+                )
+                .on_hover_text(
+                    "Wall-thickness gauge: click a face in 3D or near an edge in the slice \
+                     to shoot perpendicular to the surface through the layers behind it",
+                );
             });
+            if next_mode == RulerMode::Layers {
+                ui.checkbox(&mut stop_at_air, "Stop at air/gas")
+                    .on_hover_text(
+                        "On: stop at the first air/vacuum/gas gap (wall thickness). \
+                         Off: continue straight through the geometry until outside.",
+                    );
+            }
+            if let Some(note) = &doc.ruler_note {
+                ui.colored_label(ui.visuals().warn_fg_color, note);
+            }
             ui.add_space(4.0);
             let Some(r) = &doc.ruler else {
                 let hint = match next_mode {
@@ -530,19 +675,22 @@ pub fn window(ctx: &egui::Context, doc: &mut Document) {
                         }
                     }
                     RulerMode::Layers => {
-                        "Click a face in 3D or near a boundary in the slice."
+                        "Hover a face in 3D or an edge in the slice to preview the normal arrow, then click."
                     }
                 };
                 ui.weak(hint);
                 return;
             };
             let g = &doc.g;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(format!("{:.3} mm", r.length()))
                         .monospace()
                         .strong(),
                 );
+                if let Some(why) = &r.stopped_at {
+                    ui.weak(format!("(stopped at {why})"));
+                }
                 ui.label(
                     egui::RichText::new(format!(
                         "from ({:.2}, {:.2}, {:.2})",
@@ -555,6 +703,21 @@ pub fn window(ctx: &egui::Context, doc: &mut Document) {
             ui.horizontal(|ui| {
                 if ui.small_button("Copy (CSV)").clicked() {
                     ui.ctx().copy_text(r.csv(g));
+                }
+                if ui
+                    .small_button("Frame")
+                    .on_hover_text("Zoom 3D and the slice onto the measured line")
+                    .clicked()
+                {
+                    frame_ruler = true;
+                }
+                if r.origin.is_some()
+                    && ui
+                        .small_button("Flip")
+                        .on_hover_text("Measure in the opposite direction along the surface normal")
+                        .clicked()
+                {
+                    flip_ruler = true;
                 }
                 if ui.small_button("Clear").clicked() {
                     clear_ruler = true;
@@ -619,6 +782,18 @@ pub fn window(ctx: &egui::Context, doc: &mut Document) {
     if next_mode != doc.ruler_mode {
         doc.ruler_mode = next_mode;
         doc.ruler_anchor = None;
+        doc.ruler_note = None;
+        doc.ruler_slice_hover = None;
+    }
+    if stop_at_air != doc.ruler_stop_at_air {
+        doc.ruler_stop_at_air = stop_at_air;
+        doc.remeasure_ruler_layers();
+    }
+    if frame_ruler {
+        doc.frame_ruler();
+    }
+    if flip_ruler {
+        doc.flip_ruler();
     }
     if clear_ruler {
         doc.clear_ruler();
@@ -668,16 +843,20 @@ mod tests {
         let g = testkit::scene(3);
         let b = g.bounds();
         let c = b.center();
-        // Shoot from just outside the -x face in +x direction.
         let p = [b.lo[0], c[1], c[2]];
-        let r = through_layers(&g, p, [1.0, 0.0, 0.0], Depth::All).expect("layers");
+        let r = through_layers(&g, p, [1.0, 0.0, 0.0], Depth::All, true).expect("layers");
         assert_eq!(r.mode, RulerMode::Layers);
+        assert!(r.origin.is_some());
+        assert!(r.stopped_at.is_some());
         assert!(!r.stretches.is_empty());
         assert!(r.stretches[0].from.abs() < 1e-9);
         assert!(
-            r.stretches.iter().all(|s| !is_empty_stretch(&g, s)),
-            "layers must not contain empty/gas/outside stretches"
+            r.stretches.iter().all(|s| !is_stop_stretch(&g, s, true)),
+            "layers must not contain empty/gas/outside stretches when stop_at_air=true"
         );
+        // With stop_at_air=false it reaches at least as far.
+        let r_all = through_layers(&g, p, [1.0, 0.0, 0.0], Depth::All, false).expect("layers all");
+        assert!(r_all.length() >= r.length() - 1e-6);
     }
 
     #[test]
@@ -686,9 +865,8 @@ mod tests {
         let b = g.bounds();
         let c = b.center();
         let frame = Frame::axis(talaia::Axis::Z, c[2]);
-        // Click 1 mm outside the -x face of the world box.
         let p = [b.lo[0] - 1.0, c[1], c[2]];
-        let r = through_layers_slice(&g, &frame, p, 5.0, Depth::All)
+        let r = through_layers_slice(&g, &frame, p, 5.0, Depth::All, true)
             .expect("should find -x boundary within 5 mm");
         assert_eq!(r.mode, RulerMode::Layers);
         assert!(!r.stretches.is_empty());
