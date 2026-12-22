@@ -1000,6 +1000,7 @@ impl Document {
     /// Snapshot the current viewer state for saving to a `.view.json` file.
     pub fn capture_view_state(&self, choice: BackendChoice) -> ViewState {
         ViewState {
+            geometry: Some(self.path.clone()),
             camera: Some(self.orbit.state),
             scene: SceneData::from_scene(&self.scene, true),
             slice: SliceFileState::from_slice(&self.slice.state, self.slice.outlines),

@@ -22,9 +22,49 @@ pub fn default_state_path(input: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Whether `path` looks like a saved view file (`*.view.json`).
+pub fn is_view_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".view.json"))
+}
+
+/// Try to find the geometry file a view file refers to: first via `state.geometry`
+/// (absolute or relative to the view file's directory), then by stripping `.view.json`.
+pub fn resolve_geometry(view_path: &Path, state: &ViewState) -> Option<PathBuf> {
+    if let Some(g) = &state.geometry {
+        if g.is_absolute() && g.exists() {
+            return Some(g.clone());
+        }
+        if let Some(dir) = view_path.parent() {
+            let rel = dir.join(g);
+            if rel.exists() {
+                return Some(rel);
+            }
+        }
+        if g.exists() {
+            return Some(g.clone());
+        }
+    }
+    let name = view_path.file_name()?.to_str()?;
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".view.json") && name.len() > ".view.json".len() {
+        let stem = &name[..name.len() - ".view.json".len()];
+        let candidate = view_path.with_file_name(stem);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewState {
+    /// Geometry file this view was saved from (optional; lets opening a `.view.json`
+    /// directly reopen its geometry).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<PathBuf>,
     /// 3D orbit camera; `None` frames the geometry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera: Option<CameraState>,
@@ -406,6 +446,7 @@ mod tests {
     #[test]
     fn full_view_state_round_trips() {
         let state = ViewState {
+            geometry: Some(PathBuf::from("/tmp/geomAtlas.talaia.json")),
             camera: Some(CameraState {
                 target: [10.0, -20.0, 30.0],
                 distance: 1500.0,
@@ -508,5 +549,35 @@ mod tests {
         assert!(scene.hiding.hide.is_empty());
         assert!(scene.hiding.isolate.is_none());
         assert_eq!(warnings.len(), 2);
+    }
+
+    #[test]
+    fn view_file_detection_and_geometry_resolution() {
+        assert!(is_view_file(Path::new("/tmp/atlas.view.json")));
+        assert!(is_view_file(Path::new("model.gdml.VIEW.JSON")));
+        assert!(!is_view_file(Path::new("geomAtlas.talaia.json")));
+
+        let dir = std::env::temp_dir().join(format!("talaia-resolve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let geom = dir.join("model.gdml");
+        std::fs::write(&geom, "").unwrap();
+        let sidecar = dir.join("model.gdml.view.json");
+        let renamed = dir.join("custom.view.json");
+
+        // 1. Resolve by stripping `.view.json` when `geometry` is unset.
+        assert_eq!(
+            resolve_geometry(&sidecar, &ViewState::default()),
+            Some(geom.clone())
+        );
+        assert_eq!(resolve_geometry(&renamed, &ViewState::default()), None);
+
+        // 2. Resolve via `geometry` field even when the view file was renamed.
+        let with_geom = ViewState {
+            geometry: Some(geom.clone()),
+            ..ViewState::default()
+        };
+        assert_eq!(resolve_geometry(&renamed, &with_geom), Some(geom.clone()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

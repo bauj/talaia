@@ -146,7 +146,11 @@ impl ViewerApp {
         };
         let initial_state = app.dev.state.clone();
         if let Some(p) = input {
-            app.open_with_state(p, initial_state, &cc.egui_ctx);
+            if initial_state.is_none() && state::is_view_file(&p) {
+                app.open(p, &cc.egui_ctx);
+            } else {
+                app.open_with_state(p, initial_state, &cc.egui_ctx);
+            }
         }
         app
     }
@@ -177,6 +181,34 @@ impl ViewerApp {
     }
 
     fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if state::is_view_file(&path) {
+            if matches!(self.screen, Screen::Ready(_)) {
+                if let Err(e) = self.open_view_from(path) {
+                    self.say(format!("open view failed: {e}"));
+                }
+                return;
+            }
+            match ViewState::load(&path) {
+                Ok(vs) => {
+                    if let Some(geom) = state::resolve_geometry(&path, &vs) {
+                        self.open_with_state(geom, Some(path), ctx);
+                    } else {
+                        let msg = format!(
+                            "{} is a view file — open its geometry first, then use File → Open view… (or pass --state)",
+                            path.display()
+                        );
+                        self.say(msg.clone());
+                        self.screen = Screen::Start { error: Some(msg) };
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("open view failed: {e}");
+                    self.say(msg.clone());
+                    self.screen = Screen::Start { error: Some(msg) };
+                }
+            }
+            return;
+        }
         self.open_with_state(path, None, ctx);
     }
 
