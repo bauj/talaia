@@ -369,3 +369,106 @@ fn hide_isolate_and_level_match_engine_and_pick_through() {
         assert_eq!(fin.hits.labels, expected.labels);
     }
 }
+
+#[test]
+fn cutaways_and_radial_slice_match_engine_and_pick_behind_cut() {
+    let (g, _) = load("talaia-root/tests/data/rootgeom.talaia.json");
+    let region = talaia_scene::contents_box(&g).expect("region");
+    let orbit = Orbit::fit(&region, 120.0 / 90.0);
+    let solid = Arc::new(CompiledHiding::solid(&g));
+    let vis = Visibility::solid(&g);
+
+    // Test plane, wedge, and section box cutaways through CpuBackend.
+    let centre = region.center();
+    let plane_cut = talaia_viewer::cuts::CutState::Plane {
+        point: centre,
+        normal: orbit.forward().map(|x| -x),
+    };
+    let wedge_cut = talaia_viewer::cuts::CutState::Wedge {
+        point: centre,
+        axis: [0.0, 0.0, 1.0],
+        zero: [1.0, 0.0, 0.0],
+        from: -45.0,
+        to: 45.0,
+    };
+    let box_cut = talaia_viewer::cuts::CutState::Box {
+        lo: [0, 1, 2].map(|k| centre[k] - 0.25 * (region.hi[k] - region.lo[k])),
+        hi: [0, 1, 2].map(|k| centre[k] + 0.25 * (region.hi[k] - region.lo[k])),
+        keep: true,
+    };
+
+    let mut backend = CpuBackend::new(g.clone(), None);
+    for (gen_id, cut) in [
+        (1, plane_cut.cutaway()),
+        (2, wedge_cut.cutaway()),
+        (3, box_cut.cutaway()),
+    ] {
+        let cam = orbit.camera(120, 90, cut);
+        backend.start(Batch {
+            generation: gen_id,
+            camera: cam.clone(),
+            preview: false,
+            hiding: solid.clone(),
+        });
+        let fin = wait_one(&mut backend);
+        let expected = g.render(&cam, &vis).expect("engine render with cut");
+        assert_eq!(fin.hits.ids, expected.ids);
+        assert_eq!(fin.hits.labels, expected.labels);
+    }
+
+    // Picking with a plane cut through the centre sees behind the front half.
+    let cam_uncut = orbit.camera(120, 90, Cutaway::none());
+    let cam_cut = orbit.camera(120, 90, plane_cut.cutaway());
+    let fwd = orbit.forward();
+    let cut_n = fwd.map(|x| -x);
+    let depth_of = |p: talaia::Vec3| -> f64 { (0..3).map(|k| (p[k] - cam_cut.eye[k]) * fwd[k]).sum() };
+    let mut saw_cut_pick = false;
+    for j in (5..cam_cut.height).step_by(8) {
+        for i in (5..cam_cut.width).step_by(8) {
+            if let Some(p_cut) = pick_pixel(&g, &cam_cut, &solid, i, j) {
+                let side: f64 = (0..3).map(|k| (p_cut.point[k] - centre[k]) * cut_n[k]).sum();
+                assert!(
+                    side <= 1e-3,
+                    "picked point {:?} should not lie in the cut-away half-space (side={side})",
+                    p_cut.point
+                );
+                if let Some(p_uncut) = pick_pixel(&g, &cam_uncut, &solid, i, j)
+                    && depth_of(p_cut.point) > depth_of(p_uncut.point) + 1.0
+                {
+                    saw_cut_pick = true;
+                }
+            }
+        }
+    }
+    assert!(saw_cut_pick, "expected at least one pixel where cut revealed a deeper hit");
+
+    // Radial slice matches Geometry::locate_point across its pixel centres.
+    let radial = talaia_viewer::slice::Radial::about_z(
+        talaia_viewer::cuts::default_axis_point(&region),
+        30.0,
+    );
+    let state = SliceState::fit_radial(&region, Axis::Z, radial, 120.0 / 90.0);
+    let sl = state.slice(120, 90);
+    let tr = g.slice(&sl).expect("radial slice");
+    let ids = sl.pixels(&tr);
+    let shot = SliceShot {
+        state,
+        slice: sl.clone(),
+        labels: tr.labels,
+        ids,
+        seconds: 0.0,
+    };
+    let mut hits = 0usize;
+    for j in (5..sl.ny).step_by(10) {
+        for i in (5..sl.nx).step_by(10) {
+            let p = sl.pixel_centre(i, j);
+            let from_shot = shot.label_at(p).expect("in radial slice");
+            let located = g.locate_point(p);
+            assert_eq!(*from_shot, located, "radial slice label differs at ({i},{j})");
+            if located.status == Status::Inside {
+                hits += 1;
+            }
+        }
+    }
+    assert!(hits > 0, "expected solid hits in radial slice");
+}

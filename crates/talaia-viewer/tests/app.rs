@@ -303,6 +303,35 @@ fn open_orbit_pick_inspector_undo_and_backend_switch() {
     // Esc clears rule selection too.
     shortcut(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
     assert!(h.state().document().unwrap().selection.is_none());
+
+    // 8. Cutaways (add, select, Esc deselects cut first, toggle off, undo) + radial slice
+    //    + slice plane in 3D + cut 3D at the slice.
+    {
+        let doc = h.state_mut().document_mut().unwrap();
+        let plane = talaia_viewer::cuts::plane_facing(doc, doc.region.center());
+        doc.apply(Edit::AddCut(plane));
+        assert_eq!(doc.scene.cuts.len(), 1);
+        assert_eq!(doc.cut_selected, Some(0));
+        assert!(!doc.cutaway().is_empty());
+        let p = talaia_viewer::cuts::default_axis_point(&doc.region);
+        doc.slice
+            .set_radial(talaia_viewer::slice::Radial::about_z(p, 45.0), 1.0);
+        doc.slice_in_3d = true;
+        doc.set_cut_at_slice(true);
+    }
+    h.run_steps(3);
+    // Esc deselects the active cut.
+    shortcut(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(h.state().document().unwrap().cut_selected, None);
+    // Disable cut and undo.
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .apply(Edit::CutOn(0, false));
+    h.step();
+    assert!(!h.state().document().unwrap().scene.cut_on(0));
+    shortcut(&mut h, egui::Key::Z, ctrl);
+    assert!(h.state().document().unwrap().scene.cut_on(0));
 }
 
 #[test]

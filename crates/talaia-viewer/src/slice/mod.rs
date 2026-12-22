@@ -6,19 +6,107 @@
 
 use std::sync::Arc;
 
+use talaia::vec3::{add, cross, dot, normalize, scale, sub};
 use talaia::{Aabb, Axis, Depth, Geometry, Label, Slice, Status, Vec3};
 use talaia_render::colours::{ColourBy, Outlines, Paint, slice_rgb};
 use talaia_render::looks::Looks;
 use talaia_scene::rule::Matcher;
 
+use crate::cuts;
 use crate::tasks::Latest;
 use crate::view3d::{BACKGROUND, PICKED};
+
+/// A radial slice plane: through the axis through `point` along `axis`, turned by `phi`
+/// degrees (right-handed about `axis`, from `zero`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Radial {
+    pub point: Vec3,
+    pub axis: Vec3,
+    pub zero: Vec3,
+    pub phi: f64,
+}
+
+impl Radial {
+    pub fn about_axis(k: usize, point: Vec3, phi: f64) -> Radial {
+        let (axis, zero) = cuts::RADIAL[k];
+        Radial {
+            point,
+            axis,
+            zero,
+            phi,
+        }
+    }
+
+    pub fn about_z(point: Vec3, phi: f64) -> Radial {
+        Radial::about_axis(2, point, phi)
+    }
+
+    /// Which coordinate axis (`0..3`) this radial plane revolves around, if axis-aligned.
+    pub fn axis_index(&self) -> Option<usize> {
+        cuts::along_axis(normalize(self.axis))
+    }
+}
+
+/// An orthonormal frame of a slice plane: points `origin + a·u + b·v`, `n` its unit normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub origin: Vec3,
+    pub u: Vec3,
+    pub v: Vec3,
+    pub n: Vec3,
+}
+
+impl Frame {
+    pub fn axis(axis: Axis, at: f64) -> Frame {
+        let (a, b) = plane_axes(axis);
+        let e = |k: usize| {
+            let mut v = [0.0; 3];
+            v[k] = 1.0;
+            v
+        };
+        let n = e(axis.index());
+        Frame {
+            origin: scale(n, at),
+            u: e(a),
+            v: e(b),
+            n,
+        }
+    }
+
+    pub fn radial(r: &Radial, at: f64) -> Frame {
+        let a = normalize(r.axis);
+        let e0 = normalize(sub(r.zero, scale(a, dot(r.zero, a))));
+        let e90 = cross(a, e0);
+        let (s, c) = r.phi.to_radians().sin_cos();
+        let u = add(scale(e0, c), scale(e90, s));
+        let n = cross(u, a);
+        Frame {
+            origin: add(r.point, scale(n, at)),
+            u,
+            v: a,
+            n,
+        }
+    }
+
+    /// Plane coordinates `[a, b]` of `p` and signed distance off the plane along `n`.
+    pub fn coords(&self, p: Vec3) -> ([f64; 2], f64) {
+        let q = sub(p, self.origin);
+        ([dot(q, self.u), dot(q, self.v)], dot(q, self.n))
+    }
+
+    pub fn point(&self, c: [f64; 2]) -> Vec3 {
+        add(self.origin, add(scale(self.u, c[0]), scale(self.v, c[1])))
+    }
+}
 
 /// Which plane the slice shows and what part of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SliceState {
     pub axis: Axis,
-    /// The plane's position along its axis, mm.
+    /// When set, the slice is a radial plane instead of `axis = at`.
+    pub radial: Option<Radial>,
+    /// The plane's position along its normal (mm): coordinate along `axis`, or offset
+    /// off the radial axis.
     pub at: f64,
     /// The centre of the view in the plane's two coordinates (mm).
     pub centre: [f64; 2],
@@ -47,31 +135,73 @@ impl SliceState {
         let (wa, wb) = (region.hi[a] - region.lo[a], region.hi[b] - region.lo[b]);
         SliceState {
             axis,
+            radial: None,
             at: c[axis.index()],
             centre: [c[a], c[b]],
             width: 1.05 * wa.max(wb * aspect).max(1e-3),
         }
     }
 
+    /// Frame `region` on the radial plane `r` (with `at = 0`).
+    pub fn fit_radial(region: &Aabb, axis: Axis, r: Radial, aspect: f64) -> SliceState {
+        let frame = Frame::radial(&r, 0.0);
+        let (mut lo_u, mut hi_u) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut lo_v, mut hi_v) = (f64::INFINITY, f64::NEG_INFINITY);
+        for k in 0..8 {
+            let corner = [
+                if k & 1 == 0 { region.lo[0] } else { region.hi[0] },
+                if k & 2 == 0 { region.lo[1] } else { region.hi[1] },
+                if k & 4 == 0 { region.lo[2] } else { region.hi[2] },
+            ];
+            let ([u, v], _) = frame.coords(corner);
+            lo_u = lo_u.min(u);
+            hi_u = hi_u.max(u);
+            lo_v = lo_v.min(v);
+            hi_v = hi_v.max(v);
+        }
+        let (wu, wv) = (hi_u - lo_u, hi_v - lo_v);
+        SliceState {
+            axis,
+            radial: Some(r),
+            at: 0.0,
+            centre: [0.5 * (lo_u + hi_u), 0.5 * (lo_v + hi_v)],
+            width: 1.05 * wu.max(wv * aspect).max(1e-3),
+        }
+    }
+
+    pub fn frame(&self) -> Frame {
+        match &self.radial {
+            Some(r) => Frame::radial(r, self.at),
+            None => Frame::axis(self.axis, self.at),
+        }
+    }
+
     /// The point of the plane at its coordinates `c`.
     pub fn point(&self, c: [f64; 2]) -> Vec3 {
-        let (a, b) = plane_axes(self.axis);
-        let mut p = [0.0; 3];
-        p[self.axis.index()] = self.at;
-        p[a] = c[0];
-        p[b] = c[1];
-        p
+        self.frame().point(c)
+    }
+
+    /// The 4 corners of the slice view in 3D, clockwise from top-left, for a view of
+    /// `aspect` = width / height.
+    pub fn corners(&self, aspect: f64) -> [Vec3; 4] {
+        let f = self.frame();
+        let hw = 0.5 * self.width;
+        let hh = 0.5 * self.width / aspect.max(1e-6);
+        let c = self.centre;
+        [
+            f.point([c[0] - hw, c[1] + hh]),
+            f.point([c[0] + hw, c[1] + hh]),
+            f.point([c[0] + hw, c[1] - hh]),
+            f.point([c[0] - hw, c[1] - hh]),
+        ]
     }
 
     /// The slice of a view `nx × ny` pixels.
     pub fn slice(&self, nx: usize, ny: usize) -> Slice {
-        let (a, b) = plane_axes(self.axis);
-        let (mut u, mut v) = ([0.0; 3], [0.0; 3]);
-        u[a] = 1.0;
-        v[b] = 1.0;
+        let f = self.frame();
         let height = self.width * ny as f64 / nx as f64;
-        let mut s = Slice::plane(self.point(self.centre), u, v, self.width, height, nx)
-            .expect("axis-aligned plane");
+        let mut s = Slice::plane(f.point(self.centre), f.u, f.v, self.width, height, nx)
+            .expect("orthonormal slice frame");
         s.ny = ny;
         s
     }
@@ -154,6 +284,8 @@ pub struct SliceView {
     texture_state: Option<(SliceState, f64)>,
     ctx: egui::Context,
     fitted: bool,
+    /// Last rendered width / height of the slice pane (for 3D outline corners).
+    pub last_aspect: f64,
 }
 
 impl SliceView {
@@ -176,24 +308,66 @@ impl SliceView {
             texture_state: None,
             ctx,
             fitted: false,
+            last_aspect: 1.0,
         }
     }
 
-    /// Frame the region on the current axis.
+    /// Frame the region on the current axis or radial plane.
     pub fn fit(&mut self, aspect: f64) {
         let at = self.state.at;
         let axis = self.state.axis;
-        self.state = SliceState::fit(&self.region, axis, aspect);
-        if self.fitted {
-            self.state.at = at;
+        if let Some(r) = self.state.radial {
+            self.state = SliceState::fit_radial(&self.region, axis, r, aspect);
+            if self.fitted {
+                self.state.at = at;
+            }
+        } else {
+            self.state = SliceState::fit(&self.region, axis, aspect);
+            if self.fitted {
+                self.state.at = at;
+            }
         }
         self.fitted = true;
     }
 
     pub fn set_axis(&mut self, axis: Axis, aspect: f64) {
         self.state.axis = axis;
+        self.state.radial = None;
         self.fitted = false;
         self.fit(aspect);
+    }
+
+    pub fn set_radial(&mut self, r: Radial, aspect: f64) {
+        self.state.radial = Some(r);
+        self.state.at = 0.0;
+        self.fitted = false;
+        self.fit(aspect);
+    }
+
+    /// Move the current slice plane so it passes through `p`, keeping the current view width.
+    pub fn slice_through(&mut self, p: Vec3) {
+        let f = self.state.frame();
+        let (c, off) = f.coords(p);
+        self.state.at += off;
+        self.state.centre = c;
+        self.fitted = true;
+    }
+
+    /// Switch to a radial slice about z through `axis_point` turned to pass through `p`.
+    pub fn radial_through(&mut self, p: Vec3, axis_point: Vec3, aspect: f64) {
+        let phi = (p[1] - axis_point[1])
+            .atan2(p[0] - axis_point[0])
+            .to_degrees();
+        let r = Radial::about_z(axis_point, phi);
+        self.set_radial(r, aspect);
+    }
+
+    pub fn frame(&self) -> Frame {
+        self.state.frame()
+    }
+
+    pub fn corners(&self) -> [Vec3; 4] {
+        self.state.corners(self.last_aspect)
     }
 
     pub fn set_depth(&mut self, depth: Depth) {
@@ -203,21 +377,41 @@ impl SliceView {
         }
     }
 
-    /// Centre the slice on `b` (keeping the current axis).
+    /// Centre the slice on `b` (keeping the current plane orientation).
     pub fn frame_box(&mut self, b: &Aabb, aspect: f64) {
-        let (a, c_ax) = plane_axes(self.state.axis);
-        let c = b.center();
-        let (wa, wb) = (b.hi[a] - b.lo[a], b.hi[c_ax] - b.lo[c_ax]);
-        self.state.at = c[self.state.axis.index()];
-        self.state.centre = [c[a], c[c_ax]];
-        self.state.width = 1.15 * wa.max(wb * aspect).max(1e-3);
+        let f = self.state.frame();
+        let (mut lo_u, mut hi_u) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut lo_v, mut hi_v) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (_, off) = f.coords(b.center());
+        for k in 0..8 {
+            let corner = [
+                if k & 1 == 0 { b.lo[0] } else { b.hi[0] },
+                if k & 2 == 0 { b.lo[1] } else { b.hi[1] },
+                if k & 4 == 0 { b.lo[2] } else { b.hi[2] },
+            ];
+            let ([u, v], _) = f.coords(corner);
+            lo_u = lo_u.min(u);
+            hi_u = hi_u.max(u);
+            lo_v = lo_v.min(v);
+            hi_v = hi_v.max(v);
+        }
+        let (wu, wv) = (hi_u - lo_u, hi_v - lo_v);
+        self.state.at += off;
+        self.state.centre = [0.5 * (lo_u + hi_u), 0.5 * (lo_v + hi_v)];
+        self.state.width = 1.15 * wu.max(wv * aspect).max(1e-3);
         self.fitted = true;
     }
 
-    /// The range the plane's position can take: the region along its axis.
+    /// The range the plane's position can take: the region along its normal.
     pub fn at_range(&self) -> (f64, f64) {
-        let k = self.state.axis.index();
-        (self.region.lo[k], self.region.hi[k])
+        if self.state.radial.is_some() {
+            let d = [0, 1, 2].map(|i| self.region.hi[i] - self.region.lo[i]);
+            let r = 0.5 * (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            (-r, r)
+        } else {
+            let k = self.state.axis.index();
+            (self.region.lo[k], self.region.hi[k])
+        }
     }
 
     pub fn shot(&self) -> Option<&Arc<SliceShot>> {
@@ -236,8 +430,11 @@ impl SliceView {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "slice view")
         });
+        if rect.width() > 1.0 && rect.height() > 1.0 {
+            self.last_aspect = (rect.width() / rect.height()) as f64;
+        }
         if !self.fitted && rect.width() > 1.0 {
-            self.fit((rect.width() / rect.height().max(1.0)) as f64);
+            self.fit(self.last_aspect);
         }
         let mm_per_point = self.state.width / rect.width().max(1.0) as f64;
         let to_plane = |pos: egui::Pos2, s: &SliceState| -> [f64; 2] {
@@ -270,7 +467,7 @@ impl SliceView {
                     before[1] + (pos.y - c.y) as f64 * mpp,
                 ];
             }
-            // Step the plane: a hundredth of the view, Shift ten times that.
+            // Step the plane: a hundredth of the view (or 1° for radial), Shift 10×.
             let (up, down, shift) = ui.input(|i| {
                 (
                     i.key_pressed(egui::Key::PageUp),
@@ -278,12 +475,22 @@ impl SliceView {
                     i.modifiers.shift,
                 )
             });
-            let step = self.state.width / 100.0 * if shift { 10.0 } else { 1.0 };
-            if up {
-                self.state.at += step;
-            }
-            if down {
-                self.state.at -= step;
+            let mult = if shift { 10.0 } else { 1.0 };
+            if let Some(r) = &mut self.state.radial {
+                if up {
+                    r.phi = ((r.phi + mult + 180.0).rem_euclid(360.0)) - 180.0;
+                }
+                if down {
+                    r.phi = ((r.phi - mult + 180.0).rem_euclid(360.0)) - 180.0;
+                }
+            } else {
+                let step = self.state.width / 100.0 * mult;
+                if up {
+                    self.state.at += step;
+                }
+                if down {
+                    self.state.at -= step;
+                }
             }
             let p = self.state.point(to_plane(pos, &self.state));
             events.hovered = Some(p);
@@ -397,7 +604,7 @@ impl SliceView {
         let (Some(t), Some((s, height))) = (&self.texture, self.texture_state) else {
             return;
         };
-        if s.axis != self.state.axis {
+        if s.axis != self.state.axis || s.radial != self.state.radial {
             return;
         }
         let mpp = self.state.width / rect.width().max(1.0) as f64;
@@ -503,6 +710,7 @@ mod tests {
     fn slice_covers_the_view_and_points_map_back() {
         let st = SliceState {
             axis: Axis::Y,
+            radial: None,
             at: 3.0,
             centre: [10.0, -5.0],
             width: 40.0,
@@ -517,5 +725,29 @@ mod tests {
         for i in 0..3 {
             assert!((mid[i] - c[i]).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn radial_slice_frame_and_corners_round_trip() {
+        let region = Aabb {
+            lo: [-100.0, -80.0, -200.0],
+            hi: [100.0, 80.0, 200.0],
+        };
+        let r = Radial::about_z([0.0, 0.0, 0.0], 35.0);
+        let st = SliceState::fit_radial(&region, Axis::Z, r, 1.5);
+        let f = st.frame();
+        assert!(dot(f.u, f.v).abs() < 1e-12);
+        assert!(dot(f.u, f.n).abs() < 1e-12);
+        assert!(dot(f.v, f.n).abs() < 1e-12);
+        for corner in st.corners(1.5) {
+            let (uv, off) = f.coords(corner);
+            assert!(off.abs() < 1e-9);
+            let back = f.point(uv);
+            for i in 0..3 {
+                assert!((back[i] - corner[i]).abs() < 1e-9);
+            }
+        }
+        let sl = st.slice(240, 160);
+        assert_eq!((sl.nx, sl.ny), (240, 160));
     }
 }

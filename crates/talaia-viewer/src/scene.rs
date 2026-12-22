@@ -2,13 +2,20 @@
 //! [`Edit`]s, which a [`History`] undoes as whole scenes. Moving the camera or the
 //! slice is not an edit.
 
+use talaia::Cutaway;
 use talaia_render::colours::ColourBy;
 use talaia_scene::{Hiding, Rule};
+
+use crate::cuts::CutState;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
     pub colour_by: ColourBy,
     pub hiding: Hiding,
+    /// Cuts of the 3D view: planes, wedges, boxes.
+    pub cuts: Vec<CutState>,
+    /// Indices into `cuts` that are turned off (ascending): kept, cutting nothing.
+    pub cuts_off: Vec<usize>,
 }
 
 impl Default for Scene {
@@ -16,7 +23,33 @@ impl Default for Scene {
         Scene {
             colour_by: ColourBy::Volume,
             hiding: Hiding::default(),
+            cuts: Vec::new(),
+            cuts_off: Vec::new(),
         }
+    }
+}
+
+impl Scene {
+    /// Whether cut `k` is enabled.
+    pub fn cut_on(&self, k: usize) -> bool {
+        !self.cuts_off.contains(&k)
+    }
+
+    /// All enabled cuts with their indices.
+    pub fn cuts_on(&self) -> impl Iterator<Item = (usize, &CutState)> {
+        self.cuts
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| self.cut_on(*k))
+    }
+
+    /// Combined cutaway of all enabled cuts.
+    pub fn cutaway(&self) -> Cutaway {
+        let mut c = Cutaway::none();
+        for (_, cut) in self.cuts_on() {
+            c = c.union(cut.cutaway());
+        }
+        c
     }
 }
 
@@ -31,6 +64,11 @@ pub enum Edit {
     Isolate(Option<Rule>),
     Level(Option<u32>),
     ShowAll,
+    AddCut(CutState),
+    SetCut(usize, CutState),
+    RemoveCut(usize),
+    ClearCuts,
+    CutOn(usize, bool),
 }
 
 impl Edit {
@@ -47,6 +85,12 @@ impl Edit {
             Edit::Level(Some(n)) => format!("level {n}"),
             Edit::Level(None) => "all levels".into(),
             Edit::ShowAll => "show all".into(),
+            Edit::AddCut(c) => format!("add {}", c.describe()),
+            Edit::SetCut(_, c) => format!("move {}", c.describe()),
+            Edit::RemoveCut(_) => "remove cut".into(),
+            Edit::ClearCuts => "remove all cuts".into(),
+            Edit::CutOn(_, true) => "enable cut".into(),
+            Edit::CutOn(_, false) => "disable cut".into(),
         }
     }
 
@@ -68,6 +112,37 @@ impl Edit {
             Edit::Isolate(r) => s.hiding.isolate = r.clone(),
             Edit::Level(l) => s.hiding.level = *l,
             Edit::ShowAll => s.hiding.show_all(),
+            Edit::AddCut(c) => s.cuts.push(*c),
+            Edit::SetCut(i, c) => {
+                if let Some(slot) = s.cuts.get_mut(*i) {
+                    *slot = *c;
+                }
+            }
+            Edit::RemoveCut(i) => {
+                if *i < s.cuts.len() {
+                    s.cuts.remove(*i);
+                    s.cuts_off.retain(|&k| k != *i);
+                    for k in &mut s.cuts_off {
+                        if *k > *i {
+                            *k -= 1;
+                        }
+                    }
+                }
+            }
+            Edit::ClearCuts => {
+                s.cuts.clear();
+                s.cuts_off.clear();
+            }
+            Edit::CutOn(i, on) => {
+                if *i < s.cuts.len() {
+                    if *on {
+                        s.cuts_off.retain(|&k| k != *i);
+                    } else if !s.cuts_off.contains(i) {
+                        s.cuts_off.push(*i);
+                        s.cuts_off.sort_unstable();
+                    }
+                }
+            }
         }
     }
 }
@@ -88,6 +163,17 @@ impl History {
             return false;
         }
         self.undo.push((std::mem::replace(scene, next), e.name()));
+        self.redo.clear();
+        true
+    }
+
+    /// Record a change already made directly to `scene` (e.g., at the end of a live
+    /// handle drag) as a single undo step from `before`.
+    pub fn push_from(&mut self, before: Scene, current: &Scene, name: String) -> bool {
+        if before == *current {
+            return false;
+        }
+        self.undo.push((before, name));
         self.redo.clear();
         true
     }
@@ -133,5 +219,48 @@ mod tests {
         assert_eq!(s.colour_by, ColourBy::Material);
         h.apply(&mut s, Edit::Colour(ColourBy::Volume));
         assert!(h.redo(&mut s).is_none(), "a new edit drops what could be redone");
+    }
+
+    #[test]
+    fn cut_edits_toggle_remove_and_live_drag_undo() {
+        let mut s = Scene::default();
+        let mut h = History::default();
+        let plane = CutState::Plane {
+            point: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+        };
+        let wedge = CutState::Wedge {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            zero: [1.0, 0.0, 0.0],
+            from: 0.0,
+            to: 90.0,
+        };
+        assert!(h.apply(&mut s, Edit::AddCut(plane)));
+        assert!(h.apply(&mut s, Edit::AddCut(wedge)));
+        assert_eq!(s.cuts.len(), 2);
+        assert!(s.cut_on(0) && s.cut_on(1));
+
+        // Disable cut 1, then remove cut 0: cuts_off should shift index 1 -> 0.
+        assert!(h.apply(&mut s, Edit::CutOn(1, false)));
+        assert!(!s.cut_on(1));
+        assert!(h.apply(&mut s, Edit::RemoveCut(0)));
+        assert_eq!(s.cuts.len(), 1);
+        assert!(!s.cut_on(0));
+        assert!(s.cutaway().is_empty());
+
+        // Re-enable and simulate a live drag committed as one undo step.
+        assert!(h.apply(&mut s, Edit::CutOn(0, true)));
+        let before = s.clone();
+        s.cuts[0] = CutState::Wedge {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            zero: [1.0, 0.0, 0.0],
+            from: 15.0,
+            to: 105.0,
+        };
+        assert!(h.push_from(before, &s, "move wedge".into()));
+        assert_eq!(h.undo(&mut s).as_deref(), Some("move wedge"));
+        assert_eq!(s.cuts[0], wedge);
     }
 }

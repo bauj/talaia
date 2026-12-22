@@ -7,13 +7,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use talaia::vec3::{dot, scale, sub};
 use talaia::view::short_name;
-use talaia::{Aabb, Camera, Cutaway, Geometry, Vec3};
+use talaia::{Aabb, Camera, Clip, Cutaway, Geometry, Vec3};
 use talaia_render::colours::ColourBy;
 use talaia_scene::rule::Matcher;
 use talaia_scene::{CompiledHiding, Rule};
 
 use crate::camera::Orbit;
+use crate::cuts::{self, CutState};
 use crate::pick::{self, Picked};
 use crate::scene::{Edit, History, Scene};
 use crate::slice::{SliceLook, SliceView};
@@ -108,8 +110,22 @@ pub struct Document {
     gpu: Option<Task<Result<GpuReady, String>>>,
     gpu_ready: Option<GpuReady>,
     /// Whether the 3D view is currently using the CPU only because the active hiding
-    /// rules do not fit on the GPU (switches back automatically once they do).
+    /// rules or cuts exceed the GPU's limits (switches back automatically once they fit).
     gpu_fallback: bool,
+    /// Show cut outlines and handles in the 3D view (selected cut is always shown).
+    pub show_cuts: bool,
+    /// Show the 2D slice plane rectangle and handles in the 3D view.
+    pub slice_in_3d: bool,
+    /// True while the user is dragging/editing the slice plane position/angle in its header.
+    pub slice_moving: bool,
+    /// Cut away the side of the 2D slice plane facing the eye in 3D.
+    pub cut_at_slice: bool,
+    /// Currently selected cut index (expanded in Section menu; rings shown in 3D).
+    pub cut_selected: Option<usize>,
+    /// Whether the 3D slice plane handle is selected (rings shown in 3D).
+    pub slice_selected: bool,
+    /// Last rendered height of the 3D view in logical points (for constant-size handles).
+    pub view3d_height: f32,
     /// What the 3D view's middle drag turns about.
     pub drag_pivot: Option<Vec3>,
     /// News for the status bar.
@@ -173,6 +189,13 @@ impl Document {
             gpu,
             gpu_ready: None,
             gpu_fallback: false,
+            show_cuts: true,
+            slice_in_3d: false,
+            slice_moving: false,
+            cut_at_slice: false,
+            cut_selected: None,
+            slice_selected: false,
+            view3d_height: 600.0,
             drag_pivot: None,
             messages,
             fit_pending: true,
@@ -222,36 +245,135 @@ impl Document {
 
     pub fn apply(&mut self, e: Edit) {
         let old_hiding = self.scene.hiding.clone();
+        let old_cuts = (self.scene.cuts.clone(), self.scene.cuts_off.clone());
         let isolate_target = match &e {
             Edit::Isolate(Some(r)) => Some(r.clone()),
             _ => None,
         };
-        if self.history.apply(&mut self.scene, e) && self.scene.hiding != old_hiding {
-            self.sync_hiding();
-            if let Some(r) = isolate_target {
-                self.frame_rule(&r);
+        let added_cut = matches!(&e, Edit::AddCut(_));
+        let cleared_cuts = matches!(&e, Edit::ClearCuts);
+        let removed_cut = match &e {
+            Edit::RemoveCut(k) => Some(*k),
+            _ => None,
+        };
+        if self.history.apply(&mut self.scene, e) {
+            if added_cut {
+                self.select_cut(self.scene.cuts.len().checked_sub(1));
+            } else if cleared_cuts {
+                self.cut_selected = None;
+            } else if let Some(k) = removed_cut {
+                self.cut_selected = match self.cut_selected {
+                    Some(sel) if sel == k => None,
+                    Some(sel) if sel > k => Some(sel - 1),
+                    other => other,
+                };
+            }
+            if self.scene.hiding != old_hiding {
+                self.sync_hiding();
+                if let Some(r) = isolate_target {
+                    self.frame_rule(&r);
+                }
+            } else if (self.scene.cuts.clone(), self.scene.cuts_off.clone()) != old_cuts {
+                let ctx = self.ctx.clone();
+                self.sync_gpu_visibility(&ctx);
             }
         }
     }
 
     pub fn undo(&mut self) {
         let old_hiding = self.scene.hiding.clone();
+        let old_cuts = (self.scene.cuts.clone(), self.scene.cuts_off.clone());
         if let Some(n) = self.history.undo(&mut self.scene) {
             self.messages.push(format!("undid {n}"));
+            self.clamp_cut_selection();
             if self.scene.hiding != old_hiding {
                 self.sync_hiding();
+            } else if (self.scene.cuts.clone(), self.scene.cuts_off.clone()) != old_cuts {
+                let ctx = self.ctx.clone();
+                self.sync_gpu_visibility(&ctx);
             }
         }
     }
 
     pub fn redo(&mut self) {
         let old_hiding = self.scene.hiding.clone();
+        let old_cuts = (self.scene.cuts.clone(), self.scene.cuts_off.clone());
         if let Some(n) = self.history.redo(&mut self.scene) {
             self.messages.push(format!("redid {n}"));
+            self.clamp_cut_selection();
             if self.scene.hiding != old_hiding {
                 self.sync_hiding();
+            } else if (self.scene.cuts.clone(), self.scene.cuts_off.clone()) != old_cuts {
+                let ctx = self.ctx.clone();
+                self.sync_gpu_visibility(&ctx);
             }
         }
+    }
+
+    fn clamp_cut_selection(&mut self) {
+        if self.cut_selected.is_some_and(|k| k >= self.scene.cuts.len()) {
+            self.cut_selected = None;
+        }
+    }
+
+    pub fn select_cut(&mut self, k: Option<usize>) {
+        self.cut_selected = k.filter(|&i| i < self.scene.cuts.len());
+        if self.cut_selected.is_some() {
+            self.slice_selected = false;
+        }
+    }
+
+    pub fn select_slice(&mut self, on: bool) {
+        self.slice_selected = on;
+        if on {
+            self.cut_selected = None;
+        }
+    }
+
+    /// Update cut `k` in place during a live 3D handle drag (without pushing an undo step).
+    pub fn set_cut_live(&mut self, k: usize, cut: CutState) {
+        if let Some(slot) = self.scene.cuts.get_mut(k) {
+            *slot = cut;
+        }
+    }
+
+    /// Commit a completed 3D handle drag as a single undo step and refresh GPU fallback.
+    pub fn commit_cut_drag(&mut self, before: Scene, name: String) {
+        if self.history.push_from(before, &self.scene, name) {
+            let ctx = self.ctx.clone();
+            self.sync_gpu_visibility(&ctx);
+        }
+    }
+
+    pub fn set_cut_at_slice(&mut self, on: bool) {
+        if self.cut_at_slice != on {
+            self.cut_at_slice = on;
+            let ctx = self.ctx.clone();
+            self.sync_gpu_visibility(&ctx);
+        }
+    }
+
+    pub fn slice_shown_in_3d(&self) -> bool {
+        self.slice_in_3d || self.slice_moving
+    }
+
+    /// Combined cutaway of all enabled scene cuts plus the slice plane (if `cut_at_slice`).
+    pub fn cutaway(&self) -> Cutaway {
+        let mut c = self.scene.cutaway();
+        if self.cut_at_slice {
+            let f = self.slice.frame();
+            let eye = self.orbit.eye();
+            let n = if dot(sub(eye, f.origin), f.n) < 0.0 {
+                scale(f.n, -1.0)
+            } else {
+                f.n
+            };
+            c = c.union(Cutaway::plane(Clip {
+                point: f.origin,
+                normal: n,
+            }));
+        }
+        c
     }
 
     fn sync_hiding(&mut self) {
@@ -270,12 +392,23 @@ impl Document {
     }
 
     /// Upload the current visibility to the GPU if available, falling back to CPU when
-    /// the rules exceed the GPU's 1-bit-per-level limit and switching back once they fit.
+    /// the rules or active cuts exceed the GPU's limits and switching back once they fit.
     fn sync_gpu_visibility(&mut self, ctx: &egui::Context) {
         let Some(ready) = &self.gpu_ready else {
             return;
         };
-        match ready.apply_hiding(&self.g, &self.compiled_hiding) {
+        let cut = self.cutaway();
+        let res = if !cuts::fits_gpu(&cut) {
+            let (r, p) = cuts::gpu_cut_counts(&cut);
+            Err(format!(
+                "cutaways exceed GPU limit ({r} regions / {p} planes; max {} / {})",
+                cuts::GPU_MAX_CUT_REGIONS,
+                cuts::GPU_MAX_CUT_PLANES,
+            ))
+        } else {
+            ready.apply_hiding(&self.g, &self.compiled_hiding)
+        };
+        match res {
             Ok(()) => {
                 if !self.view3d.on_gpu() {
                     if self.gpu_fallback {
@@ -292,7 +425,7 @@ impl Document {
             Err(why) => {
                 if self.view3d.on_gpu() || !self.gpu_fallback {
                     self.messages
-                        .push(format!("tracing on the CPU for these rules: {why}"));
+                        .push(format!("tracing on the CPU: {why}"));
                 }
                 self.gpu_fallback = true;
                 if self.view3d.on_gpu() {
@@ -424,9 +557,9 @@ impl Document {
         }
     }
 
-    /// The camera of the 3D view for an image of `w × h` pixels.
+    /// The camera of the 3D view for an image of `w × h` pixels, with active cutaways.
     pub fn camera_for(&self, w: usize, h: usize) -> Camera {
-        self.orbit.camera(w, h, Cutaway::none())
+        self.orbit.camera(w, h, self.cutaway())
     }
 
     /// Ask what is at pixel `(i, j)` of the 3D view's camera.

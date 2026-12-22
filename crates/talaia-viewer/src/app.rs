@@ -13,12 +13,14 @@ use talaia_render::colours::ColourBy;
 use talaia_scene::Rule;
 use talaia_scene::open::MaterialSource;
 
+use crate::cuts::{self, CutState};
 use crate::document::{BackendChoice, Document, Where, with_contents};
+use crate::handles::{CutHandles, Proj};
 use crate::loading::{self, LoadOutcome, Loading, RootChoice};
 use crate::scene::Edit;
 use crate::settings::Settings;
 use crate::sidebar::{self, SidebarAction, SidebarState};
-use crate::slice::{axis_name, plane_axes};
+use crate::slice::{Radial, axis_name, plane_axes};
 use crate::view3d::{PICKED, project};
 use crate::{gizmo, inspector, navigation};
 
@@ -74,6 +76,7 @@ pub struct ViewerApp {
     log: Vec<String>,
     settings: Settings,
     sidebar: SidebarState,
+    cut_handles: CutHandles,
     screenshot_asked: bool,
     orbit_phase: OrbitPhase,
     maximised: Option<Where>,
@@ -125,6 +128,7 @@ impl ViewerApp {
             log: Vec::new(),
             settings,
             sidebar: SidebarState::default(),
+            cut_handles: CutHandles::default(),
             screenshot_asked: false,
             orbit_phase: OrbitPhase::Waiting,
             maximised: None,
@@ -521,8 +525,13 @@ impl ViewerApp {
                 doc.redo();
             }
             if esc {
-                doc.clear_pick();
-                doc.clear_selection();
+                if doc.cut_selected.is_some() || doc.slice_selected {
+                    doc.select_cut(None);
+                    doc.select_slice(false);
+                } else {
+                    doc.clear_pick();
+                    doc.clear_selection();
+                }
             }
             if key_h
                 && let Some(r) = doc.target_rule()
@@ -710,6 +719,7 @@ impl ViewerApp {
         self.settings.inspector_width = Some(inspector_resp.response.rect.width());
         // The views.
         let maximised = &mut self.maximised;
+        let cut_handles = &mut self.cut_handles;
         egui::CentralPanel::default_margins().show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();
             let gap = 4.0;
@@ -737,7 +747,7 @@ impl ViewerApp {
             }
             if let Some(r) = left {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-                view3d_ui(&mut child, doc, maximised);
+                view3d_ui(&mut child, doc, cut_handles, maximised);
             }
             if let Some(r) = right {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
@@ -955,8 +965,315 @@ fn header(
     });
 }
 
-fn view3d_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>) {
+/// A popup button for settings that stays open while widgets inside it are clicked
+/// (unlike `ui.menu_button`, which closes on any click), closing only on click outside
+/// or `Esc`.
+fn settings_button(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    content: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let config = egui::containers::menu::MenuConfig::new()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    egui::containers::menu::MenuButton::new(text.into())
+        .config(config)
+        .ui(ui, content)
+        .0
+}
+
+fn section_label(doc: &Document) -> String {
+    let n = doc.scene.cuts.len();
+    let on = doc.scene.cuts_on().count();
+    match (n, on) {
+        (0, _) => "Section".to_string(),
+        (n, on) if on == n => format!("Section · {n}"),
+        (n, on) => format!("Section · {on} of {n}"),
+    }
+}
+
+fn section_menu_ui(ui: &mut egui::Ui, doc: &mut Document) {
+    ui.set_min_width(300.0);
+    let mut add_cut: Option<CutState> = None;
+    let mut toggle_cut: Option<(usize, bool)> = None;
+    let mut set_cut: Option<(usize, CutState)> = None;
+    let mut remove_cut: Option<usize> = None;
+    let mut clear_cuts = false;
+    let mut select_cut: Option<Option<usize>> = None;
+
+    ui.horizontal_wrapped(|ui| {
+        let focus = doc
+            .picked
+            .as_ref()
+            .map_or(doc.region.center(), |p| p.point);
+        if ui
+            .button("+ plane")
+            .on_hover_text("Through the picked point (or centre), cutting away the side facing you")
+            .clicked()
+        {
+            add_cut = Some(cuts::plane_facing(doc, focus));
+        }
+        if ui
+            .button("+ wedge")
+            .on_hover_text("A quarter wedge about z, open towards you")
+            .clicked()
+        {
+            let p = cuts::default_axis_point(&doc.region);
+            add_cut = Some(cuts::wedge_facing(doc, p));
+        }
+        if ui
+            .button("+ section box")
+            .on_hover_text("Only what is inside: around the picked volume, or the middle half")
+            .clicked()
+        {
+            add_cut = Some(cuts::section_box(doc));
+        }
+        if !doc.scene.cuts.is_empty()
+            && ui
+                .button("Remove all")
+                .on_hover_text("Remove every cut (undoable with Ctrl+Z)")
+                .clicked()
+        {
+            clear_cuts = true;
+        }
+    });
+
+    if !doc.scene.cuts.is_empty() {
+        ui.separator();
+    }
+    let speed = 0.002 * doc.orbit.radius;
+    for (k, c) in doc.scene.cuts.iter().enumerate() {
+        let selected = doc.cut_selected == Some(k);
+        let on = doc.scene.cut_on(k);
+        let id = ui.make_persistent_id(("cut_row", k));
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            id,
+            selected,
+        );
+        state.set_open(selected);
+        let (toggle_resp, header_resp, _) = state
+            .show_header(ui, |ui| {
+                let mut want = on;
+                if ui
+                    .checkbox(&mut want, "")
+                    .on_hover_text(if on {
+                        "On: click to turn off (kept, cutting nothing)"
+                    } else {
+                        "Off: click to enable again"
+                    })
+                    .changed()
+                {
+                    toggle_cut = Some((k, want));
+                }
+                let mut title = egui::RichText::new(format!("{}  {}", k + 1, c.describe()));
+                title = if on { title.strong() } else { title.weak() };
+                ui.selectable_label(selected, title)
+            })
+            .body(|ui| {
+                let mut next = *c;
+                let mut changed = false;
+                if ui.small_button("Remove").clicked() {
+                    remove_cut = Some(k);
+                }
+                let drag = |ui: &mut egui::Ui, v: &mut f64, prefix: &str, spd: f64| {
+                    ui.add(egui::DragValue::new(v).prefix(prefix).speed(spd))
+                        .changed()
+                };
+                match &mut next {
+                    CutState::Plane { point, normal } => {
+                        ui.horizontal(|ui| {
+                            ui.weak("point");
+                            for (i, p) in point.iter_mut().enumerate() {
+                                changed |= drag(ui, p, ["x ", "y ", "z "][i], speed);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.weak("normal");
+                            for (i, n) in normal.iter_mut().enumerate() {
+                                changed |= drag(ui, n, ["x ", "y ", "z "][i], 0.01);
+                            }
+                            if ui.small_button("flip").clicked() {
+                                *normal = normal.map(|x| -x);
+                                changed = true;
+                            }
+                        });
+                        let n = talaia::vec3::normalize(*normal);
+                        let radial_key = ui.make_persistent_id(("cut_radial_axis", k));
+                        let stored_radial: Option<usize> = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<usize>(radial_key))
+                            .filter(|&ax| cuts::radial_angle(ax, n).is_some());
+                        let aligned = if stored_radial.is_some() {
+                            None
+                        } else {
+                            cuts::along_axis(n)
+                        };
+                        let radial = if let Some(ax) = stored_radial {
+                            cuts::radial_angle(ax, n).map(|phi| (ax, phi))
+                        } else if aligned.is_some() {
+                            None
+                        } else {
+                            [2, 0, 1]
+                                .into_iter()
+                                .find_map(|ax| cuts::radial_angle(ax, n).map(|phi| (ax, phi)))
+                        };
+                        ui.horizontal(|ui| {
+                            ui.weak("plane");
+                            for (name, ax) in [("x", 0), ("y", 1), ("z", 2)] {
+                                if ui.selectable_label(aligned == Some(ax), name).clicked() {
+                                    ui.ctx().data_mut(|d| d.remove::<usize>(radial_key));
+                                    let mut e = [0.0; 3];
+                                    e[ax] = if n[ax] < 0.0 { -1.0 } else { 1.0 };
+                                    *normal = e;
+                                    changed = true;
+                                }
+                            }
+                            if ui
+                                .selectable_label(radial.is_some(), "radial")
+                                .on_hover_text("Through an axis (z), turned to angle φ")
+                                .clicked()
+                                && radial.is_none()
+                            {
+                                ui.ctx().data_mut(|d| d.insert_temp(radial_key, 2usize));
+                                if cuts::radial_angle(2, n).is_none() {
+                                    *normal = cuts::radial_normal(2, 0.0);
+                                    changed = true;
+                                }
+                            }
+                            if ui
+                                .small_button("view")
+                                .on_hover_text("Facing the camera")
+                                .clicked()
+                            {
+                                ui.ctx().data_mut(|d| d.remove::<usize>(radial_key));
+                                *normal = doc.orbit.forward().map(|x| -x);
+                                changed = true;
+                            }
+                        });
+                        if let Some(ax) = aligned {
+                            let (lo, hi) = (doc.region.lo[ax], doc.region.hi[ax]);
+                            let was = point[ax];
+                            ui.add(
+                                egui::Slider::new(&mut point[ax], lo..=hi)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .text("at (mm)"),
+                            );
+                            changed |= point[ax] != was;
+                        }
+                        if let Some((ax, phi)) = radial {
+                            ui.horizontal(|ui| {
+                                ui.weak("axis");
+                                for (name, a) in [("z", 2), ("x", 0), ("y", 1)] {
+                                    if ui.selectable_label(ax == a, name).clicked() && ax != a {
+                                        ui.ctx().data_mut(|d| d.insert_temp(radial_key, a));
+                                        *normal = cuts::radial_normal(a, 0.0);
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            let mut p = phi;
+                            ui.add(
+                                egui::Slider::new(&mut p, -180.0..=180.0)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .text("φ °"),
+                            );
+                            if (p - phi).abs() > 1e-9 {
+                                ui.ctx().data_mut(|d| d.insert_temp(radial_key, ax));
+                                *normal = cuts::radial_normal(ax, p);
+                                changed = true;
+                            }
+                        }
+                    }
+                    CutState::Wedge {
+                        point, from, to, ..
+                    } => {
+                        ui.horizontal(|ui| {
+                            changed |= drag(ui, from, "from ", 0.5);
+                            changed |= drag(ui, to, "to ", 0.5);
+                            ui.label("°");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.weak("axis through");
+                            changed |= drag(ui, &mut point[0], "x ", speed);
+                            changed |= drag(ui, &mut point[1], "y ", speed);
+                        });
+                    }
+                    CutState::Box { lo, hi, keep } => {
+                        ui.horizontal(|ui| {
+                            ui.weak("center");
+                            for (i, prefix) in ["x ", "y ", "z "].iter().enumerate() {
+                                let old = 0.5 * (lo[i] + hi[i]);
+                                let mut c = old;
+                                if drag(ui, &mut c, prefix, speed) {
+                                    let d = c - old;
+                                    lo[i] += d;
+                                    hi[i] += d;
+                                    changed = true;
+                                }
+                            }
+                        });
+                        for (name, v) in [("min", lo), ("max", hi)] {
+                            ui.horizontal(|ui| {
+                                ui.weak(name);
+                                for (i, x) in v.iter_mut().enumerate() {
+                                    changed |= drag(ui, x, ["x ", "y ", "z "][i], speed);
+                                }
+                            });
+                        }
+                        changed |= ui.checkbox(keep, "keep only the inside").changed();
+                    }
+                }
+                if changed {
+                    set_cut = Some((k, next));
+                }
+            });
+        if toggle_resp.clicked() || header_resp.inner.clicked() {
+            select_cut = Some(if selected { None } else { Some(k) });
+        }
+    }
+
+    if let Some(c) = add_cut {
+        doc.apply(Edit::AddCut(c));
+    }
+    if let Some((k, on)) = toggle_cut {
+        doc.apply(Edit::CutOn(k, on));
+    }
+    if let Some((k, c)) = set_cut {
+        doc.apply(Edit::SetCut(k, c));
+    }
+    if let Some(k) = remove_cut {
+        doc.apply(Edit::RemoveCut(k));
+    }
+    if clear_cuts {
+        doc.apply(Edit::ClearCuts);
+    }
+    if let Some(sel) = select_cut {
+        doc.select_cut(sel);
+    }
+
+    ui.separator();
+    ui.checkbox(&mut doc.show_cuts, "Show cuts in 3D")
+        .on_hover_text("Outlines and handles (off: they still cut; the selected cut stays shown)");
+    ui.checkbox(&mut doc.slice_in_3d, "Slice plane in 3D")
+        .on_hover_text("Show the 2D slice plane rectangle and its 3D handles");
+    let mut cut_slice = doc.cut_at_slice;
+    if ui
+        .checkbox(&mut cut_slice, "Cut 3D at the slice")
+        .on_hover_text("Cut away the side of the 2D slice plane facing the camera")
+        .changed()
+    {
+        doc.set_cut_at_slice(cut_slice);
+    }
+}
+
+fn view3d_ui(
+    ui: &mut egui::Ui,
+    doc: &mut Document,
+    cut_handles: &mut CutHandles,
+    maximised: &mut Option<Where>,
+) {
     let mut fit = false;
+    let sec_label = section_label(doc);
     header(ui, Where::View3d, maximised, |ui| {
         ui.strong("3D");
         fit = ui.small_button("Fit").clicked();
@@ -964,12 +1281,14 @@ fn view3d_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where
         if ui.toggle_value(&mut ortho, "Ortho").changed() {
             doc.orbit.state.ortho = ortho;
         }
-        ui.menu_button("Display", |ui| {
+        settings_button(ui, sec_label, |ui| section_menu_ui(ui, doc));
+        settings_button(ui, "Display", |ui| {
             ui.checkbox(&mut doc.view3d.outlines, "Outlines");
             ui.checkbox(&mut doc.view3d.reproject, "Reproject while moving");
         });
     });
     let rect = ui.available_rect_before_wrap();
+    doc.view3d_height = rect.height().max(1.0);
     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "3D view"));
     let ppp = ui.ctx().pixels_per_point();
@@ -985,22 +1304,34 @@ fn view3d_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where
     if !over_gizmo {
         navigation::navigate_3d(ui, &response, rect, doc);
     }
-    let cam = doc.camera_for(w, h);
-    doc.camera = Some(cam.clone());
-    let pixel = |pos: egui::Pos2| -> Option<(usize, usize)> {
-        let x = ((pos.x - rect.min.x) * ppp).floor();
-        let y = ((pos.y - rect.min.y) * ppp).floor();
-        (x >= 0.0 && y >= 0.0 && (x as usize) < w && (y as usize) < h)
-            .then_some((x as usize, y as usize))
+    let mut cam = doc.camera_for(w, h);
+    let handle_taken = if !over_gizmo {
+        let proj = Proj {
+            cam: &cam,
+            rect,
+            ppp,
+        };
+        cut_handles.input(&proj, &response, doc)
+    } else {
+        false
     };
-    if !over_gizmo {
-        if let Some((i, j)) = response.hover_pos().and_then(pixel) {
+    if handle_taken {
+        cam = doc.camera_for(w, h);
+    }
+    doc.camera = Some(cam.clone());
+    let proj = Proj {
+        cam: &cam,
+        rect,
+        ppp,
+    };
+    if !over_gizmo && !handle_taken {
+        if let Some((i, j)) = response.hover_pos().and_then(|p| proj.pixel(p)) {
             doc.pick_3d(i, j, false);
         } else if matches!(doc.hovered, Some((Where::View3d, _))) {
             doc.hovered = None;
         }
         if response.clicked_by(egui::PointerButton::Primary)
-            && let Some((i, j)) = response.interact_pointer_pos().and_then(pixel)
+            && let Some((i, j)) = response.interact_pointer_pos().and_then(|p| proj.pixel(p))
         {
             doc.pick_3d(i, j, true);
         }
@@ -1025,6 +1356,8 @@ fn view3d_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where
     );
     let look = doc.look_3d();
     doc.view3d.frame(&painter, rect, cam.clone(), look);
+    // Cut outlines, 3D slice plane rectangle, and interactive handles.
+    cut_handles.overlay(&proj, &response, doc, &painter);
     // The picked instance's box, and the pivot of a drag.
     let to_screen = |p: talaia::Vec3| {
         project(&cam, p).map(|[x, y]| egui::pos2(rect.min.x + x as f32 / ppp, rect.min.y + y as f32 / ppp))
@@ -1059,33 +1392,103 @@ fn view3d_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where
 fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>) {
     let rect = ui.available_rect_before_wrap();
     let aspect = (rect.width() / rect.height().max(1.0)) as f64;
+    let mut moving = false;
     header(ui, Where::Slice, maximised, |ui| {
         ui.strong("Slice");
-        let mut axis = doc.slice.state.axis;
+        let is_radial = doc.slice.state.radial.is_some();
         for (a, n) in [(Axis::X, "x"), (Axis::Y, "y"), (Axis::Z, "z")] {
-            ui.selectable_value(&mut axis, a, n);
+            if ui
+                .selectable_label(!is_radial && doc.slice.state.axis == a, n)
+                .on_hover_text(format!("The plane {n} = const"))
+                .clicked()
+            {
+                doc.slice.set_axis(a, aspect);
+            }
         }
-        if axis != doc.slice.state.axis {
-            doc.slice.set_axis(axis, aspect);
+        if ui
+            .selectable_label(is_radial, "radial")
+            .on_hover_text("A plane through an axis (z), turned to angle φ")
+            .clicked()
+            && !is_radial
+        {
+            let p = cuts::default_axis_point(&doc.region);
+            doc.slice.set_radial(Radial::about_z(p, 0.0), aspect);
         }
         let (lo, hi) = doc.slice.at_range();
         let span = (hi - lo).abs().max(1.0);
-        ui.add(
-            egui::DragValue::new(&mut doc.slice.state.at)
-                .speed(span / 500.0)
-                .suffix(" mm")
-                .max_decimals(3),
-        )
-        .on_hover_text(format!(
-            "where the plane cuts {} (drag, or PageUp / PageDown over the slice)",
-            axis_name(axis.index())
-        ));
+        if let Some(r) = &mut doc.slice.state.radial {
+            let resp = ui
+                .add(
+                    egui::DragValue::new(&mut r.phi)
+                        .range(-180.0..=180.0)
+                        .speed(0.25)
+                        .prefix("φ ")
+                        .suffix("°")
+                        .max_decimals(2),
+                )
+                .on_hover_text("Plane angle about its axis (PageUp / PageDown: 1°, Shift: 10°)");
+            moving = resp.dragged() || resp.has_focus();
+            settings_button(ui, "Axis", |ui| {
+                let cur_ax = r.axis_index();
+                ui.horizontal(|ui| {
+                    ui.weak("along");
+                    for (name, k) in [("x", 0), ("y", 1), ("z", 2)] {
+                        if ui.selectable_label(cur_ax == Some(k), name).clicked()
+                            && cur_ax != Some(k)
+                        {
+                            let (ax, zero) = cuts::RADIAL[k];
+                            r.axis = ax;
+                            r.zero = zero;
+                        }
+                    }
+                });
+                let spd = span / 500.0;
+                ui.horizontal(|ui| {
+                    ui.weak("point");
+                    for (i, prefix) in ["x ", "y ", "z "].iter().enumerate() {
+                        ui.add(egui::DragValue::new(&mut r.point[i]).prefix(*prefix).speed(spd));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.weak("offset");
+                    ui.add(
+                        egui::DragValue::new(&mut doc.slice.state.at)
+                            .speed(spd)
+                            .suffix(" mm"),
+                    );
+                });
+            })
+            .on_hover_text("Axis and offset of the radial plane");
+        } else {
+            let axis = doc.slice.state.axis;
+            let resp = ui
+                .add(
+                    egui::DragValue::new(&mut doc.slice.state.at)
+                        .speed(span / 500.0)
+                        .suffix(" mm")
+                        .max_decimals(3),
+                )
+                .on_hover_text(format!(
+                    "where the plane cuts {} (drag, or PageUp / PageDown over the slice)",
+                    axis_name(axis.index())
+                ));
+            moving = resp.dragged() || resp.has_focus();
+        }
         if ui.small_button("Fit").clicked() {
             doc.slice.fit(aspect);
         }
-        let (a, b) = plane_axes(axis);
-        ui.weak(format!("{} right, {} up", axis_name(a), axis_name(b)));
+        if let Some(r) = doc.slice.state.radial {
+            let up = r.axis_index().map_or("axis", axis_name);
+            ui.weak(format!("r right, {up} up"));
+        } else {
+            let (a, b) = plane_axes(doc.slice.state.axis);
+            ui.weak(format!("{} right, {} up", axis_name(a), axis_name(b)));
+        }
     });
+    if moving != doc.slice_moving {
+        doc.slice_moving = moving;
+        ui.ctx().request_repaint();
+    }
     let look = doc.look_slice();
     let (events, response) = doc.slice.ui(ui, look);
     if response.secondary_clicked() {
@@ -1108,7 +1511,7 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
 
 fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
     let target = doc.context_target.clone();
-    if let Some(pk) = target
+    if let Some(pk) = &target
         && let Some(v) = pk.volume(&doc.g)
     {
         let (vname, mname) = {
@@ -1145,6 +1548,46 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
                 ui.close();
             }
         }
+        ui.separator();
+    }
+    if let Some(pk) = &target {
+        let p = pk.point;
+        if ui.button("Slice here").clicked() {
+            doc.slice.slice_through(p);
+            ui.close();
+        }
+        if ui.button("Radial slice through here").clicked() {
+            let axis_pt = cuts::default_axis_point(&doc.region);
+            let aspect = doc.slice.last_aspect;
+            doc.slice.radial_through(p, axis_pt, aspect);
+            ui.close();
+        }
+        ui.menu_button("Cut here", |ui| {
+            if ui
+                .button("Plane facing view")
+                .on_hover_text("Perpendicular to the 3D camera, cutting away the side in front")
+                .clicked()
+            {
+                let cut = cuts::plane_facing(doc, p);
+                doc.apply(Edit::AddCut(cut));
+                ui.close();
+            }
+            for (label, ax) in [("Plane x", 0), ("Plane y", 1), ("Plane z", 2)] {
+                if ui.button(label).clicked() {
+                    let eye = doc.orbit.eye();
+                    let mut normal = [0.0; 3];
+                    normal[ax] = if eye[ax] >= p[ax] { 1.0 } else { -1.0 };
+                    doc.apply(Edit::AddCut(CutState::Plane { point: p, normal }));
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Wedge here").clicked() {
+                let cut = cuts::wedge_facing(doc, p);
+                doc.apply(Edit::AddCut(cut));
+                ui.close();
+            }
+        });
         ui.separator();
     }
     if ui.button("Frame  F").clicked() {
