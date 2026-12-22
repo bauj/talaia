@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use talaia::geometry::VolumeKind;
 use talaia::view::short_name;
 use talaia::Axis;
-use talaia_render::colours::ColourBy;
+use talaia_render::colours::{ColourBy, Outlines};
 use talaia_scene::Rule;
 use talaia_scene::open::MaterialSource;
 
@@ -1514,6 +1514,22 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
         if ui.small_button("Fit").clicked() {
             doc.slice.fit(aspect);
         }
+        settings_button(ui, "Display", |ui| {
+            let mut on = doc.slice.outlines.is_some();
+            if ui
+                .checkbox(&mut on, "Outlines")
+                .on_hover_text("Draw boundary edges between volumes or materials")
+                .changed()
+            {
+                doc.slice.outlines = if on { Some(Outlines::Volume) } else { None };
+            }
+            if let Some(mode) = &mut doc.slice.outlines {
+                ui.indent("slice_outlines_by", |ui| {
+                    ui.radio_value(mode, Outlines::Volume, "Between volumes");
+                    ui.radio_value(mode, Outlines::Material, "Between materials");
+                });
+            }
+        });
         if let Some(r) = doc.slice.state.radial {
             let up = r.axis_index().map_or("axis", axis_name);
             ui.weak(format!("r right, {up} up"));

@@ -594,6 +594,7 @@ impl Document {
     pub fn look_slice(&self) -> SliceLook {
         SliceLook {
             by: self.scene.colour_by,
+            outlines: self.slice.outlines,
             picked: self.picked.as_ref().map(|p| p.label.clone()),
             hovered: self.hovered.as_ref().map(|(_, p)| p.label.clone()),
             selection_gen: if self.selection.is_some() {

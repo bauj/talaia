@@ -237,6 +237,7 @@ impl SliceShot {
 #[derive(Clone, Debug)]
 pub struct SliceLook {
     pub by: ColourBy,
+    pub outlines: Option<Outlines>,
     pub picked: Option<Label>,
     pub hovered: Option<Label>,
     /// Monotonic generation of `selection` (0 when none), for O(1) equality.
@@ -247,6 +248,7 @@ pub struct SliceLook {
 impl PartialEq for SliceLook {
     fn eq(&self, other: &Self) -> bool {
         self.by == other.by
+            && self.outlines == other.outlines
             && self.picked == other.picked
             && self.hovered == other.hovered
             && self.selection_gen == other.selection_gen
@@ -286,6 +288,8 @@ pub struct SliceView {
     fitted: bool,
     /// Last rendered width / height of the slice pane (for 3D outline corners).
     pub last_aspect: f64,
+    /// Boundary outlines drawn on the slice (`None` hides edges).
+    pub outlines: Option<Outlines>,
     /// Overlaps and unsupported regions encountered while browsing slices.
     pub seen: Vec<(Label, Vec3)>,
 }
@@ -343,6 +347,7 @@ impl SliceView {
             ctx,
             fitted: false,
             last_aspect: 1.0,
+            outlines: Some(Outlines::Volume),
             seen: Vec::new(),
         }
     }
@@ -667,7 +672,7 @@ impl SliceView {
 pub fn compose(g: &Geometry, looks: &Looks, shot: &SliceShot, look: &SliceLook) -> egui::ColorImage {
     let paint = Paint::new(g, look.by).with_looks(looks);
     let s = &shot.slice;
-    let mut rgb = slice_rgb(&paint, s, &shot.labels, &shot.ids, Some(Outlines::Volume));
+    let mut rgb = slice_rgb(&paint, s, &shot.labels, &shot.ids, look.outlines);
     // Outside the world: the window's background (an outline stays where it is).
     let white = talaia_render::colours::BACKGROUND;
     for (k, &id) in shot.ids.iter().enumerate() {

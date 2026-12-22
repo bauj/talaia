@@ -126,29 +126,32 @@ fn slice_image_and_picks_match_engine() {
     };
 
     for by in [ColourBy::Volume, ColourBy::Material, ColourBy::Depth] {
-        let img = slice::compose(
-            &g,
-            &looks,
-            &shot,
-            &SliceLook {
-                by,
-                picked: None,
-                hovered: None,
-                selection_gen: 0,
-                selection: None,
-            },
-        );
-        let paint = Paint::new(&g, by).with_looks(&looks);
-        let mut expected = slice_rgb(&paint, &sl, &labels, &ids, Some(Outlines::Volume));
-        let white = talaia_render::colours::BACKGROUND;
-        for (k, &id) in ids.iter().enumerate() {
-            let px = &mut expected[3 * k..3 * k + 3];
-            if labels[id as usize].status == Status::Outside && px == white {
-                px.copy_from_slice(&BACKGROUND);
+        for outlines in [Some(Outlines::Volume), Some(Outlines::Material), None] {
+            let img = slice::compose(
+                &g,
+                &looks,
+                &shot,
+                &SliceLook {
+                    by,
+                    outlines,
+                    picked: None,
+                    hovered: None,
+                    selection_gen: 0,
+                    selection: None,
+                },
+            );
+            let paint = Paint::new(&g, by).with_looks(&looks);
+            let mut expected = slice_rgb(&paint, &sl, &labels, &ids, outlines);
+            let white = talaia_render::colours::BACKGROUND;
+            for (k, &id) in ids.iter().enumerate() {
+                let px = &mut expected[3 * k..3 * k + 3];
+                if labels[id as usize].status == Status::Outside && px == white {
+                    px.copy_from_slice(&BACKGROUND);
+                }
             }
+            let got: Vec<u8> = img.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
+            assert_eq!(got, expected, "slice mismatch ({by:?}, {outlines:?})");
         }
-        let got: Vec<u8> = img.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
-        assert_eq!(got, expected, "slice mismatch ({by:?})");
     }
 
     // Check picks at a grid of pixel centres agree with Geometry::locate_point.
