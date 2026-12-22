@@ -683,6 +683,7 @@ impl Geometry {
     }
 
     /// Passes 2 and 3 over every job, for the pairs pass 1 found nothing for.
+    /// Returns `false` if cancelled.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_edges(
         &self,
@@ -693,14 +694,29 @@ impl Geometry {
         problems: &mut Vec<Problem>,
         ids: &crate::instance::Instances,
         up: &(impl Fn(u32) -> Option<Vec<u32>> + Sync),
-    ) {
+        cancelled: &AtomicBool,
+        progress: &mut dyn FnMut(&str),
+    ) -> bool {
+        let is_cancelled = || cancelled.load(Ordering::Relaxed);
+        if is_cancelled() {
+            return false;
+        }
+        progress("pass 2/3: edges");
         let t2 = std::time::Instant::now();
         let leaves = Leaves((0..self.solids.len()).map(|_| OnceLock::new()).collect());
         let per_job: Vec<(u64, Vec<Seed>)> = jobs
             .par_iter()
             .enumerate()
-            .map(|(j, job)| self.edge_seeds(j, job, found, &leaves))
+            .map(|(j, job)| {
+                if is_cancelled() {
+                    return (0, Vec::new());
+                }
+                self.edge_seeds(j, job, found, &leaves)
+            })
             .collect();
+        if is_cancelled() {
+            return false;
+        }
         let mut seeds = Vec::new();
         for (t, s) in per_job {
             check.edge_segments += t;
@@ -709,20 +725,39 @@ impl Geometry {
         check.seeds = seeds.len();
         check.seconds[1] = t2.elapsed().as_secs_f64();
         let t3 = std::time::Instant::now();
-        let outs: Vec<(u64, Result<Problem, Unmet>)> = seeds
-            .par_iter()
-            .map_init(
-                || (Tracer::new(self, opts.brute, Depth::All), Buf::default()),
-                |(tr, b), sd| self.refine_seed(tr, b, &jobs[sd.job], sd, opts, ids, up),
-            )
-            .collect();
-        for (lines, r) in outs {
-            check.seed_lines += lines;
-            match r {
-                Ok(p) => problems.push(p),
-                Err(u) => check.unmet.push(u),
+        const SEED_WAVE: usize = 64;
+        let total = seeds.len();
+        for (wi, wave) in seeds.chunks(SEED_WAVE).enumerate() {
+            if is_cancelled() {
+                return false;
+            }
+            let done = wi * SEED_WAVE;
+            progress(&format!("pass 3/3: refining seeds ({done}/{total})"));
+            let outs: Vec<Option<(u64, Result<Problem, Unmet>)>> = wave
+                .par_iter()
+                .map_init(
+                    || (Tracer::new(self, opts.brute, Depth::All), Buf::default()),
+                    |(tr, b), sd| {
+                        if is_cancelled() {
+                            return None;
+                        }
+                        Some(self.refine_seed(tr, b, &jobs[sd.job], sd, opts, ids, up))
+                    },
+                )
+                .collect();
+            if is_cancelled() {
+                return false;
+            }
+            for item in outs.into_iter().flatten() {
+                let (lines, r) = item;
+                check.seed_lines += lines;
+                match r {
+                    Ok(p) => problems.push(p),
+                    Err(u) => check.unmet.push(u),
+                }
             }
         }
         check.seconds[2] = t3.elapsed().as_secs_f64();
+        true
     }
 }

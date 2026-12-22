@@ -10,12 +10,14 @@ use talaia_render::colours::{material_colour, volume_colour};
 use talaia_scene::Rule;
 
 use crate::document::{Document, with_contents};
+use crate::problems::{self, ProblemsAction, ProblemsState};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SidebarTab {
     #[default]
     Find,
     Materials,
+    Problems,
 }
 
 /// Persistent UI state for the left sidebar (not undoable).
@@ -25,6 +27,7 @@ pub struct SidebarState {
     pub rule_text: String,
     pub rule_error: Option<String>,
     pub material_filter: String,
+    pub problems: ProblemsState,
     /// Cached per-material volume counts and sorted material indices for the open
     /// geometry, invalidated when the geometry pointer changes.
     cached_geom: usize,
@@ -67,6 +70,7 @@ pub enum SidebarAction {
     Frame,
     ShowAll,
     ToggleMaterial(String),
+    Problems(ProblemsAction),
 }
 
 fn swatch(ui: &mut egui::Ui, rgb: [u8; 3]) {
@@ -80,10 +84,17 @@ pub fn ui(ui: &mut egui::Ui, state: &mut SidebarState, doc: &Document) -> Option
     ui.horizontal(|ui| {
         ui.selectable_value(&mut state.tab, SidebarTab::Find, "Find");
         ui.selectable_value(&mut state.tab, SidebarTab::Materials, "Materials");
+        let n = problems::badge_count(doc);
+        let label = if n > 0 {
+            format!("Problems ({n})")
+        } else {
+            "Problems".to_string()
+        };
+        ui.selectable_value(&mut state.tab, SidebarTab::Problems, label);
     });
     ui.separator();
 
-    // Active isolate banner (visible on both tabs).
+    // Active isolate banner (visible on all tabs).
     if let Some(iso) = &doc.scene.hiding.isolate {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -100,6 +111,9 @@ pub fn ui(ui: &mut egui::Ui, state: &mut SidebarState, doc: &Document) -> Option
     let tab_action = match state.tab {
         SidebarTab::Find => find_tab(ui, state, doc),
         SidebarTab::Materials => materials_tab(ui, state, doc),
+        SidebarTab::Problems => {
+            problems::ui(ui, &mut state.problems, doc).map(SidebarAction::Problems)
+        }
     };
     tab_action.or(action)
 }

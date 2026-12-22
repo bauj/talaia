@@ -13,6 +13,7 @@ pub mod inspector;
 pub mod loading;
 pub mod navigation;
 pub mod pick;
+pub mod problems;
 pub mod scene;
 pub mod settings;
 pub mod sidebar;

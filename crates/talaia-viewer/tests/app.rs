@@ -409,3 +409,89 @@ fn root_materials_popup_medium_and_skip_when_identical() {
             .any(|m| m.name == "Al")
     );
 }
+
+#[test]
+fn problems_panel_check_slice_seen_go_and_overlay() {
+    let _one = serial();
+    let path = std::env::temp_dir().join(format!(
+        "talaia_overlap_test_{}.gdml",
+        std::process::id()
+    ));
+    let gdml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <materials>
+    <material name="Air" Z="7"><D value="0.0012"/><atom value="14.0"/></material>
+    <material name="Iron" Z="26"><D value="7.87"/><atom value="55.85"/></material>
+  </materials>
+  <solids>
+    <box name="world_s" x="200" y="200" z="200" lunit="mm"/>
+    <box name="box_s" x="40" y="40" z="40" lunit="mm"/>
+  </solids>
+  <structure>
+    <volume name="BoxA"><materialref ref="Iron"/><solidref ref="box_s"/></volume>
+    <volume name="BoxB"><materialref ref="Iron"/><solidref ref="box_s"/></volume>
+    <volume name="World">
+      <materialref ref="Air"/><solidref ref="world_s"/>
+      <physvol name="pa"><volumeref ref="BoxA"/><position name="p1" x="-10" y="0" z="0" unit="mm"/></physvol>
+      <physvol name="pb"><volumeref ref="BoxB"/><position name="p2" x="10" y="0" z="0" unit="mm"/></physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>"#;
+    std::fs::write(&path, gdml).unwrap();
+
+    let p = path.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1100.0, 650.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(cc, Some(p.clone()), BackendChoice::Cpu, DevOptions::default())
+        });
+    step_until(&mut h, "overlapping GDML to load and trace", |a| {
+        a.document()
+            .is_some_and(|d| !d.busy() && d.slice.shot().is_some())
+            || a.error().is_some()
+    });
+    let _ = std::fs::remove_file(&path);
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    // 1. Slice at z = 0 passes through the overlap [-10..10, -20..20, -20..20], so
+    //    `slice.seen` records it automatically.
+    assert!(
+        !h.state().document().unwrap().slice.seen.is_empty(),
+        "expected slice.seen to record the planted overlap"
+    );
+
+    // 2. Run a background check from Document and wait for it to finish.
+    let mut opts = talaia::check::CheckOptions::new(10.0);
+    opts.edges = true;
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .start_check(false, opts);
+    step_until(&mut h, "background check to finish", |a| {
+        a.document().is_some_and(|d| d.check_run.is_some())
+    });
+    let (wpt, wbox) = {
+        let doc = h.state().document().unwrap();
+        let run = doc.check_run.as_ref().unwrap();
+        assert_eq!(run.check.problems.len(), 1, "{:?}", run.check.problems);
+        let p = &run.check.problems[0];
+        assert!(p.depth > 15.0 && p.depth < 25.0, "depth={}", p.depth);
+        let (_, wpt) = p.world.as_ref().expect("world point");
+        (*wpt, run.world_boxes[0])
+    };
+
+    // 3. Toggle 3D overlay and step to ensure drawing problem boxes + seen markers works.
+    h.state_mut().document_mut().unwrap().problems_on_top = true;
+    h.run_steps(2);
+
+    // 4. Go to problem: frames box, slices through point, and selects involved volumes.
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .go_to_problem(wpt, wbox, vec!["BoxA".into(), "BoxB".into()]);
+    h.run_steps(2);
+    let doc = h.state().document().unwrap();
+    let sel = doc.selection.as_ref().expect("selection set by go_to_problem");
+    assert_eq!(sel.volume_list.len(), 2);
+}

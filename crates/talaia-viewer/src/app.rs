@@ -17,6 +17,7 @@ use crate::cuts::{self, CutState};
 use crate::document::{BackendChoice, Document, Where, with_contents};
 use crate::handles::{CutHandles, Proj};
 use crate::loading::{self, LoadOutcome, Loading, RootChoice};
+use crate::problems::{self, ProblemsAction};
 use crate::scene::Edit;
 use crate::settings::Settings;
 use crate::sidebar::{self, SidebarAction, SidebarState};
@@ -638,6 +639,19 @@ impl ViewerApp {
                         doc.view3d.preview_scale_cpu
                     ));
                     ui.separator();
+                    if let Some((step, secs)) = doc.check_running() {
+                        if ui.small_button("Cancel").clicked() {
+                            doc.cancel_check();
+                        }
+                        let text = if step.is_empty() {
+                            format!("check: {secs:.1} s")
+                        } else {
+                            format!("check: {step} ({secs:.1} s)")
+                        };
+                        ui.label(text);
+                        ui.spinner();
+                        ui.separator();
+                    }
                     if let Some(m) = &message {
                         ui.label(m).on_hover_text(log.join("\n"));
                     } else if !log.is_empty() {
@@ -688,6 +702,24 @@ impl ViewerApp {
                     SidebarAction::Frame => doc.frame_target(),
                     SidebarAction::ShowAll => doc.apply(Edit::ShowAll),
                     SidebarAction::ToggleMaterial(m) => doc.apply(Edit::ToggleMaterial(m)),
+                    SidebarAction::Problems(pa) => match pa {
+                        ProblemsAction::ToggleOnTop(on) => doc.problems_on_top = on,
+                        ProblemsAction::StartCheck {
+                            scope_selected,
+                            opts,
+                        } => doc.start_check(scope_selected, opts),
+                        ProblemsAction::CancelCheck => doc.cancel_check(),
+                        ProblemsAction::GoTo {
+                            point,
+                            bbox,
+                            volumes,
+                        } => doc.go_to_problem(point, bbox, volumes),
+                        ProblemsAction::IsolateVolumes(volumes) => {
+                            if !volumes.is_empty() {
+                                doc.apply(Edit::Isolate(Some(Rule::Volumes(volumes))));
+                            }
+                        }
+                    },
                 }
             }
         }
@@ -1285,6 +1317,9 @@ fn view3d_ui(
         settings_button(ui, "Display", |ui| {
             ui.checkbox(&mut doc.view3d.outlines, "Outlines");
             ui.checkbox(&mut doc.view3d.reproject, "Reproject while moving");
+            ui.separator();
+            ui.checkbox(&mut doc.problems_on_top, "Show problems in 3D")
+                .on_hover_text("Draw found problem boxes and slice-seen markers over everything");
         });
     });
     let rect = ui.available_rect_before_wrap();
@@ -1358,6 +1393,8 @@ fn view3d_ui(
     doc.view3d.frame(&painter, rect, cam.clone(), look);
     // Cut outlines, 3D slice plane rectangle, and interactive handles.
     cut_handles.overlay(&proj, &response, doc, &painter);
+    // Found problem boxes and slice-seen overlap markers (when enabled).
+    problems::draw_overlay(&proj, doc, &painter);
     // The picked instance's box, and the pivot of a drag.
     let to_screen = |p: talaia::Vec3| {
         project(&cam, p).map(|[x, y]| egui::pos2(rect.min.x + x as f32 / ppp, rect.min.y + y as f32 / ppp))

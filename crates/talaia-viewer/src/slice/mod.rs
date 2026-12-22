@@ -286,6 +286,40 @@ pub struct SliceView {
     fitted: bool,
     /// Last rendered width / height of the slice pane (for 3D outline corners).
     pub last_aspect: f64,
+    /// Overlaps and unsupported regions encountered while browsing slices.
+    pub seen: Vec<(Label, Vec3)>,
+}
+
+/// Maximum number of distinct slice-seen problems kept per open geometry.
+const MAX_SEEN: usize = 200;
+
+fn record_seen(seen: &mut Vec<(Label, Vec3)>, shot: &SliceShot) {
+    if seen.len() >= MAX_SEEN || shot.slice.nx == 0 || shot.slice.ny == 0 {
+        return;
+    }
+    for (lid, label) in shot.labels.iter().enumerate() {
+        if !matches!(label.status, Status::Overlap | Status::Unsupported) {
+            continue;
+        }
+        if seen.iter().any(|(prev, _)| prev == label) {
+            continue;
+        }
+        let target = lid as u32;
+        if let Some(idx) = shot.ids.iter().position(|&id| id == target) {
+            let ix = idx % shot.slice.nx;
+            let iy = idx / shot.slice.nx;
+            let u_pos = (ix as f64 + 0.5) / shot.slice.nx as f64 * shot.slice.width;
+            let v_pos = (1.0 - (iy as f64 + 0.5) / shot.slice.ny as f64) * shot.slice.height;
+            let p = add(
+                shot.slice.origin,
+                add(scale(shot.slice.u, u_pos), scale(shot.slice.v, v_pos)),
+            );
+            seen.push((label.clone(), p));
+            if seen.len() >= MAX_SEEN {
+                break;
+            }
+        }
+    }
 }
 
 impl SliceView {
@@ -309,6 +343,7 @@ impl SliceView {
             ctx,
             fitted: false,
             last_aspect: 1.0,
+            seen: Vec::new(),
         }
     }
 
@@ -558,6 +593,7 @@ impl SliceView {
 
     fn land(&mut self) {
         if let Some(s) = self.tracer.latest() {
+            record_seen(&mut self.seen, &s);
             self.shot = Some(Arc::new(s));
             self.shots += 1;
         }

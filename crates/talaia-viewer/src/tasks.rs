@@ -31,6 +31,10 @@ impl Progress {
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
+
+    pub fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancelled
+    }
 }
 
 /// Work running on a thread of its own, sending values of `T`. Dropping it cancels it.

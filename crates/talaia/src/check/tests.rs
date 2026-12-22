@@ -865,3 +865,39 @@ fn a_boolean_seam_inside_another_solid_is_no_problem() {
         );
     }
 }
+
+#[test]
+fn check_with_progress_reports_and_cancels_and_world_bbox() {
+    use std::sync::atomic::AtomicBool;
+
+    let (mut b, c) = builder();
+    let g = world_of(
+        &mut b,
+        vec![at(c, [-5.0, 0.0, 0.0], false), at(c, [5.0, 0.0, 0.0], false)],
+    );
+    let o = opts(5.0);
+    // 1. Pre-cancelled returns Ok(None) immediately.
+    let yes = AtomicBool::new(true);
+    let mut steps = Vec::new();
+    let res = g
+        .check_with_progress(None, &o, &yes, &mut |s| steps.push(s.to_string()))
+        .unwrap();
+    assert!(res.is_none());
+    assert!(steps.is_empty());
+
+    // 2. Uncancelled reports progress steps and matches `check`.
+    let no = AtomicBool::new(false);
+    let expected = g.check(None, &o).unwrap();
+    let got = g
+        .check_with_progress(None, &o, &no, &mut |s| steps.push(s.to_string()))
+        .unwrap()
+        .expect("not cancelled");
+    assert!(!steps.is_empty());
+    assert_eq!(got.problems.len(), expected.problems.len());
+    assert_eq!(got.problems[0].depth, expected.problems[0].depth);
+
+    // 3. Representative world_bbox contains the overlap region [-5..5, -10..10, -10..10].
+    let wb = got.problems[0].world_bbox(&g).expect("placed below world");
+    assert!(wb.lo[0] < -4.0 && wb.hi[0] > 4.0, "{wb:?}");
+    assert!(wb.lo[1] < -9.0 && wb.hi[1] > 9.0, "{wb:?}");
+}

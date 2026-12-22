@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use talaia::check::{Check, CheckOptions};
 use talaia::vec3::{dot, scale, sub};
 use talaia::view::short_name;
 use talaia::{Aabb, Camera, Clip, Cutaway, Geometry, Vec3};
@@ -82,6 +83,20 @@ pub fn with_contents(r: Rule) -> Rule {
     }
 }
 
+/// A completed geometry check run stored on [`Document`].
+pub struct CheckRun {
+    pub check: Check,
+    pub scope: String,
+    pub h: f64,
+    pub edges: bool,
+    pub min_depth: f64,
+    pub seconds: f64,
+    /// Representative world bounding box for each `check.problems[i]`.
+    pub world_boxes: Vec<Option<Aabb>>,
+    /// Representative world bounding box for each `check.many[i]`.
+    pub many_boxes: Vec<Option<Aabb>>,
+}
+
 pub struct Document {
     pub path: PathBuf,
     pub g: Arc<Geometry>,
@@ -128,6 +143,11 @@ pub struct Document {
     pub view3d_height: f32,
     /// What the 3D view's middle drag turns about.
     pub drag_pivot: Option<Vec3>,
+    /// Last completed overlap/protrusion check, if any.
+    pub check_run: Option<CheckRun>,
+    check_task: Option<Task<Result<Option<CheckRun>, String>>>,
+    /// Draw found problem boxes and slice-seen overlap markers over the 3D view.
+    pub problems_on_top: bool,
     /// News for the status bar.
     pub messages: Vec<String>,
     /// Fit the 3D view at the next frame (its size is known only then).
@@ -197,6 +217,9 @@ impl Document {
             slice_selected: false,
             view3d_height: 600.0,
             drag_pivot: None,
+            check_run: None,
+            check_task: None,
+            problems_on_top: false,
             messages,
             fit_pending: true,
             frame_box_pending: None,
@@ -234,6 +257,31 @@ impl Document {
             match boxed {
                 Some(b) => self.frame_box_pending = Some(b),
                 None => self.messages.push("selection has no finite box to frame".into()),
+            }
+        }
+        if let Some(t) = &self.check_task
+            && let Some(res) = t.poll().pop()
+        {
+            self.check_task = None;
+            match res {
+                Ok(Some(run)) => {
+                    let n = run.check.problems.len();
+                    let m = run.check.many.len();
+                    let extra = if m > 0 {
+                        format!(", {m} MANY protrusions")
+                    } else {
+                        String::new()
+                    };
+                    self.messages.push(format!(
+                        "check ({}): {n} problem{}{extra} in {:.1} s",
+                        run.scope,
+                        if n == 1 { "" } else { "s" },
+                        run.seconds
+                    ));
+                    self.check_run = Some(run);
+                }
+                Ok(None) => self.messages.push("check cancelled".into()),
+                Err(e) => self.messages.push(format!("check failed: {e}")),
             }
         }
     }
@@ -606,7 +654,122 @@ impl Document {
         self.orbit = Orbit::fit(&self.region, aspect);
     }
 
+    /// Start an overlap/protrusion check on a background thread.
+    pub fn start_check(&mut self, scope_selected: bool, opts: CheckOptions) {
+        if self.check_task.is_some() {
+            return;
+        }
+        let (volumes, scope) = if scope_selected {
+            match &self.selection {
+                Some(sel) if !sel.volume_list.is_empty() => (
+                    Some(sel.volume_list.clone()),
+                    format!("selection ({})", sel.volume_list.len()),
+                ),
+                _ => {
+                    self.messages.push("no volumes selected to check".into());
+                    return;
+                }
+            }
+        } else {
+            (None, "all volumes".to_string())
+        };
+        let g = self.g.clone();
+        let h = opts.h;
+        let edges = opts.edges;
+        let min_depth = opts.min_depth;
+        self.check_task = Some(Task::spawn(
+            "check",
+            Some(self.ctx.clone()),
+            move |prog, send| {
+                let t0 = std::time::Instant::now();
+                let res = g.check_with_progress(
+                    volumes.as_deref(),
+                    &opts,
+                    prog.cancel_flag(),
+                    &mut |step| prog.set_step(step),
+                );
+                let out = res.map(|maybe| {
+                    maybe.map(|check| {
+                        let world_boxes = check
+                            .problems
+                            .iter()
+                            .map(|p| p.world_bbox(&g))
+                            .collect();
+                        let many_boxes =
+                            check.many.iter().map(|p| p.world_bbox(&g)).collect();
+                        CheckRun {
+                            check,
+                            scope,
+                            h,
+                            edges,
+                            min_depth,
+                            seconds: t0.elapsed().as_secs_f64(),
+                            world_boxes,
+                            many_boxes,
+                        }
+                    })
+                });
+                send(out);
+            },
+        ));
+    }
+
+    pub fn cancel_check(&mut self) {
+        if let Some(t) = self.check_task.take() {
+            t.progress().cancel();
+            self.messages.push("cancelling check…".into());
+        }
+    }
+
+    /// If a check is currently running, returns `(step_text, elapsed_seconds)`.
+    pub fn check_running(&self) -> Option<(String, f64)> {
+        self.check_task
+            .as_ref()
+            .map(|t| (t.progress().step(), t.started().elapsed().as_secs_f64()))
+    }
+
+    /// Navigate to a problem: frame its box in 3D, slice through its world point,
+    /// pick the point for the inspector, and select the involved volumes.
+    pub fn go_to_problem(
+        &mut self,
+        world_point: Vec3,
+        world_box: Option<Aabb>,
+        volume_names: Vec<String>,
+    ) {
+        let b = world_box
+            .filter(|b| !b.is_empty())
+            .map(|b| {
+                // Ensure a non-degenerate box around tiny overlaps so framing works nicely.
+                let min_half = 5.0;
+                let c = b.center();
+                Aabb {
+                    lo: [0, 1, 2].map(|i| b.lo[i].min(c[i] - min_half)),
+                    hi: [0, 1, 2].map(|i| b.hi[i].max(c[i] + min_half)),
+                }
+            })
+            .unwrap_or_else(|| {
+                let r = (0.05
+                    * (0..3)
+                        .map(|k| self.region.hi[k] - self.region.lo[k])
+                        .fold(0.0, f64::max))
+                .max(10.0);
+                Aabb {
+                    lo: world_point.map(|x| x - r),
+                    hi: world_point.map(|x| x + r),
+                }
+            });
+        self.frame_box_pending = Some(b);
+        self.slice.slice_through(world_point);
+        self.pick_slice(world_point, true);
+        if !volume_names.is_empty() {
+            let _ = self.select_rule(Rule::Volumes(volume_names));
+        }
+    }
+
     pub fn busy(&self) -> bool {
-        self.view3d.busy() || self.slice.busy() || self.gpu.is_some()
+        self.view3d.busy()
+            || self.slice.busy()
+            || self.gpu.is_some()
+            || self.check_task.is_some()
     }
 }

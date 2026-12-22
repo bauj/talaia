@@ -56,6 +56,7 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
@@ -218,6 +219,28 @@ pub struct Problem {
     pub bbox: Aabb,
     /// Instances of the volumes checked, where the problem repeats.
     pub instances: u64,
+}
+
+impl Problem {
+    /// Bounding box of this problem in world coordinates, through its representative
+    /// world instance (`self.world`). `None` when the volume is not placed below the world.
+    pub fn world_bbox(&self, g: &Geometry) -> Option<Aabb> {
+        let (path, wpt) = self.world.as_ref()?;
+        if self.bbox.is_empty() {
+            return Some(Aabb { lo: *wpt, hi: *wpt });
+        }
+        let t = path_transform(g, path);
+        let mut out = Aabb::EMPTY;
+        for k in 0..8 {
+            let corner = [
+                if k & 1 == 0 { self.bbox.lo[0] } else { self.bbox.hi[0] },
+                if k & 2 == 0 { self.bbox.lo[1] } else { self.bbox.hi[1] },
+                if k & 4 == 0 { self.bbox.lo[2] } else { self.bbox.hi[2] },
+            ];
+            out.grow_point(t.apply_inv(corner));
+        }
+        Some(out)
+    }
 }
 
 /// The result of [`Geometry::check`].
@@ -396,6 +419,21 @@ impl Geometry {
     /// Check `volumes` (all of them when `None`): overlaps and protrusions along lines.
     /// Results are identical for any number of threads.
     pub fn check(&self, volumes: Option<&[u32]>, opts: &CheckOptions) -> Result<Check, String> {
+        let never = AtomicBool::new(false);
+        self.check_with_progress(volumes, opts, &never, &mut |_| {})
+            .map(|c| c.expect("never cancelled"))
+    }
+
+    /// Check `volumes` (all of them when `None`), reporting progress steps via `progress`
+    /// and stopping early with `Ok(None)` when `cancelled` becomes true.
+    /// Results when not cancelled are identical to [`Geometry::check`].
+    pub fn check_with_progress(
+        &self,
+        volumes: Option<&[u32]>,
+        opts: &CheckOptions,
+        cancelled: &AtomicBool,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<Option<Check>, String> {
         if !(opts.h > 0.0 && opts.h.is_finite()) {
             return Err(format!("the line spacing must be positive, not {}", opts.h));
         }
@@ -411,8 +449,17 @@ impl Geometry {
                 opts.min_depth
             ));
         }
+        let is_cancelled = || cancelled.load(Ordering::Relaxed);
+        if is_cancelled() {
+            return Ok(None);
+        }
+        let passes = if opts.edges { 3 } else { 1 };
+        progress(&format!("pass 1/{passes}: preparing"));
         let t1 = std::time::Instant::now();
         let jobs = self.check_jobs(volumes, opts);
+        if is_cancelled() {
+            return Ok(None);
+        }
         // Tasks: bands of rows of each probe of each job.
         let mut tasks = Vec::new();
         for (j, job) in jobs.iter().enumerate() {
@@ -440,17 +487,29 @@ impl Geometry {
             ..Check::default()
         };
         let mut unsupported = vec![false; jobs.len()];
-        for wave in tasks.chunks(WAVE) {
+        let total_tasks = tasks.len().max(1);
+        for (wi, wave) in tasks.chunks(WAVE).enumerate() {
+            if is_cancelled() {
+                return Ok(None);
+            }
+            let pct = (wi * WAVE * 100) / total_tasks;
+            progress(&format!("pass 1/{passes}: lines ({pct}%)"));
             let outs: Vec<TaskOut> = wave
                 .par_iter()
                 .map_init(
                     || (Tracer::new(self, opts.brute, Depth::All), Buf::default()),
                     |(tr, b), t| {
+                        if is_cancelled() {
+                            return TaskOut::default();
+                        }
                         let job = &jobs[t.job];
                         run_task(self, tr, b, job, &job.region(), t.probe, t.rows)
                     },
                 )
                 .collect();
+            if is_cancelled() {
+                return Ok(None);
+            }
             for (t, out) in wave.iter().zip(&outs) {
                 check.lines += out.lines;
                 check.pieces += out.pieces;
@@ -466,6 +525,10 @@ impl Geometry {
                 }
             }
         }
+        if is_cancelled() {
+            return Ok(None);
+        }
+        progress(&format!("pass 1/{passes}: measuring"));
         let ids = self.instance_ids();
         let up = placed_from(self);
         let mut problems: Vec<Problem> = order
@@ -480,6 +543,9 @@ impl Geometry {
             .collect();
         check.seconds[0] = t1.elapsed().as_secs_f64();
         if opts.edges {
+            if is_cancelled() {
+                return Ok(None);
+            }
             // With `edge_reach`, the pairs pass 1 measured below the threshold both ways go
             // through the edges too: pass 1 may have met a thin layer of them, or a few
             // lines, and missed where they reach farthest.
@@ -491,7 +557,19 @@ impl Geometry {
                 .map(|(k, _)| *k)
                 .collect();
             let first = problems.len();
-            self.check_edges(&jobs, &found, opts, &mut check, &mut problems, ids, &up);
+            if !self.check_edges(
+                &jobs,
+                &found,
+                opts,
+                &mut check,
+                &mut problems,
+                ids,
+                &up,
+                cancelled,
+                progress,
+            ) {
+                return Ok(None);
+            }
             if opts.edge_reach {
                 problems = merge_passes(problems, first);
             }
@@ -522,7 +600,7 @@ impl Geometry {
             .filter(|(_, u)| **u)
             .map(|(j, _)| j.volumes[0])
             .collect();
-        Ok(check)
+        Ok(Some(check))
     }
 
     /// A problem's measures from its volume per probe and what its segments kept.
