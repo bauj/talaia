@@ -591,3 +591,119 @@ fn ruler_tool_two_points_layers_and_esc() {
     h.step();
     assert!(h.state().document().unwrap().ruler.is_none());
 }
+
+#[test]
+fn saved_views_pins_and_view_file_round_trip() {
+    let _g = serial();
+    let input_path = test_data("talaia-root/tests/data/rootgeom.talaia.json");
+    let dir = std::env::temp_dir().join(format!("talaia-app-views-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let view_file = dir.join("rootgeom.view.json");
+
+    // 1. Open geometry, set up scene + saved view + pin, save view file.
+    let saved_yaw;
+    let pin_pt;
+    {
+        let input = input_path.clone();
+        let dev = DevOptions {
+            root_materials: Some(talaia_scene::open::MaterialSource::Material),
+            ..Default::default()
+        };
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1200.0, 720.0))
+            .build_eframe(move |cc| ViewerApp::new(cc, Some(input), BackendChoice::Cpu, dev));
+        step_until(&mut h, "geometry to open", |a| a.document().is_some());
+        h.run_steps(2);
+
+        {
+            let doc = h.state_mut().document_mut().unwrap();
+            doc.apply(Edit::Colour(ColourBy::Material));
+            let cut = talaia_viewer::cuts::plane_facing(doc, doc.region.center());
+            doc.apply(Edit::AddCut(cut));
+            doc.orbit.state.yaw_deg = 123.0;
+            doc.slice.state.at = 15.0;
+            saved_yaw = doc.orbit.state.yaw_deg;
+            doc.save_named_view("overview".into());
+
+            // Add a pin and note, then change colour so current scene differs from "overview".
+            pin_pt = doc.region.center();
+            doc.add_pin(pin_pt);
+            doc.apply(Edit::PinNote(0, "centre".into()));
+            doc.apply(Edit::Colour(ColourBy::Depth));
+        }
+        step_until(&mut h, "pin info to resolve", |a| {
+            a.document()
+                .is_some_and(|d| d.pin_info.first().is_some_and(|o| o.is_some()))
+        });
+
+        // Switch to Places tab and step UI to ensure it renders without panics.
+        h.get_by_label("Places").click();
+        h.run_steps(2);
+
+        h.state_mut()
+            .save_view_to(Some(view_file.clone()))
+            .expect("save view file");
+    }
+
+    // 2. Reopen with --state pointing at the saved view file.
+    {
+        let input = input_path.clone();
+        let state_path = view_file.clone();
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1200.0, 720.0))
+            .build_eframe(move |cc| {
+                ViewerApp::new(
+                    cc,
+                    Some(input),
+                    BackendChoice::Cpu,
+                    DevOptions {
+                        root_materials: Some(talaia_scene::open::MaterialSource::Material),
+                        state: Some(state_path),
+                        backend_explicit: true,
+                        ..DevOptions::default()
+                    },
+                )
+            });
+        step_until(&mut h, "reopened geometry with state", |a| {
+            a.document().is_some()
+        });
+        step_until(&mut h, "reopened pin info to resolve", |a| {
+            a.document()
+                .is_some_and(|d| d.pin_info.first().is_some_and(|o| o.is_some()))
+        });
+        {
+            let doc = h.state().document().unwrap();
+            assert_eq!(doc.colour_by(), ColourBy::Depth);
+            assert_eq!(doc.scene.cuts.len(), 1);
+            assert!((doc.orbit.state.yaw_deg - saved_yaw).abs() < 1e-6);
+            assert!((doc.slice.state.at - 15.0).abs() < 1e-6);
+            assert_eq!(doc.views.len(), 1);
+            assert_eq!(doc.views[0].name, "overview");
+            assert_eq!(doc.scene.pins.len(), 1);
+            assert_eq!(doc.scene.pins[0].note, "centre");
+        }
+
+        // 3. Go to saved view "overview": restores Material colouring, keeps pins intact, undoable.
+        h.state_mut().document_mut().unwrap().go_to_view(0);
+        h.step();
+        {
+            let doc = h.state().document().unwrap();
+            assert_eq!(doc.colour_by(), ColourBy::Material);
+            assert_eq!(doc.scene.pins.len(), 1);
+            assert_eq!(doc.scene.pins[0].note, "centre");
+        }
+        shortcut(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(h.state().document().unwrap().colour_by(), ColourBy::Depth);
+
+        // 4. Go to pin 0: slices through pin and picks it.
+        h.state_mut().document_mut().unwrap().go_to_pin(0);
+        h.step();
+        {
+            let doc = h.state().document().unwrap();
+            assert!((doc.slice.state.at - pin_pt[2]).abs() < 1e-6);
+            assert!(doc.picked.is_some());
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

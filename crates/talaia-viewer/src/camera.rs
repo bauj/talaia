@@ -1,10 +1,11 @@
 //! The orbit camera of the 3D view (llevant `camera.rs`, in mm): a target, a distance,
 //! yaw and pitch. Gives [`talaia::Camera`]s for any image size.
 
+use serde::{Deserialize, Serialize};
 use talaia::{Aabb, Camera, Cutaway, Vec3};
 
 /// Where the camera is: what a saved view will keep.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraState {
     pub target: Vec3,
     /// From the eye to the target, mm.
@@ -15,6 +16,7 @@ pub struct CameraState {
     pub pitch_deg: f64,
     /// Vertical field of view, degrees.
     pub fov_deg: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ortho: bool,
 }
 

@@ -10,8 +10,11 @@ pub(crate) struct ViewArgs {
     /// found through TALAIA_ROOT). Without one, the start screen.
     input: Option<PathBuf>,
     /// Where the 3D view traces: auto (the GPU on a hardware adapter), gpu or cpu.
-    #[arg(long, default_value = "auto")]
-    backend: String,
+    #[arg(long)]
+    backend: Option<String>,
+    /// Open the geometry at a saved view file (JSON).
+    #[arg(long)]
+    state: Option<PathBuf>,
     /// Save the window as a PNG once it is traced, then quit.
     #[arg(long)]
     screenshot: Option<PathBuf>,
@@ -25,7 +28,8 @@ impl ViewArgs {
         self,
         root_materials: Option<talaia_scene::open::MaterialSource>,
     ) -> Result<u8, String> {
-        let choice = talaia_viewer::BackendChoice::parse(&self.backend)?;
+        let backend_explicit = self.backend.is_some();
+        let choice = talaia_viewer::BackendChoice::parse(self.backend.as_deref().unwrap_or("auto"))?;
         talaia_viewer::run(
             self.input,
             choice,
@@ -33,6 +37,8 @@ impl ViewArgs {
                 screenshot: self.screenshot,
                 orbit: self.orbit,
                 root_materials,
+                state: self.state,
+                backend_explicit,
             },
         )?;
         Ok(0)

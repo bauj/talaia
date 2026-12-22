@@ -19,14 +19,16 @@ use crate::camera::Orbit;
 use crate::cuts::{self, CutState};
 use crate::pick::{self, Picked};
 use crate::ruler::{self, Ruler, RulerMode, Tool};
-use crate::scene::{Edit, History, Scene};
-use crate::slice::{SliceLook, SliceView};
+use crate::scene::{Edit, History, Pin, Scene};
+use crate::slice::{SliceLook, SliceState, SliceView};
+use crate::state::{self, DisplayState, SavedView, SceneData, SliceFileState, ViewState};
 use crate::tasks::{Latest, Task};
 use crate::view3d::backend::{self, CpuBackend, GpuBackend, GpuReady};
 use crate::view3d::{Look, View3d};
 
 /// Where the 3D view traces (design §7.2): `auto` takes the GPU on a hardware adapter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum BackendChoice {
     Auto,
     Gpu,
@@ -84,6 +86,14 @@ pub fn with_contents(r: Rule) -> Rule {
     }
 }
 
+/// Located geometry info cached for a [`Pin`] off the UI thread.
+#[derive(Clone, Debug)]
+pub struct PinInfo {
+    pub picked: Picked,
+    /// Short human-readable summary: volume and material (or status).
+    pub summary: String,
+}
+
 /// A completed geometry check run stored on [`Document`].
 pub struct CheckRun {
     pub check: Check,
@@ -100,6 +110,8 @@ pub struct CheckRun {
 
 pub struct Document {
     pub path: PathBuf,
+    /// Where `File → Save view` (`Ctrl+S`) writes (`--state` or `<path>.view.json`).
+    pub state_path: PathBuf,
     pub g: Arc<Geometry>,
     pub notices: Vec<String>,
     /// Maximum hierarchy depth of the geometry (for the Level selector).
@@ -107,6 +119,11 @@ pub struct Document {
     /// What views frame: the box around the world's daughters.
     pub region: Aabb,
     pub scene: Scene,
+    /// Views saved by name (persisted in the view file, not undoable).
+    pub views: Vec<SavedView>,
+    /// Cached location/summary for each `scene.pins[i]` (populated off the UI thread).
+    pub pin_info: Vec<Option<PinInfo>>,
+    pin_worker: Latest<Vec<PinInfo>>,
     pub compiled_hiding: Arc<CompiledHiding>,
     pub history: History,
     pub orbit: Orbit,
@@ -205,8 +222,10 @@ impl Document {
                 }))
             }
         };
+        let state_path = state::default_state_path(&path);
         Document {
             path,
+            state_path,
             view3d: View3d::new(g.clone(), looks.clone(), cpu, Some(ctx.clone()), render_state),
             slice: SliceView::new(g.clone(), looks, region, ctx.clone()),
             orbit: Orbit::fit(&region, 1.5),
@@ -214,6 +233,9 @@ impl Document {
             region,
             notices,
             scene: Scene::default(),
+            views: Vec::new(),
+            pin_info: Vec::new(),
+            pin_worker: Latest::new("pins", Some(ctx.clone())),
             compiled_hiding,
             history: History::default(),
             camera: None,
@@ -310,6 +332,11 @@ impl Document {
         if let Some(probed) = self.ruler_probe_worker.latest() {
             self.ruler_slice_hover = probed;
         }
+        if let Some(infos) = self.pin_worker.latest()
+            && infos.len() == self.scene.pins.len()
+        {
+            self.pin_info = infos.into_iter().map(Some).collect();
+        }
         if let Some(t) = &self.check_task
             && let Some(res) = t.poll().pop()
         {
@@ -345,6 +372,7 @@ impl Document {
     pub fn apply(&mut self, e: Edit) {
         let old_hiding = self.scene.hiding.clone();
         let old_cuts = (self.scene.cuts.clone(), self.scene.cuts_off.clone());
+        let old_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
         let isolate_target = match &e {
             Edit::Isolate(Some(r)) => Some(r.clone()),
             _ => None,
@@ -366,6 +394,8 @@ impl Document {
                     Some(sel) if sel > k => Some(sel - 1),
                     other => other,
                 };
+            } else {
+                self.clamp_cut_selection();
             }
             if self.scene.hiding != old_hiding {
                 self.sync_hiding();
@@ -376,12 +406,17 @@ impl Document {
                 let ctx = self.ctx.clone();
                 self.sync_gpu_visibility(&ctx);
             }
+            let new_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
+            if new_pin_pts != old_pin_pts {
+                self.refresh_pins();
+            }
         }
     }
 
     pub fn undo(&mut self) {
         let old_hiding = self.scene.hiding.clone();
         let old_cuts = (self.scene.cuts.clone(), self.scene.cuts_off.clone());
+        let old_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
         if let Some(n) = self.history.undo(&mut self.scene) {
             self.messages.push(format!("undid {n}"));
             self.clamp_cut_selection();
@@ -391,12 +426,17 @@ impl Document {
                 let ctx = self.ctx.clone();
                 self.sync_gpu_visibility(&ctx);
             }
+            let new_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
+            if new_pin_pts != old_pin_pts {
+                self.refresh_pins();
+            }
         }
     }
 
     pub fn redo(&mut self) {
         let old_hiding = self.scene.hiding.clone();
         let old_cuts = (self.scene.cuts.clone(), self.scene.cuts_off.clone());
+        let old_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
         if let Some(n) = self.history.redo(&mut self.scene) {
             self.messages.push(format!("redid {n}"));
             self.clamp_cut_selection();
@@ -405,6 +445,10 @@ impl Document {
             } else if (self.scene.cuts.clone(), self.scene.cuts_off.clone()) != old_cuts {
                 let ctx = self.ctx.clone();
                 self.sync_gpu_visibility(&ctx);
+            }
+            let new_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
+            if new_pin_pts != old_pin_pts {
+                self.refresh_pins();
             }
         }
     }
@@ -951,5 +995,189 @@ impl Document {
             || self.slice.busy()
             || self.gpu.is_some()
             || self.check_task.is_some()
+    }
+
+    /// Snapshot the current viewer state for saving to a `.view.json` file.
+    pub fn capture_view_state(&self, choice: BackendChoice) -> ViewState {
+        ViewState {
+            camera: Some(self.orbit.state),
+            scene: SceneData::from_scene(&self.scene, true),
+            slice: SliceFileState::from_slice(&self.slice.state, self.slice.outlines),
+            display: DisplayState {
+                outlines: self.view3d.outlines,
+                reproject: self.view3d.reproject,
+                show_cuts: self.show_cuts,
+                slice_in_3d: self.slice_in_3d,
+                cut_at_slice: self.cut_at_slice,
+                problems_on_top: self.problems_on_top,
+            },
+            backend: Some(choice),
+            views: self.views.clone(),
+        }
+    }
+
+    /// Apply a loaded [`ViewState`] to this document. When `undoable` is true (e.g.
+    /// `File → Open view…`), the scene change is recorded on the undo stack; on initial
+    /// open it is applied directly. Returns any non-fatal warnings (e.g. stale rules).
+    pub fn apply_view_state(&mut self, state: &ViewState, undoable: bool) -> Vec<String> {
+        let (scene, warnings) = state.scene.to_scene(&self.g);
+        if undoable {
+            self.apply(Edit::ApplyScene {
+                name: "open view".into(),
+                scene: Box::new(scene),
+                keep_pins: false,
+            });
+        } else {
+            self.scene = scene;
+            self.clamp_cut_selection();
+            self.sync_hiding();
+            self.refresh_pins();
+        }
+        if let Some(cam) = state.camera
+            && cam.distance.is_finite()
+            && cam.distance > 0.0
+            && cam.fov_deg.is_finite()
+            && cam.fov_deg > 0.0
+        {
+            self.orbit.state = cam;
+            self.fit_pending = false;
+        }
+        let base_slice = if let Some(r) = state.slice.radial {
+            SliceState::fit_radial(&self.region, state.slice.axis.into(), r, self.slice.last_aspect)
+        } else {
+            SliceState::fit(&self.region, state.slice.axis.into(), self.slice.last_aspect)
+        };
+        let fitted = state.slice.at.is_some()
+            || state.slice.centre.is_some()
+            || state.slice.width.is_some();
+        self.slice
+            .set_state(state.slice.apply_to(&base_slice), fitted);
+        self.slice.outlines = state.slice.outlines.into();
+        self.view3d.outlines = state.display.outlines;
+        self.view3d.reproject = state.display.reproject;
+        self.show_cuts = state.display.show_cuts;
+        self.slice_in_3d = state.display.slice_in_3d;
+        self.set_cut_at_slice(state.display.cut_at_slice);
+        self.problems_on_top = state.display.problems_on_top;
+        self.views = state.views.clone();
+        warnings
+    }
+
+    /// Append a named snapshot of the current camera, slice, and scene (without pins).
+    pub fn save_named_view(&mut self, name: String) {
+        self.views.push(SavedView {
+            name: name.clone(),
+            camera: self.orbit.state,
+            slice: SliceFileState::from_slice(&self.slice.state, self.slice.outlines),
+            scene: SceneData::from_scene(&self.scene, false),
+        });
+        self.messages.push(format!("saved view \"{name}\""));
+    }
+
+    /// Restore saved view `index` (camera, slice, and scene as one undoable edit, keeping
+    /// current pins intact).
+    pub fn go_to_view(&mut self, index: usize) {
+        let Some(v) = self.views.get(index).cloned() else {
+            return;
+        };
+        let (scene, warnings) = v.scene.to_scene(&self.g);
+        for w in warnings {
+            self.messages.push(w);
+        }
+        self.apply(Edit::ApplyScene {
+            name: format!("go to view {}", v.name),
+            scene: Box::new(scene),
+            keep_pins: true,
+        });
+        if v.camera.distance.is_finite() && v.camera.distance > 0.0 {
+            self.orbit.state = v.camera;
+            self.fit_pending = false;
+        }
+        let base_slice = if let Some(r) = v.slice.radial {
+            SliceState::fit_radial(&self.region, v.slice.axis.into(), r, self.slice.last_aspect)
+        } else {
+            SliceState::fit(&self.region, v.slice.axis.into(), self.slice.last_aspect)
+        };
+        let fitted =
+            v.slice.at.is_some() || v.slice.centre.is_some() || v.slice.width.is_some();
+        self.slice.set_state(v.slice.apply_to(&base_slice), fitted);
+        self.slice.outlines = v.slice.outlines.into();
+        self.messages.push(format!("view \"{}\"", v.name));
+    }
+
+    pub fn rename_view(&mut self, index: usize, name: String) {
+        if let Some(v) = self.views.get_mut(index) {
+            v.name = name;
+        }
+    }
+
+    pub fn delete_view(&mut self, index: usize) {
+        if index < self.views.len() {
+            let removed = self.views.remove(index);
+            self.messages.push(format!("deleted view \"{}\"", removed.name));
+        }
+    }
+
+    /// Add a pin at `point` (undoable) and start locating it off the UI thread.
+    pub fn add_pin(&mut self, point: Vec3) {
+        self.apply(Edit::AddPin(Pin {
+            point,
+            note: String::new(),
+        }));
+    }
+
+    /// Navigate to pin `index`: slice through its point and select what is there.
+    pub fn go_to_pin(&mut self, index: usize) {
+        let Some(pin) = self.scene.pins.get(index) else {
+            return;
+        };
+        let point = pin.point;
+        self.slice.slice_through(point);
+        if let Some(Some(info)) = self.pin_info.get(index) {
+            self.picked = Some(info.picked.clone());
+        } else {
+            self.pick_slice(point, true);
+        }
+    }
+
+    /// Re-locate every pin in `self.scene.pins` off the UI thread.
+    pub fn refresh_pins(&mut self) {
+        let points: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
+        self.pin_info.resize(points.len(), None);
+        if points.is_empty() {
+            return;
+        }
+        let g = self.g.clone();
+        let depth = self.compiled_hiding.depth();
+        self.pin_worker.send(move || {
+            points
+                .into_iter()
+                .map(|p| {
+                    let picked = pick::pick_point(&g, p, depth);
+                    let summary = pin_summary(&g, &picked);
+                    PinInfo { picked, summary }
+                })
+                .collect()
+        });
+    }
+}
+
+fn pin_summary(g: &Geometry, pk: &Picked) -> String {
+    use talaia::geometry::VolumeKind;
+    use talaia::Status;
+    if pk.label.status != Status::Inside {
+        return talaia::describe(g, &pk.label);
+    }
+    let Some(v) = pk.volume(g) else {
+        return pk.label.status.name().to_string();
+    };
+    let vol = &g.volumes[v as usize];
+    let vname = short_name(&vol.name);
+    match vol.kind {
+        VolumeKind::Solid { material, .. } => {
+            let mname = short_name(&g.materials[material as usize].name);
+            format!("{vname} · {mname}")
+        }
+        VolumeKind::Assembly => vname.to_string(),
     }
 }

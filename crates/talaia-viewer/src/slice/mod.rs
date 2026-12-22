@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use talaia::vec3::{add, cross, dot, normalize, scale, sub};
 use talaia::{Aabb, Axis, Depth, Geometry, Label, Slice, Status, Vec3};
 use talaia_render::colours::{ColourBy, Outlines, Paint, slice_rgb};
@@ -18,7 +19,7 @@ use crate::view3d::{BACKGROUND, PICKED};
 
 /// A radial slice plane: through the axis through `point` along `axis`, turned by `phi`
 /// degrees (right-handed about `axis`, from `zero`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Radial {
     pub point: Vec3,
     pub axis: Vec3,
@@ -354,6 +355,12 @@ impl SliceView {
             outlines: Some(Outlines::Volume),
             seen: Vec::new(),
         }
+    }
+
+    /// Replace the slice state directly (e.g. from a view file or saved view).
+    pub fn set_state(&mut self, state: SliceState, fitted: bool) {
+        self.state = state;
+        self.fitted = fitted;
     }
 
     /// Frame the region on the current axis or radial plane.

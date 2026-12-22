@@ -11,8 +11,11 @@ struct Args {
     /// found through TALAIA_ROOT). Without one, the start screen.
     input: Option<PathBuf>,
     /// Where the 3D view traces: auto (the GPU on a hardware adapter), gpu or cpu.
-    #[arg(long, default_value = "auto")]
-    backend: String,
+    #[arg(long)]
+    backend: Option<String>,
+    /// Open the geometry at a saved view file (JSON).
+    #[arg(long)]
+    state: Option<PathBuf>,
     /// Save the window as a PNG once it is traced, then quit.
     #[arg(long)]
     screenshot: Option<PathBuf>,
@@ -27,7 +30,9 @@ struct Args {
 fn main() -> std::process::ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = Args::parse();
-    let run = talaia_viewer::BackendChoice::parse(&args.backend)
+    let backend_explicit = args.backend.is_some();
+    let backend_str = args.backend.as_deref().unwrap_or("auto");
+    let run = talaia_viewer::BackendChoice::parse(backend_str)
         .and_then(|choice| {
             let root_materials = args
                 .root_materials
@@ -44,6 +49,8 @@ fn main() -> std::process::ExitCode {
                     screenshot: args.screenshot,
                     orbit: args.orbit,
                     root_materials,
+                    state: args.state,
+                    backend_explicit,
                 },
             )
         });

@@ -2,11 +2,21 @@
 //! [`Edit`]s, which a [`History`] undoes as whole scenes. Moving the camera or the
 //! slice is not an edit.
 
-use talaia::Cutaway;
+use serde::{Deserialize, Serialize};
+use talaia::{Cutaway, Vec3};
 use talaia_render::colours::ColourBy;
 use talaia_scene::{Hiding, Rule};
 
 use crate::cuts::CutState;
+
+/// A 3D point marked by the user, drawn with a banner in both views and saved with the view.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pin {
+    pub point: Vec3,
+    /// Optional user note, shown as the banner's title.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
@@ -16,6 +26,8 @@ pub struct Scene {
     pub cuts: Vec<CutState>,
     /// Indices into `cuts` that are turned off (ascending): kept, cutting nothing.
     pub cuts_off: Vec<usize>,
+    /// Pinned 3D points with optional notes.
+    pub pins: Vec<Pin>,
 }
 
 impl Default for Scene {
@@ -25,6 +37,7 @@ impl Default for Scene {
             hiding: Hiding::default(),
             cuts: Vec::new(),
             cuts_off: Vec::new(),
+            pins: Vec::new(),
         }
     }
 }
@@ -69,6 +82,15 @@ pub enum Edit {
     RemoveCut(usize),
     ClearCuts,
     CutOn(usize, bool),
+    AddPin(Pin),
+    PinNote(usize, String),
+    RemovePin(usize),
+    ClearPins,
+    ApplyScene {
+        name: String,
+        scene: Box<Scene>,
+        keep_pins: bool,
+    },
 }
 
 impl Edit {
@@ -91,6 +113,11 @@ impl Edit {
             Edit::ClearCuts => "remove all cuts".into(),
             Edit::CutOn(_, true) => "enable cut".into(),
             Edit::CutOn(_, false) => "disable cut".into(),
+            Edit::AddPin(_) => "pin point".into(),
+            Edit::PinNote(_, _) => "edit pin note".into(),
+            Edit::RemovePin(_) => "remove pin".into(),
+            Edit::ClearPins => "remove all pins".into(),
+            Edit::ApplyScene { name, .. } => name.clone(),
         }
     }
 
@@ -142,6 +169,29 @@ impl Edit {
                         s.cuts_off.sort_unstable();
                     }
                 }
+            }
+            Edit::AddPin(p) => s.pins.push(p.clone()),
+            Edit::PinNote(i, note) => {
+                if let Some(p) = s.pins.get_mut(*i) {
+                    p.note = note.clone();
+                }
+            }
+            Edit::RemovePin(i) => {
+                if *i < s.pins.len() {
+                    s.pins.remove(*i);
+                }
+            }
+            Edit::ClearPins => s.pins.clear(),
+            Edit::ApplyScene {
+                scene, keep_pins, ..
+            } => {
+                let pins = if *keep_pins {
+                    std::mem::take(&mut s.pins)
+                } else {
+                    scene.pins.clone()
+                };
+                *s = (**scene).clone();
+                s.pins = pins;
             }
         }
     }
@@ -262,5 +312,45 @@ mod tests {
         assert!(h.push_from(before, &s, "move wedge".into()));
         assert_eq!(h.undo(&mut s).as_deref(), Some("move wedge"));
         assert_eq!(s.cuts[0], wedge);
+    }
+
+    #[test]
+    fn pin_edits_and_apply_scene_keep_pins() {
+        let mut s = Scene::default();
+        let mut h = History::default();
+        let p0 = Pin {
+            point: [1.0, 2.0, 3.0],
+            note: String::new(),
+        };
+        assert!(h.apply(&mut s, Edit::AddPin(p0.clone())));
+        assert!(h.apply(&mut s, Edit::PinNote(0, "flange".into())));
+        assert_eq!(s.pins[0].note, "flange");
+
+        // Go to a saved view (keep_pins = true): scene updates, pins stay intact.
+        let target = Scene {
+            colour_by: ColourBy::Material,
+            ..Scene::default()
+        };
+        assert!(h.apply(
+            &mut s,
+            Edit::ApplyScene {
+                name: "go to view inboard".into(),
+                scene: Box::new(target),
+                keep_pins: true,
+            }
+        ));
+        assert_eq!(s.colour_by, ColourBy::Material);
+        assert_eq!(s.pins.len(), 1);
+        assert_eq!(s.pins[0].note, "flange");
+
+        assert_eq!(h.undo(&mut s).as_deref(), Some("go to view inboard"));
+        assert_eq!(s.colour_by, ColourBy::Volume);
+        assert_eq!(s.pins.len(), 1);
+
+        assert!(h.apply(&mut s, Edit::RemovePin(0)));
+        assert!(s.pins.is_empty());
+        assert!(h.undo(&mut s).is_some());
+        assert!(h.apply(&mut s, Edit::ClearPins));
+        assert!(s.pins.is_empty());
     }
 }

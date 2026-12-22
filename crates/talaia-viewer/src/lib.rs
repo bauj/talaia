@@ -13,17 +13,20 @@ pub mod inspector;
 pub mod loading;
 pub mod navigation;
 pub mod pick;
+pub mod places;
 pub mod problems;
 pub mod ruler;
 pub mod scene;
 pub mod settings;
 pub mod sidebar;
 pub mod slice;
+pub mod state;
 pub mod tasks;
 pub mod view3d;
 
 pub use app::{DevOptions, ViewerApp, wgpu_options};
 pub use document::BackendChoice;
+pub use state::ViewState;
 
 /// Show the viewer window, on `input` or on the start screen, until it is closed.
 pub fn run(
@@ -31,6 +34,13 @@ pub fn run(
     choice: BackendChoice,
     dev: DevOptions,
 ) -> Result<(), String> {
+    if let Some(sp) = &dev.state {
+        if input.is_none() {
+            return Err("--state requires an input geometry file".into());
+        }
+        // Fail fast on unreadable or malformed explicit --state before opening a window.
+        ViewState::load(sp)?;
+    }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: wgpu_options(),

@@ -10,6 +10,7 @@ use talaia_render::colours::{material_colour, volume_colour};
 use talaia_scene::Rule;
 
 use crate::document::{Document, with_contents};
+use crate::places::{self, PlacesAction, PlacesState};
 use crate::problems::{self, ProblemsAction, ProblemsState};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub enum SidebarTab {
     Find,
     Materials,
     Problems,
+    Places,
 }
 
 /// Persistent UI state for the left sidebar (not undoable).
@@ -28,6 +30,7 @@ pub struct SidebarState {
     pub rule_error: Option<String>,
     pub material_filter: String,
     pub problems: ProblemsState,
+    pub places: PlacesState,
     /// Cached per-material volume counts and sorted material indices for the open
     /// geometry, invalidated when the geometry pointer changes.
     cached_geom: usize,
@@ -71,6 +74,7 @@ pub enum SidebarAction {
     ShowAll,
     ToggleMaterial(String),
     Problems(ProblemsAction),
+    Places(PlacesAction),
 }
 
 fn swatch(ui: &mut egui::Ui, rgb: [u8; 3]) {
@@ -91,6 +95,7 @@ pub fn ui(ui: &mut egui::Ui, state: &mut SidebarState, doc: &Document) -> Option
             "Problems".to_string()
         };
         ui.selectable_value(&mut state.tab, SidebarTab::Problems, label);
+        ui.selectable_value(&mut state.tab, SidebarTab::Places, "Places");
     });
     ui.separator();
 
@@ -114,6 +119,7 @@ pub fn ui(ui: &mut egui::Ui, state: &mut SidebarState, doc: &Document) -> Option
         SidebarTab::Problems => {
             problems::ui(ui, &mut state.problems, doc).map(SidebarAction::Problems)
         }
+        SidebarTab::Places => places::ui(ui, &mut state.places, doc).map(SidebarAction::Places),
     };
     tab_action.or(action)
 }

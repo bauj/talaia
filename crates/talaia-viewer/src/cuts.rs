@@ -2,6 +2,7 @@
 //! about an axis, and section boxes. Helpers to build new cuts from what is being looked
 //! at, and radial plane math shared with the slice view.
 
+use serde::{Deserialize, Serialize};
 use talaia::vec3::{add, cross, dot, scale};
 use talaia::{Aabb, Clip, Cutaway, Vec3};
 
@@ -12,7 +13,8 @@ pub const GPU_MAX_CUT_REGIONS: usize = 8;
 pub const GPU_MAX_CUT_PLANES: usize = 16;
 
 /// A cut of the 3D view ([`talaia::Cutaway`]), stored in the scene.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 pub enum CutState {
     /// The half-space `normal` points into, from `point`.
     Plane { point: Vec3, normal: Vec3 },

@@ -17,12 +17,14 @@ use crate::cuts::{self, CutState};
 use crate::document::{BackendChoice, Document, Where, with_contents};
 use crate::handles::{CutHandles, Proj};
 use crate::loading::{self, LoadOutcome, Loading, RootChoice};
+use crate::places::{self, PlacesAction};
 use crate::problems::{self, ProblemsAction};
 use crate::ruler::{self, RulerMode, Tool};
 use crate::scene::Edit;
 use crate::settings::Settings;
 use crate::sidebar::{self, SidebarAction, SidebarState};
 use crate::slice::{Radial, axis_name, plane_axes};
+use crate::state::{self, ViewState};
 use crate::view3d::{PICKED, project};
 use crate::{gizmo, inspector, navigation};
 
@@ -36,6 +38,10 @@ pub struct DevOptions {
     pub orbit: Option<f64>,
     /// If set, skip the ROOT materials popup and always use this source.
     pub root_materials: Option<MaterialSource>,
+    /// Explicit view file (`--state FILE`) to load on initial open.
+    pub state: Option<PathBuf>,
+    /// Whether `--backend` was explicitly passed on the CLI (overrides view file's backend).
+    pub backend_explicit: bool,
 }
 
 enum OrbitPhase {
@@ -79,6 +85,8 @@ pub struct ViewerApp {
     settings: Settings,
     sidebar: SidebarState,
     cut_handles: CutHandles,
+    /// View state queued to apply once the geometry currently loading finishes opening.
+    pending_state: Option<(PathBuf, ViewState)>,
     screenshot_asked: bool,
     orbit_phase: OrbitPhase,
     maximised: Option<Where>,
@@ -131,12 +139,14 @@ impl ViewerApp {
             settings,
             sidebar: SidebarState::default(),
             cut_handles: CutHandles::default(),
+            pending_state: None,
             screenshot_asked: false,
             orbit_phase: OrbitPhase::Waiting,
             maximised: None,
         };
+        let initial_state = app.dev.state.clone();
         if let Some(p) = input {
-            app.open(p, &cc.egui_ctx);
+            app.open_with_state(p, initial_state, &cc.egui_ctx);
         }
         app
     }
@@ -167,6 +177,30 @@ impl ViewerApp {
     }
 
     fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.open_with_state(path, None, ctx);
+    }
+
+    fn open_with_state(
+        &mut self,
+        path: PathBuf,
+        explicit_state: Option<PathBuf>,
+        ctx: &egui::Context,
+    ) {
+        self.pending_state = None;
+        if let Some(sp) = explicit_state {
+            match ViewState::load(&sp) {
+                Ok(vs) => self.pending_state = Some((sp, vs)),
+                Err(e) => self.say(format!("view file error: {e}")),
+            }
+        } else {
+            let def = state::default_state_path(&path);
+            if def.exists() {
+                match ViewState::load(&def) {
+                    Ok(vs) => self.pending_state = Some((def, vs)),
+                    Err(e) => self.say(format!("view file ignored: {e}")),
+                }
+            }
+        }
         self.say(format!("opening {}", path.display()));
         let root_materials = self.dev.root_materials.or_else(|| {
             (self.dev.screenshot.is_some() || self.dev.orbit.is_some())
@@ -174,6 +208,33 @@ impl ViewerApp {
         });
         let task = loading::start(path.clone(), root_materials, ctx.clone());
         self.screen = Screen::Loading { path, task };
+    }
+
+    /// Save the current document's view to `path` (defaulting to `doc.state_path`).
+    pub fn save_view_to(&mut self, path: Option<PathBuf>) -> Result<PathBuf, String> {
+        let Screen::Ready(doc) = &mut self.screen else {
+            return Err("no geometry open".into());
+        };
+        let target = path.unwrap_or_else(|| doc.state_path.clone());
+        let vs = doc.capture_view_state(self.choice);
+        vs.save(&target)?;
+        doc.state_path = target.clone();
+        Ok(target)
+    }
+
+    /// Load a view file and apply it to the currently open document (undoable).
+    pub fn open_view_from(&mut self, path: PathBuf) -> Result<(), String> {
+        let vs = ViewState::load(&path)?;
+        let Screen::Ready(doc) = &mut self.screen else {
+            return Err("no geometry open".into());
+        };
+        let warnings = doc.apply_view_state(&vs, true);
+        doc.state_path = path.clone();
+        for w in warnings {
+            self.say(w);
+        }
+        self.say(format!("loaded view from {}", path.display()));
+        Ok(())
     }
 
     fn say(&mut self, m: String) {
@@ -368,16 +429,33 @@ impl ViewerApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                     self.settings.opened(&o.path);
                     self.settings.save();
-                    let doc = Document::new(
+                    let pending = self.pending_state.take();
+                    let effective_choice = if self.dev.backend_explicit {
+                        self.choice
+                    } else {
+                        pending
+                            .as_ref()
+                            .and_then(|(_, vs)| vs.backend)
+                            .unwrap_or(self.choice)
+                    };
+                    let mut doc = Document::new(
                         o.path,
                         o.geometry,
                         o.looks,
                         o.notices,
                         ctx,
-                        self.choice,
+                        effective_choice,
                         self.adapter.clone(),
                         self.render_state.clone(),
                     );
+                    if let Some((sp, vs)) = pending {
+                        let warnings = doc.apply_view_state(&vs, false);
+                        doc.state_path = sp.clone();
+                        for w in warnings {
+                            self.say(w);
+                        }
+                        self.say(format!("loaded view from {}", sp.display()));
+                    }
                     self.screen = Screen::Ready(Box::new(doc));
                 }
                 Err(e) => {
@@ -398,7 +476,11 @@ impl ViewerApp {
     fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut open = false;
         let mut open_path: Option<PathBuf> = None;
+        let mut save_view = false;
+        let mut save_view_as = false;
+        let mut open_view = false;
         let mut new_theme: Option<egui::ThemePreference> = None;
+        let has_doc = matches!(self.screen, Screen::Ready(_));
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
@@ -424,6 +506,21 @@ impl ViewerApp {
                                 }
                             }
                         });
+                    }
+                    if has_doc {
+                        ui.separator();
+                        if ui.button("Save view  Ctrl+S").clicked() {
+                            save_view = true;
+                            ui.close();
+                        }
+                        if ui.button("Save view as…").clicked() {
+                            save_view_as = true;
+                            ui.close();
+                        }
+                        if ui.button("Open view…").clicked() {
+                            open_view = true;
+                            ui.close();
+                        }
                     }
                     ui.separator();
                     if ui.button("Quit").clicked() {
@@ -481,6 +578,45 @@ impl ViewerApp {
             self.open(p, ctx);
         } else if open || ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.command) {
             self.open_dialog(ctx);
+        } else if has_doc
+            && (save_view
+                || ctx.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.command && !i.modifiers.shift))
+        {
+            match self.save_view_to(None) {
+                Ok(p) => self.say(format!("saved view to {}", p.display())),
+                Err(e) => self.say(format!("save view failed: {e}")),
+            }
+        } else if has_doc && save_view_as {
+            let mut dialog = rfd::FileDialog::new().add_filter("view files", &["json"]);
+            if let Some(doc) = self.document() {
+                if let Some(dir) = doc.state_path.parent()
+                    && !dir.as_os_str().is_empty()
+                {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(name) = doc.state_path.file_name() {
+                    dialog = dialog.set_file_name(name.to_string_lossy());
+                }
+            }
+            if let Some(p) = dialog.save_file() {
+                match self.save_view_to(Some(p)) {
+                    Ok(saved) => self.say(format!("saved view to {}", saved.display())),
+                    Err(e) => self.say(format!("save view failed: {e}")),
+                }
+            }
+        } else if has_doc && open_view {
+            let mut dialog = rfd::FileDialog::new().add_filter("view files", &["json"]);
+            if let Some(doc) = self.document()
+                && let Some(dir) = doc.state_path.parent()
+                && !dir.as_os_str().is_empty()
+            {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(p) = dialog.pick_file()
+                && let Err(e) = self.open_view_from(p)
+            {
+                self.say(format!("open view failed: {e}"));
+            }
         }
     }
 
@@ -749,6 +885,16 @@ impl ViewerApp {
                             }
                         }
                     },
+                    SidebarAction::Places(pa) => match pa {
+                        PlacesAction::SaveView(name) => doc.save_named_view(name),
+                        PlacesAction::GoToView(k) => doc.go_to_view(k),
+                        PlacesAction::RenameView(k, name) => doc.rename_view(k, name),
+                        PlacesAction::DeleteView(k) => doc.delete_view(k),
+                        PlacesAction::PinNote(k, note) => doc.apply(Edit::PinNote(k, note)),
+                        PlacesAction::GoToPin(k) => doc.go_to_pin(k),
+                        PlacesAction::RemovePin(k) => doc.apply(Edit::RemovePin(k)),
+                        PlacesAction::ClearPins => doc.apply(Edit::ClearPins),
+                    },
                 }
             }
         }
@@ -774,6 +920,7 @@ impl ViewerApp {
                             doc.apply(Edit::Isolate(Some(Rule::Materials(vec![name]))));
                         }
                         inspector::Asked::Frame => doc.frame_target(),
+                        inspector::Asked::Pin(pt) => doc.add_pin(pt),
                     }
                 }
             });
@@ -1471,6 +1618,8 @@ fn view3d_ui(
     problems::draw_overlay(&proj, doc, &painter);
     // Ruler line, boundary ticks, and live preview.
     ruler::draw_3d(&proj, doc.ruler.as_ref(), doc.ruler_pending(), &painter);
+    // Pins and their banners.
+    places::draw_pins_3d(&proj, doc, &painter);
     if doc.tool == Tool::Ruler
         && doc.ruler_mode == RulerMode::Layers
         && let Some((Where::View3d, pk)) = &doc.hovered
@@ -1635,6 +1784,7 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
         doc.ruler_pending(),
         &slice_painter,
     );
+    places::draw_pins_slice(&slice_painter, response.rect, doc);
     if doc.tool == Tool::Ruler
         && doc.ruler_mode == RulerMode::Layers
         && let Some((pt, n)) = doc.ruler_slice_hover
@@ -1746,6 +1896,10 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
             let axis_pt = cuts::default_axis_point(&doc.region);
             let aspect = doc.slice.last_aspect;
             doc.slice.radial_through(p, axis_pt, aspect);
+            ui.close();
+        }
+        if ui.button("Pin here").clicked() {
+            doc.add_pin(p);
             ui.close();
         }
         ui.menu_button("Cut here", |ui| {

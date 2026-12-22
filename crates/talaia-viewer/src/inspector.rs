@@ -22,6 +22,8 @@ pub enum Asked {
     IsolateMaterial(String),
     /// Frame the picked instance in 3D and slice.
     Frame,
+    /// Pin the picked point.
+    Pin([f64; 3]),
 }
 
 fn row(ui: &mut egui::Ui, key: &str, value: impl Into<egui::WidgetText>) {
@@ -84,6 +86,13 @@ pub fn ui(ui: &mut egui::Ui, g: &Geometry, picked: Option<&Picked>) -> Option<As
                     .clicked()
                 {
                     asked = Some(Asked::Frame);
+                }
+                if ui
+                    .small_button("Pin")
+                    .on_hover_text("Pin this point in both views")
+                    .clicked()
+                {
+                    asked = Some(Asked::Pin(pk.point));
                 }
                 if let VolumeKind::Solid { material, .. } = g.volumes[v as usize].kind {
                     let mname = &g.materials[material as usize].name;
