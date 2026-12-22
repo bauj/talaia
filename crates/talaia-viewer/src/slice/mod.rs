@@ -262,6 +262,10 @@ pub struct SliceEvents {
     pub hovered: Option<Vec3>,
     /// A left click there.
     pub clicked: Option<Vec3>,
+    /// A left drag started there.
+    pub drag_started: Option<Vec3>,
+    /// A left drag ended there.
+    pub drag_stopped: Option<Vec3>,
     /// A right click there (for the context menu).
     pub right_clicked: Option<Vec3>,
 }
@@ -540,6 +544,16 @@ impl SliceView {
             if response.clicked_by(egui::PointerButton::Secondary) {
                 events.right_clicked = Some(p);
             }
+        }
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            events.drag_started = Some(self.state.point(to_plane(pos, &self.state)));
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            events.drag_stopped = Some(self.state.point(to_plane(pos, &self.state)));
         }
         let ppp = ui.ctx().pixels_per_point();
         let (nx, ny) = (

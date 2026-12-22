@@ -495,3 +495,99 @@ fn problems_panel_check_slice_seen_go_and_overlay() {
     let sel = doc.selection.as_ref().expect("selection set by go_to_problem");
     assert_eq!(sel.volume_list.len(), 2);
 }
+
+#[test]
+fn ruler_tool_two_points_layers_and_esc() {
+    let _one = serial();
+    let path = test_data("talaia-root/tests/data/rootgeom.talaia.json");
+    let dev = DevOptions {
+        root_materials: Some(talaia_scene::open::MaterialSource::Material),
+        ..Default::default()
+    };
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 720.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(cc, Some(path.clone()), BackendChoice::Cpu, dev.clone())
+        });
+    step_until(&mut h, "document to load", |a| {
+        a.document()
+            .is_some_and(|d| !d.busy() && d.camera.is_some() && d.slice.shot().is_some())
+            || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    // 1. M activates Ruler tool.
+    shortcut(&mut h, egui::Key::M, egui::Modifiers::NONE);
+    assert_eq!(
+        h.state().document().unwrap().tool,
+        talaia_viewer::ruler::Tool::Ruler
+    );
+
+    // 2. Click two points in the upper half of the slice view (clear of the floating
+    //    Ruler window) to measure a TwoPoints ruler.
+    let sl_rect = h.get_by_label("slice view").rect();
+    let y = sl_rect.top() + 80.0;
+    let p1 = egui::pos2(sl_rect.center().x - 40.0, y);
+    let p2 = egui::pos2(sl_rect.center().x + 40.0, y);
+    click(&mut h, p1);
+    assert!(
+        h.state().document().unwrap().ruler_anchor.is_some(),
+        "first click sets ruler anchor"
+    );
+    click(&mut h, p2);
+    step_until(&mut h, "two-point ruler to land", |a| {
+        a.document().and_then(|d| d.ruler.as_ref()).is_some()
+    });
+    {
+        let doc = h.state().document().unwrap();
+        let r = doc.ruler.as_ref().unwrap();
+        assert_eq!(r.mode, talaia_viewer::ruler::RulerMode::TwoPoints);
+        assert!(r.length() > 0.0);
+        assert!(!r.stretches.is_empty());
+        assert!(r.csv(&doc.g).starts_with("volume,material,from_mm,to_mm,length_mm\n"));
+    }
+
+    // 3. Through the layers from a 3D hit.
+    let hit_px = {
+        let doc = h.state().document().unwrap();
+        let cam = doc.camera.as_ref().unwrap();
+        let mut found = None;
+        'search: for j in (0..cam.height).step_by(8) {
+            for i in (0..cam.width).step_by(8) {
+                if talaia_viewer::pick::pick_pixel(&doc.g, cam, &doc.compiled_hiding, i, j)
+                    .is_some()
+                {
+                    found = Some((i, j));
+                    break 'search;
+                }
+            }
+        }
+        found.expect("a visible 3D pixel")
+    };
+    {
+        let doc = h.state_mut().document_mut().unwrap();
+        doc.ruler_mode = talaia_viewer::ruler::RulerMode::Layers;
+        doc.ruler_layers_3d(hit_px.0, hit_px.1);
+    }
+    step_until(&mut h, "layers ruler to land", |a| {
+        a.document()
+            .and_then(|d| d.ruler.as_ref())
+            .is_some_and(|r| r.mode == talaia_viewer::ruler::RulerMode::Layers)
+    });
+    {
+        let doc = h.state().document().unwrap();
+        let r = doc.ruler.as_ref().unwrap();
+        assert!(r.length() > 0.0);
+        assert!(!r.stretches.is_empty());
+    }
+
+    // 4. Esc returns to Select tool; Clear removes the ruler.
+    shortcut(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(
+        h.state().document().unwrap().tool,
+        talaia_viewer::ruler::Tool::Select
+    );
+    h.state_mut().document_mut().unwrap().clear_ruler();
+    h.step();
+    assert!(h.state().document().unwrap().ruler.is_none());
+}

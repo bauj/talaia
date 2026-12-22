@@ -18,6 +18,7 @@ use crate::document::{BackendChoice, Document, Where, with_contents};
 use crate::handles::{CutHandles, Proj};
 use crate::loading::{self, LoadOutcome, Loading, RootChoice};
 use crate::problems::{self, ProblemsAction};
+use crate::ruler::{self, RulerMode, Tool};
 use crate::scene::Edit;
 use crate::settings::Settings;
 use crate::sidebar::{self, SidebarAction, SidebarState};
@@ -487,32 +488,37 @@ impl ViewerApp {
         let Screen::Ready(doc) = &mut self.screen else {
             return;
         };
-        // Shortcuts (undo/redo, Esc, Hide/Isolate/Show all, Frame, Sidebar).
-        let (undo, redo, esc, toggle_sb, key_h, key_shift_h, key_alt_h, key_f) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::Z) && i.modifiers.command && !i.modifiers.shift,
-                (i.key_pressed(egui::Key::Z) && i.modifiers.command && i.modifiers.shift)
-                    || (i.key_pressed(egui::Key::Y) && i.modifiers.command),
-                i.key_pressed(egui::Key::Escape),
-                i.key_pressed(egui::Key::OpenBracket) && i.modifiers.command,
-                i.key_pressed(egui::Key::H)
-                    && !i.modifiers.command
-                    && !i.modifiers.shift
-                    && !i.modifiers.alt,
-                i.key_pressed(egui::Key::H)
-                    && !i.modifiers.command
-                    && i.modifiers.shift
-                    && !i.modifiers.alt,
-                i.key_pressed(egui::Key::H)
-                    && !i.modifiers.command
-                    && !i.modifiers.shift
-                    && i.modifiers.alt,
-                i.key_pressed(egui::Key::F)
-                    && !i.modifiers.command
-                    && !i.modifiers.shift
-                    && !i.modifiers.alt,
-            )
-        });
+        // Shortcuts (undo/redo, Esc, Hide/Isolate/Show all, Frame, Ruler, Sidebar).
+        let (undo, redo, esc, toggle_sb, key_h, key_shift_h, key_alt_h, key_f, key_m) =
+            ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Z) && i.modifiers.command && !i.modifiers.shift,
+                    (i.key_pressed(egui::Key::Z) && i.modifiers.command && i.modifiers.shift)
+                        || (i.key_pressed(egui::Key::Y) && i.modifiers.command),
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::OpenBracket) && i.modifiers.command,
+                    i.key_pressed(egui::Key::H)
+                        && !i.modifiers.command
+                        && !i.modifiers.shift
+                        && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::H)
+                        && !i.modifiers.command
+                        && i.modifiers.shift
+                        && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::H)
+                        && !i.modifiers.command
+                        && !i.modifiers.shift
+                        && i.modifiers.alt,
+                    i.key_pressed(egui::Key::F)
+                        && !i.modifiers.command
+                        && !i.modifiers.shift
+                        && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::M)
+                        && !i.modifiers.command
+                        && !i.modifiers.shift
+                        && !i.modifiers.alt,
+                )
+            });
         if toggle_sb {
             let cur = self.settings.sidebar_open.unwrap_or(true);
             self.settings.sidebar_open = Some(!cur);
@@ -526,13 +532,20 @@ impl ViewerApp {
                 doc.redo();
             }
             if esc {
-                if doc.cut_selected.is_some() || doc.slice_selected {
+                if doc.ruler_anchor.is_some() {
+                    doc.ruler_anchor = None;
+                } else if doc.tool == Tool::Ruler {
+                    doc.tool = Tool::Select;
+                } else if doc.cut_selected.is_some() || doc.slice_selected {
                     doc.select_cut(None);
                     doc.select_slice(false);
                 } else {
                     doc.clear_pick();
                     doc.clear_selection();
                 }
+            }
+            if key_m {
+                doc.tool = Tool::Ruler;
             }
             if key_h
                 && let Some(r) = doc.target_rule()
@@ -554,6 +567,22 @@ impl ViewerApp {
         // Tool row.
         egui::Panel::top("tools").show(ui, |ui| {
             ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(doc.tool == Tool::Select, "Select")
+                    .on_hover_text("Select tool (Esc): click to pick a volume")
+                    .clicked()
+                {
+                    doc.tool = Tool::Select;
+                    doc.ruler_anchor = None;
+                }
+                if ui
+                    .selectable_label(doc.tool == Tool::Ruler, "Ruler")
+                    .on_hover_text("Ruler tool (M): measure distances and layers")
+                    .clicked()
+                {
+                    doc.tool = Tool::Ruler;
+                }
+                ui.separator();
                 ui.label("Colour");
                 let mut by = doc.colour_by();
                 egui::ComboBox::from_id_salt("colour")
@@ -786,6 +815,7 @@ impl ViewerApp {
                 slice_ui(&mut child, doc, maximised);
             }
         });
+        ruler::window(ctx, doc);
         if doc.busy() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -1365,10 +1395,54 @@ fn view3d_ui(
         } else if matches!(doc.hovered, Some((Where::View3d, _))) {
             doc.hovered = None;
         }
-        if response.clicked_by(egui::PointerButton::Primary)
-            && let Some((i, j)) = response.interact_pointer_pos().and_then(|p| proj.pixel(p))
-        {
-            doc.pick_3d(i, j, true);
+        match doc.tool {
+            Tool::Select => {
+                if response.clicked_by(egui::PointerButton::Primary)
+                    && let Some((i, j)) =
+                        response.interact_pointer_pos().and_then(|p| proj.pixel(p))
+                {
+                    doc.pick_3d(i, j, true);
+                }
+            }
+            Tool::Ruler => match doc.ruler_mode {
+                RulerMode::TwoPoints => {
+                    if response.drag_started_by(egui::PointerButton::Primary)
+                        && let Some((i, j)) =
+                            response.interact_pointer_pos().and_then(|p| proj.pixel(p))
+                    {
+                        if let Some((Where::View3d, pk)) = &doc.hovered {
+                            doc.ruler_anchor = Some(pk.point);
+                        } else {
+                            doc.set_ruler_anchor_3d(i, j);
+                        }
+                    }
+                    if response.drag_stopped_by(egui::PointerButton::Primary)
+                        && let Some(a) = doc.ruler_anchor.take()
+                        && let Some((i, j)) =
+                            response.interact_pointer_pos().and_then(|p| proj.pixel(p))
+                    {
+                        doc.measure_ruler_to_3d(a, i, j);
+                    }
+                    if response.clicked_by(egui::PointerButton::Primary)
+                        && let Some((i, j)) =
+                            response.interact_pointer_pos().and_then(|p| proj.pixel(p))
+                    {
+                        if let Some(a) = doc.ruler_anchor.take() {
+                            doc.measure_ruler_to_3d(a, i, j);
+                        } else {
+                            doc.set_ruler_anchor_3d(i, j);
+                        }
+                    }
+                }
+                RulerMode::Layers => {
+                    if response.clicked_by(egui::PointerButton::Primary)
+                        && let Some((i, j)) =
+                            response.interact_pointer_pos().and_then(|p| proj.pixel(p))
+                    {
+                        doc.ruler_layers_3d(i, j);
+                    }
+                }
+            },
         }
     }
     if response.secondary_clicked() {
@@ -1395,6 +1469,8 @@ fn view3d_ui(
     cut_handles.overlay(&proj, &response, doc, &painter);
     // Found problem boxes and slice-seen overlap markers (when enabled).
     problems::draw_overlay(&proj, doc, &painter);
+    // Ruler line, boundary ticks, and live preview.
+    ruler::draw_3d(&proj, doc.ruler.as_ref(), doc.ruler_pending(), &painter);
     // The picked instance's box, and the pivot of a drag.
     let to_screen = |p: talaia::Vec3| {
         project(&cam, p).map(|[x, y]| egui::pos2(rect.min.x + x as f32 / ppp, rect.min.y + y as f32 / ppp))
@@ -1544,6 +1620,13 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
     }
     let look = doc.look_slice();
     let (events, response) = doc.slice.ui(ui, look);
+    ruler::draw_slice(
+        &doc.slice.state,
+        response.rect,
+        doc.ruler.as_ref(),
+        doc.ruler_pending(),
+        &ui.painter_at(response.rect),
+    );
     if response.secondary_clicked() {
         doc.context_target = doc
             .hovered
@@ -1557,8 +1640,37 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
     } else if matches!(doc.hovered, Some((Where::Slice, _))) {
         doc.hovered = None;
     }
-    if let Some(p) = events.clicked {
-        doc.pick_slice(p, true);
+    match doc.tool {
+        Tool::Select => {
+            if let Some(p) = events.clicked {
+                doc.pick_slice(p, true);
+            }
+        }
+        Tool::Ruler => match doc.ruler_mode {
+            RulerMode::TwoPoints => {
+                if let Some(p) = events.drag_started {
+                    doc.ruler_anchor = Some(p);
+                }
+                if let Some(p) = events.drag_stopped
+                    && let Some(a) = doc.ruler_anchor.take()
+                {
+                    doc.measure_ruler(a, p);
+                }
+                if let Some(p) = events.clicked {
+                    if let Some(a) = doc.ruler_anchor.take() {
+                        doc.measure_ruler(a, p);
+                    } else {
+                        doc.ruler_anchor = Some(p);
+                    }
+                }
+            }
+            RulerMode::Layers => {
+                if let Some(p) = events.clicked {
+                    let mpp = doc.slice.state.width / response.rect.width().max(1.0) as f64;
+                    doc.ruler_layers_slice(p, (12.0 * mpp).max(1e-3));
+                }
+            }
+        },
     }
 }
 

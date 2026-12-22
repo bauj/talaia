@@ -424,6 +424,48 @@ impl Geometry {
         }
     }
 
+    /// Unit surface normal of shape `s` at `p`, in the world frame, using the placement
+    /// paths of labels `a` and `b` on either side of the crossing (`dir` is the line
+    /// direction for tolerance scaling). Returns `None` if `s` is [`NO_SURFACE`] or no
+    /// candidate path places `p` on `s`.
+    pub fn crossing_normal(
+        &self,
+        p: Vec3,
+        dir: Vec3,
+        s: u32,
+        a: &Label,
+        b: &Label,
+    ) -> Option<Vec3> {
+        if s == NO_SURFACE {
+            return None;
+        }
+        let shape = self.shapes.get(s as usize)?;
+        let mut paths: Vec<Vec<u32>> = Vec::new();
+        for l in [a, b] {
+            for c in &l.involved {
+                let mut q = l.path.clone();
+                q.extend_from_slice(c);
+                paths.push(q);
+            }
+            paths.push(l.path.clone());
+        }
+        for path in &paths {
+            for n in (0..=path.len()).rev() {
+                let t = path_transform(self, &path[..n]);
+                let q = t.apply(p);
+                let k = norm(t.apply_dir(dir));
+                if shape.side(q, 2.0 * self.tolerance * k.max(1.0)) == Side::On {
+                    let g = t.apply_dir_t(shape.gradient(q));
+                    let len = norm(g);
+                    if len > 0.0 && len.is_finite() {
+                        return Some(scale(g, 1.0 / len));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// First hits of the rays of `pixels` (column, row from the top) of `camera`, `t`
     /// along each ray from [`Camera::origin`]. Only what the camera's cut keeps is seen:
     /// each part of a ray in turn ([`Camera::segments`]) until one hits. A part that

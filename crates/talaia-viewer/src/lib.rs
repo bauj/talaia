@@ -14,6 +14,7 @@ pub mod loading;
 pub mod navigation;
 pub mod pick;
 pub mod problems;
+pub mod ruler;
 pub mod scene;
 pub mod settings;
 pub mod sidebar;

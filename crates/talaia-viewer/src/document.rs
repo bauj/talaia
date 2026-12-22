@@ -18,6 +18,7 @@ use talaia_scene::{CompiledHiding, Rule};
 use crate::camera::Orbit;
 use crate::cuts::{self, CutState};
 use crate::pick::{self, Picked};
+use crate::ruler::{self, Ruler, RulerMode, Tool};
 use crate::scene::{Edit, History, Scene};
 use crate::slice::{SliceLook, SliceView};
 use crate::tasks::{Latest, Task};
@@ -148,6 +149,16 @@ pub struct Document {
     check_task: Option<Task<Result<Option<CheckRun>, String>>>,
     /// Draw found problem boxes and slice-seen overlap markers over the 3D view.
     pub problems_on_top: bool,
+    /// Active left-mouse tool (Select or Ruler).
+    pub tool: Tool,
+    /// How the Ruler tool lays a line.
+    pub ruler_mode: RulerMode,
+    /// Measured ruler line, if any (navigation state: not undoable, not saved).
+    pub ruler: Option<Ruler>,
+    /// First point of a TwoPoints ruler while waiting for the second point.
+    pub ruler_anchor: Option<Vec3>,
+    ruler_worker: Latest<Result<Ruler, String>>,
+    ruler_anchor_worker: Latest<Option<Vec3>>,
     /// News for the status bar.
     pub messages: Vec<String>,
     /// Fit the 3D view at the next frame (its size is known only then).
@@ -220,6 +231,12 @@ impl Document {
             check_run: None,
             check_task: None,
             problems_on_top: false,
+            tool: Tool::Select,
+            ruler_mode: RulerMode::TwoPoints,
+            ruler: None,
+            ruler_anchor: None,
+            ruler_worker: Latest::new("ruler", Some(ctx.clone())),
+            ruler_anchor_worker: Latest::new("ruler-anchor", Some(ctx.clone())),
             messages,
             fit_pending: true,
             frame_box_pending: None,
@@ -257,6 +274,18 @@ impl Document {
             match boxed {
                 Some(b) => self.frame_box_pending = Some(b),
                 None => self.messages.push("selection has no finite box to frame".into()),
+            }
+        }
+        if let Some(res) = self.ruler_worker.latest() {
+            match res {
+                Ok(r) => self.ruler = Some(r),
+                Err(why) => self.messages.push(why),
+            }
+        }
+        if let Some(pt) = self.ruler_anchor_worker.latest() {
+            match pt {
+                Some(p) => self.ruler_anchor = Some(p),
+                None => self.messages.push("ruler: click on the geometry".into()),
             }
         }
         if let Some(t) = &self.check_task
@@ -641,6 +670,78 @@ impl Document {
 
     pub fn clear_pick(&mut self) {
         self.picked = None;
+    }
+
+    pub fn clear_ruler(&mut self) {
+        self.ruler = None;
+        self.ruler_anchor = None;
+    }
+
+    /// Pending ruler preview `(start, optional_end)` while placing the second point.
+    pub fn ruler_pending(&self) -> Option<(Vec3, Option<Vec3>)> {
+        let a = self.ruler_anchor?;
+        let b = self.hovered.as_ref().map(|(_, p)| p.point);
+        Some((a, b))
+    }
+
+    /// Measure a two-point ruler from `a` to `b` off the UI thread.
+    pub fn measure_ruler(&mut self, a: Vec3, b: Vec3) {
+        let g = self.g.clone();
+        let depth = self.compiled_hiding.depth();
+        self.ruler_worker.send(move || {
+            ruler::measure(&g, a, b, RulerMode::TwoPoints, depth)
+                .ok_or_else(|| "ruler: points are too close".to_string())
+        });
+    }
+
+    /// Set the first point of a two-point ruler from 3D pixel `(i, j)`.
+    pub fn set_ruler_anchor_3d(&mut self, i: usize, j: usize) {
+        let Some(cam) = self.camera.clone() else {
+            return;
+        };
+        let g = self.g.clone();
+        let hiding = self.compiled_hiding.clone();
+        self.ruler_anchor_worker
+            .send(move || pick::pick_pixel(&g, &cam, &hiding, i, j).map(|p| p.point));
+    }
+
+    /// Measure a two-point ruler from `a` to the 3D hit at pixel `(i, j)`.
+    pub fn measure_ruler_to_3d(&mut self, a: Vec3, i: usize, j: usize) {
+        let Some(cam) = self.camera.clone() else {
+            return;
+        };
+        let g = self.g.clone();
+        let hiding = self.compiled_hiding.clone();
+        self.ruler_worker.send(move || {
+            let pk = pick::pick_pixel(&g, &cam, &hiding, i, j)
+                .ok_or_else(|| "ruler: click on the geometry".to_string())?;
+            ruler::measure(&g, a, pk.point, RulerMode::TwoPoints, hiding.depth())
+                .ok_or_else(|| "ruler: points are too close".to_string())
+        });
+    }
+
+    /// "Through the layers" ruler from a 3D click at pixel `(i, j)`.
+    pub fn ruler_layers_3d(&mut self, i: usize, j: usize) {
+        let Some(cam) = self.camera.clone() else {
+            return;
+        };
+        let g = self.g.clone();
+        let hiding = self.compiled_hiding.clone();
+        self.ruler_worker.send(move || {
+            ruler::through_layers_3d(&g, &cam, &hiding, i, j)
+                .ok_or_else(|| "ruler: no solid layers found at that face".to_string())
+        });
+    }
+
+    /// "Through the layers" ruler from a slice click near a boundary.
+    pub fn ruler_layers_slice(&mut self, p: Vec3, radius: f64) {
+        let g = self.g.clone();
+        let frame = self.slice.frame();
+        let depth = self.compiled_hiding.depth();
+        self.ruler_worker.send(move || {
+            ruler::through_layers_slice(&g, &frame, p, radius, depth)
+                .ok_or_else(|| "ruler: click near a boundary in the slice".to_string())
+        });
     }
 
     /// Pick the ancestor of the pick whose path is `n` placements long.
