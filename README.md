@@ -8,13 +8,13 @@ A fast, exact CSG geometry engine, overlap checker, renderer, and interactive vi
 
 - **Inputs:**
   - **GDML** read directly (`talaia-gdml`), including expressions, units, materials, divisions, replicas, and composite solids.
-  - **ROOT** (`TGeoManager`) via a small PyROOT exporter (`tools/root-export/export.py`) to Talaia's versioned `.talaia.json` format (`talaia-root`), preserving `MANY` flags and raw shapes. The viewer can also open `.root` files directly when PyROOT is available.
+  - **ROOT** (`TGeoManager`) via a small PyROOT exporter (`tools/root-export/export.py`) to Talaia's versioned `.talaia.json` format (`talaia-root`), preserving `MANY` flags, raw shapes, and `TGeoMaterial` or `TGeoMedium` naming (`--root-materials`). The viewer can also open `.root` files directly when PyROOT is available.
 - **Exact geometry queries:** point location (`locate`), ray tracing (`trace`), exact 2D cross-sections (`slice`), tight instance bounding boxes (`bbox`), and selection rules.
 - **Overlap & protrusion checking (`check`):** deterministic line-lattice and edge-based checks, tested against ROOT's `TGeoChecker` on full detector geometries (ATLAS, ALICE, D0).
 - **3D rendering (`render`):** exact CPU ray caster and fast `wgpu`/WGSL GPU ray tracer (Vulkan / Metal / D3D12), with flat or physically shaded material looks (`--colour realistic`) inferred from elemental composition.
-- **Interactive viewer (`talaia-viewer`):** `egui` desktop app with side-by-side 3D and exact 2D slice views, GPU G-buffer display stack with camera reprojection, picking/inspector, Find & Materials sidebar, hide/isolate/level/air rules, and undo/redo.
+- **Interactive viewer (`talaia-viewer`):** `egui` desktop app with side-by-side 3D and exact 2D axis/radial slice views, GPU G-buffer display stack with camera reprojection, picking/inspector, Find/Materials/Problems/Places sidebar, hide/isolate/level/air rules, cutaways (planes, wedges, section box, cut-at-slice) with 3D handles, background overlap checks & 3D problem overlay, two-point and through-layers ruler with CSV export, named saved views, pins, portable `.view.json` view files (`--state`), and undo/redo.
 
-**Planned next:** viewer cutaways, problems panel, ruler, saved views, ghost shading, live geometry editing with write-back, and tally/score overlays.
+**Planned next:** ghost shading, live geometry editing with GDML/ROOT write-back, and tally/score overlays.
 
 ## Quick start
 
@@ -24,8 +24,11 @@ Requires **Rust 1.95+** (edition 2024). Reading `.root` files additionally requi
 # Build CLI and viewer in release mode
 cargo build --release
 
-# Open a geometry in the interactive viewer (.gdml, .talaia.json, or .root)
+# Open a geometry in the interactive viewer (.gdml, .talaia.json, .root, or a .view.json)
 cargo run --release -p talaia-viewer -- path/to/geometry.gdml
+
+# Open at a specific saved view file
+cargo run --release -p talaia-viewer -- path/to/geometry.gdml --state view.json
 
 # Or build the `talaia` CLI with the `view` subcommand included
 cargo run --release -p talaia-cli --features viewer -- view path/to/geometry.gdml
