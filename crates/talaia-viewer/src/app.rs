@@ -1087,6 +1087,8 @@ impl ViewerApp {
                     &doc.compiled_hiding,
                     doc.gizmo_frame,
                     doc.is_dragging_placement(),
+                    doc.local_check.as_ref(),
+                    &doc.local_fixes,
                 ) {
                     match asked {
                         inspector::Asked::Ancestor(n) => doc.pick_ancestor(n),

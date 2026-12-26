@@ -1,7 +1,7 @@
 //! Problems panel (3rd sidebar tab) and 3D problem overlay (`llevant` `panels/problems.rs`
 //! and `overlay::problems`, adapted to Talaia's per-volume overlap/protrusion checks).
 
-use talaia::check::{CheckOptions, Problem, ProblemKind, REPORT_DEPTH};
+use talaia::check::{CheckOptions, LocalProblemKind, Problem, ProblemKind, REPORT_DEPTH};
 use talaia::view::short_name;
 use talaia::{Aabb, Geometry, Label, Status, Vec3};
 
@@ -461,15 +461,69 @@ pub fn ui(ui: &mut egui::Ui, state: &mut ProblemsState, doc: &Document) -> Optio
     action
 }
 
-/// Draw found problem boxes and slice-seen overlap markers over the 3D view.
+/// Draw found problem boxes, live local-check problem boxes, and slice-seen overlap
+/// markers over the 3D view.
 pub fn draw_overlay(proj: &Proj<'_>, doc: &Document, painter: &egui::Painter) {
-    if !doc.problems_on_top {
+    let has_local = doc
+        .local_check
+        .as_ref()
+        .is_some_and(|c| !c.problems.is_empty());
+    if !doc.problems_on_top && !has_local {
         return;
     }
     let rect = proj.rect;
     let painter = painter.with_clip_rect(rect);
     let halo = egui::Stroke::new(3.5, egui::Color32::from_black_alpha(160));
     let near = rect.expand(2.0 * rect.width().max(rect.height()));
+
+    let draw_box = |b: Aabb, colour: egui::Color32, width: f32| {
+        let line = egui::Stroke::new(width, colour);
+        let corner =
+            |k: usize| [0, 1, 2].map(|a| if (k >> a) & 1 == 1 { b.hi[a] } else { b.lo[a] });
+        let mut pieces = Vec::new();
+        for k in 0..8usize {
+            for a in 0..3 {
+                if (k >> a) & 1 == 1 {
+                    continue;
+                }
+                let (p0, p1) = (corner(k), corner(k | (1 << a)));
+                let at = |s: f64| {
+                    let x = [0, 1, 2].map(|d| p0[d] + s * (p1[d] - p0[d]));
+                    proj.to_screen(x).filter(|o| near.contains(*o))
+                };
+                for n in 0..EDGE_PIECES {
+                    let s0 = n as f64 / EDGE_PIECES as f64;
+                    let s1 = (n + 1) as f64 / EDGE_PIECES as f64;
+                    if let (Some(a_pt), Some(b_pt)) = (at(s0), at(s1)) {
+                        pieces.push([a_pt, b_pt]);
+                    }
+                }
+            }
+        }
+        for stroke in [halo, line] {
+            for &seg in &pieces {
+                painter.line_segment(seg, stroke);
+            }
+        }
+    };
+
+    // Always highlight the edited/picked placement's live local-check problems.
+    if let Some(chk) = &doc.local_check {
+        for prob in &chk.problems {
+            let Some(b) = prob.world_bbox else {
+                continue;
+            };
+            let colour = match prob.kind {
+                LocalProblemKind::Overlap { .. } => OVERLAP_COLOUR,
+                LocalProblemKind::Protrusion => PROTRUSION_COLOUR,
+            };
+            draw_box(b, colour, 2.2);
+        }
+    }
+
+    if !doc.problems_on_top {
+        return;
+    }
 
     if let Some(run) = &doc.check_run {
         for (i, p) in run.check.problems.iter().take(MAX_OVERLAY_BOXES).enumerate() {
@@ -480,34 +534,7 @@ pub fn draw_overlay(proj: &Proj<'_>, doc: &Document, painter: &egui::Painter) {
                 ProblemKind::Overlap { .. } => OVERLAP_COLOUR,
                 ProblemKind::Protrusion { .. } => PROTRUSION_COLOUR,
             };
-            let line = egui::Stroke::new(1.5, colour);
-            let corner =
-                |k: usize| [0, 1, 2].map(|a| if (k >> a) & 1 == 1 { b.hi[a] } else { b.lo[a] });
-            let mut pieces = Vec::new();
-            for k in 0..8usize {
-                for a in 0..3 {
-                    if (k >> a) & 1 == 1 {
-                        continue;
-                    }
-                    let (p0, p1) = (corner(k), corner(k | (1 << a)));
-                    let at = |s: f64| {
-                        let x = [0, 1, 2].map(|d| p0[d] + s * (p1[d] - p0[d]));
-                        proj.to_screen(x).filter(|o| near.contains(*o))
-                    };
-                    for n in 0..EDGE_PIECES {
-                        let s0 = n as f64 / EDGE_PIECES as f64;
-                        let s1 = (n + 1) as f64 / EDGE_PIECES as f64;
-                        if let (Some(a_pt), Some(b_pt)) = (at(s0), at(s1)) {
-                            pieces.push([a_pt, b_pt]);
-                        }
-                    }
-                }
-            }
-            for stroke in [halo, line] {
-                for &seg in &pieces {
-                    painter.line_segment(seg, stroke);
-                }
-            }
+            draw_box(b, colour, 1.5);
         }
     }
 

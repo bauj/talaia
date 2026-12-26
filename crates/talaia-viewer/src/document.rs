@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
-use talaia::check::{Check, CheckOptions};
+use talaia::check::{Check, CheckOptions, FixSuggestion, LocalCheck, REPORT_DEPTH};
 use talaia::draft::{DraftPatch, PlacementDraft};
 use talaia::vec3::{dot, scale, sub};
 use talaia::view::short_name;
@@ -96,6 +96,14 @@ pub struct PinInfo {
     pub picked: Picked,
     /// Short human-readable summary: volume and material (or status).
     pub summary: String,
+}
+
+/// Result of re-checking one mother volume after a placement edit.
+struct MotherRecheck {
+    mother: u32,
+    check: Check,
+    world_boxes: Vec<Option<Aabb>>,
+    many_boxes: Vec<Option<Aabb>>,
 }
 
 /// A completed geometry check run stored on [`Document`].
@@ -397,6 +405,11 @@ pub struct Document {
     /// Last completed overlap/protrusion check, if any.
     pub check_run: Option<CheckRun>,
     check_task: Option<Task<Result<Option<CheckRun>, String>>>,
+    /// Live local check & overlap-breaking suggestions for the picked/edited placement.
+    pub local_check: Option<LocalCheck>,
+    pub local_fixes: Vec<FixSuggestion>,
+    local_check_worker: Latest<(LocalCheck, Vec<FixSuggestion>)>,
+    mother_recheck_worker: Latest<MotherRecheck>,
     /// Draw found problem boxes and slice-seen overlap markers over the 3D view.
     pub problems_on_top: bool,
     /// Active left-mouse tool (Select or Ruler).
@@ -506,6 +519,10 @@ impl Document {
             drag_pivot: None,
             check_run: None,
             check_task: None,
+            local_check: None,
+            local_fixes: Vec::new(),
+            local_check_worker: Latest::new("local-check", Some(ctx.clone())),
+            mother_recheck_worker: Latest::new("mother-recheck", Some(ctx.clone())),
             problems_on_top: false,
             tool: Tool::Select,
             ruler_mode: RulerMode::TwoPoints,
@@ -552,8 +569,26 @@ impl Document {
         if let Some(done) = self.picker.latest() {
             match done.why {
                 Why::Hover => self.hovered = done.picked.map(|p| (done.at, p)),
-                Why::Click => self.picked = done.picked,
+                Why::Click => {
+                    self.picked = done.picked;
+                    self.refresh_local_check(true);
+                }
             }
+        }
+        if let Some((chk, fixes)) = self.local_check_worker.latest() {
+            let current_p = self
+                .picked
+                .as_ref()
+                .and_then(|pk| pk.edit_path().last().copied());
+            if current_p == Some(chk.placement) {
+                self.local_check = Some(chk);
+                self.local_fixes = fixes;
+            }
+        }
+        if let Some(m) = self.mother_recheck_worker.latest()
+            && let Some(run) = &mut self.check_run
+        {
+            splice_mother_check(run, m);
         }
         if let Some(boxed) = self.framer.latest() {
             match boxed {
@@ -809,6 +844,7 @@ impl Document {
                 },
                 name,
             );
+            self.refresh_mother_for_placement(p);
         }
     }
 
@@ -852,6 +888,7 @@ impl Document {
             },
             name,
         );
+        self.refresh_mother_for_placement(p);
     }
 
     /// Clone the minimal chain of shared mother volumes along the picked placement path
@@ -1118,6 +1155,7 @@ impl Document {
                 let patch = draft.set(tf);
                 let new_g = Arc::new(draft.into_geometry());
                 self.apply_live_geometry(new_g, Some(patch), false);
+                self.refresh_mother_for_placement(*placement);
             }
             GeomEdit::MakeUnique {
                 before_g,
@@ -1150,6 +1188,85 @@ impl Document {
         }
         self.view3d.set_geometry(g.clone(), patch, preview_only);
         self.slice.set_geometry(g);
+        self.refresh_local_check(!preview_only);
+    }
+
+    /// Run a fast local check (and optionally fix suggestions) for the picked placement
+    /// on the background `Latest` worker.
+    pub fn refresh_local_check(&mut self, with_fixes: bool) {
+        let Some(pk) = &self.picked else {
+            self.local_check = None;
+            self.local_fixes.clear();
+            return;
+        };
+        let ep = pk.edit_path();
+        let Some(&p) = ep.last() else {
+            self.local_check = None;
+            self.local_fixes.clear();
+            return;
+        };
+        if (p as usize) >= self.g.placements.len() {
+            self.local_check = None;
+            self.local_fixes.clear();
+            return;
+        }
+        let g = self.g.clone();
+        let min_depth = self
+            .check_run
+            .as_ref()
+            .map_or(REPORT_DEPTH, |r| r.min_depth);
+        self.local_check_worker.send(move || {
+            let chk = g.check_placement(p, Some(&ep), min_depth);
+            let fixes = if with_fixes && !chk.problems.is_empty() {
+                g.suggest_placement_fixes(p, &chk, min_depth)
+            } else {
+                Vec::new()
+            };
+            (chk, fixes)
+        });
+    }
+
+    /// If a check run is active, re-check the mother volume containing `placement` in the
+    /// background so fixed problems disappear from the Problems panel automatically.
+    fn refresh_mother_for_placement(&mut self, placement: u32) {
+        let Some(run) = &self.check_run else {
+            return;
+        };
+        let Some(mother_v) = self
+            .local_check
+            .as_ref()
+            .filter(|c| c.placement == placement)
+            .map(|c| c.mother)
+            .or_else(|| {
+                self.g
+                    .volumes
+                    .iter()
+                    .enumerate()
+                    .find_map(|(vi, v)| {
+                        (v.placements.start <= placement && placement < v.placements.end)
+                            .then_some(vi as u32)
+                    })
+            })
+        else {
+            return;
+        };
+        let g = self.g.clone();
+        let mut opts = CheckOptions::new(run.h);
+        opts.edges = run.edges;
+        opts.min_depth = run.min_depth;
+        self.mother_recheck_worker.send(move || {
+            let check = g.check(Some(&[mother_v]), &opts).unwrap_or_default();
+            let world_boxes: Vec<Option<Aabb>> =
+                check.problems.iter().map(|p| p.world_bbox(&g)).collect();
+            let many_boxes: Vec<Option<Aabb>> =
+                check.many.iter().map(|p| p.world_bbox(&g)).collect();
+            MotherRecheck {
+                mother: mother_v,
+                check,
+                world_boxes,
+                many_boxes,
+            }
+        });
     }
 
     /// Replace `self.g` after a structural change (`MakeUnique` or its undo/redo):
@@ -1188,6 +1305,7 @@ impl Document {
                 send(backend::prepare_gpu(&g, &a, c == BackendChoice::Gpu));
             }));
         }
+        self.refresh_local_check(true);
     }
 
     fn clamp_cut_selection(&mut self) {
@@ -1475,6 +1593,8 @@ impl Document {
 
     pub fn clear_pick(&mut self) {
         self.picked = None;
+        self.local_check = None;
+        self.local_fixes.clear();
     }
 
     pub fn clear_ruler(&mut self) {
@@ -1610,6 +1730,7 @@ impl Document {
             p.label.involved.clear();
             p.world_box = pick::instance_box(&self.g, &p.label.path);
         }
+        self.refresh_local_check(true);
     }
 
     /// Frame the region in the 3D view for an image of `aspect`.
@@ -1984,4 +2105,45 @@ fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         format!("{}: {e}", path.display())
     })
+}
+
+/// Replace `m.mother`'s problem entries in `run` with the freshly checked results.
+fn splice_mother_check(run: &mut CheckRun, m: MotherRecheck) {
+    let mother_v = m.mother;
+    let mut kept_p = Vec::with_capacity(run.check.problems.len());
+    let mut kept_wb = Vec::with_capacity(run.world_boxes.len());
+    for (p, wb) in run
+        .check
+        .problems
+        .drain(..)
+        .zip(run.world_boxes.drain(..))
+    {
+        if p.volume != mother_v && !p.volumes.contains(&mother_v) {
+            kept_p.push(p);
+            kept_wb.push(wb);
+        }
+    }
+    kept_p.extend(m.check.problems);
+    kept_wb.extend(m.world_boxes);
+    let mut pairs: Vec<_> = kept_p.into_iter().zip(kept_wb).collect();
+    pairs.sort_by(|a, b| b.0.depth.total_cmp(&a.0.depth));
+    let (ps, wbs): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    run.check.problems = ps;
+    run.world_boxes = wbs;
+
+    let mut kept_m = Vec::with_capacity(run.check.many.len());
+    let mut kept_mb = Vec::with_capacity(run.many_boxes.len());
+    for (p, mb) in run.check.many.drain(..).zip(run.many_boxes.drain(..)) {
+        if p.volume != mother_v && !p.volumes.contains(&mother_v) {
+            kept_m.push(p);
+            kept_mb.push(mb);
+        }
+    }
+    kept_m.extend(m.check.many);
+    kept_mb.extend(m.many_boxes);
+    let mut mpairs: Vec<_> = kept_m.into_iter().zip(kept_mb).collect();
+    mpairs.sort_by(|a, b| b.0.depth.total_cmp(&a.0.depth));
+    let (ms, mbs): (Vec<_>, Vec<_>) = mpairs.into_iter().unzip();
+    run.check.many = ms;
+    run.many_boxes = mbs;
 }

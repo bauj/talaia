@@ -1008,3 +1008,125 @@ fn placement_save_and_discard_round_trip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn local_check_suggestions_and_mother_recheck() {
+    let _g = serial();
+    let gdml = r#"<?xml version="1.0"?>
+<gdml>
+  <materials>
+    <material name="Air" Z="7"><D value="0.0012"/><atom value="14"/></material>
+    <material name="Lead" Z="82"><D value="11.35"/><atom value="207.2"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="200" y="200" z="200" lunit="mm"/>
+    <box name="B" x="20" y="20" z="20" lunit="mm"/>
+  </solids>
+  <structure>
+    <volume name="BoxA"><materialref ref="Lead"/><solidref ref="B"/></volume>
+    <volume name="BoxB"><materialref ref="Lead"/><solidref ref="B"/></volume>
+    <volume name="World">
+      <materialref ref="Air"/><solidref ref="WorldBox"/>
+      <physvol name="A_0"><volumeref ref="BoxA"/></physvol>
+      <physvol name="B_1">
+        <volumeref ref="BoxB"/>
+        <position x="15" y="0" z="0" unit="mm"/>
+      </physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>"#;
+    let dir = std::env::temp_dir().join(format!("talaia-app-localchk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("overlap.gdml");
+    std::fs::write(&path, gdml).unwrap();
+
+    let open_path = path.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 720.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(
+                cc,
+                Some(open_path.clone()),
+                BackendChoice::Cpu,
+                DevOptions::default(),
+            )
+        });
+    step_until(&mut h, "overlap.gdml to load", |a| {
+        a.document()
+            .is_some_and(|d| !d.busy() && d.camera.is_some() && d.slice.shot().is_some())
+            || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    // 1. Run full check -> 1 overlap problem in check_run.
+    let opts = talaia::check::CheckOptions::new(10.0);
+    h.state_mut().document_mut().unwrap().start_check(false, opts);
+    step_until(&mut h, "check_run to finish", |a| {
+        a.document().is_some_and(|d| d.check_run.is_some())
+    });
+    assert_eq!(
+        h.state()
+            .document()
+            .unwrap()
+            .check_run
+            .as_ref()
+            .unwrap()
+            .check
+            .problems
+            .len(),
+        1
+    );
+
+    // 2. Pick BoxB (placement 1) and run local check + suggestions.
+    let p_b = {
+        let doc = h.state_mut().document_mut().unwrap();
+        let p = doc.g.volumes[doc.g.world as usize].placements.start + 1;
+        let path = vec![p];
+        let world_box = talaia_viewer::pick::instance_box(&doc.g, &path);
+        doc.picked = Some(talaia_viewer::pick::Picked {
+            point: [15.0, 0.0, 0.0],
+            label: talaia::Label {
+                status: talaia::Status::Inside,
+                path,
+                involved: Vec::new(),
+            },
+            world_box,
+            normal: None,
+        });
+        doc.refresh_local_check(true);
+        p
+    };
+    step_until(&mut h, "local_check and suggestions to land", |a| {
+        a.document()
+            .is_some_and(|d| d.local_check.is_some() && !d.local_fixes.is_empty())
+    });
+    let fix_tf = {
+        let doc = h.state().document().unwrap();
+        let chk = doc.local_check.as_ref().unwrap();
+        assert_eq!(chk.problems.len(), 1);
+        let best = &doc.local_fixes[0];
+        assert_eq!(best.remaining_problems, 0, "best={best:?}");
+        best.transform
+    };
+
+    // 3. Apply the top suggestion -> local check turns Clear AND check_run refreshes to 0.
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .set_placement_transform(p_b, fix_tf);
+    step_until(&mut h, "local_check and check_run to clear", |a| {
+        a.document().is_some_and(|d| {
+            d.local_check
+                .as_ref()
+                .is_some_and(|c| c.problems.is_empty())
+                && d.check_run
+                    .as_ref()
+                    .is_some_and(|r| r.check.problems.is_empty())
+        })
+    });
+    assert!(h.state().document().unwrap().is_dirty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

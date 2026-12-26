@@ -842,6 +842,47 @@ impl Tracer<'_> {
         b.runs
             .sort_by(|x, y| x.t0.total_cmp(&y.t0).then(x.cand.cmp(&y.cand)));
     }
+
+    /// Trace two specific solids (`cand = 0` and `cand = 1`) along `o + t·d` for `t ∈ [ta, tb]`
+    /// in the mother frame, snapped together. Used by local placement checks (`check::local`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pair_runs(
+        &self,
+        solid_a: u32,
+        to_local_a: &Affine,
+        solid_b: u32,
+        to_local_b: &Affine,
+        o: Vec3,
+        d: Vec3,
+        ta: f64,
+        tb: f64,
+        b: &mut Buf,
+    ) {
+        let g = self.g;
+        let fr = Frame { o, d, k: 1.0 };
+        b.cands.clear();
+        b.runs.clear();
+        for (ci, (solid, tf)) in [(solid_a, to_local_a), (solid_b, to_local_b)]
+            .into_iter()
+            .enumerate()
+        {
+            let lfr = fr.through(tf);
+            if let Some((lo, hi)) = clip(&g.solids[solid as usize].bbox, &lfr, ta, tb, true) {
+                let c = Cand {
+                    entry: ci as u32,
+                    lo,
+                    hi,
+                    fr: lfr,
+                };
+                b.cands.push(c);
+                let idx = b.cands.len() as u32 - 1;
+                self.solid_runs(solid, &c, idx, b);
+            }
+        }
+        snap(b, ta, tb, NO_SURFACE, NO_SURFACE, g.tolerance);
+        b.runs
+            .sort_by(|x, y| x.t0.total_cmp(&y.t0).then(x.cand.cmp(&y.cand)));
+    }
 }
 
 /// The snapped ends of [`Tracer::level_runs`] in order, each once, with the surface

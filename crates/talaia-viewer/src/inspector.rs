@@ -2,6 +2,7 @@
 //! picked. Its path level by level (each level picks that ancestor), its volume, solid
 //! and material, the placement's transform in its mother, and the point.
 
+use talaia::check::{FixSuggestion, LocalCheck, LocalProblemKind};
 use talaia::geometry::VolumeKind;
 use talaia::view::short_name;
 use talaia::{Affine, Geometry, Status};
@@ -62,6 +63,7 @@ fn point(p: [f64; 3]) -> String {
 }
 
 /// Draw the page of `picked` (or a hint without one).
+#[allow(clippy::too_many_arguments)]
 pub fn ui(
     ui: &mut egui::Ui,
     g: &Geometry,
@@ -69,6 +71,8 @@ pub fn ui(
     hiding: &CompiledHiding,
     gizmo_frame: GizmoFrame,
     dragging: bool,
+    local_check: Option<&LocalCheck>,
+    local_fixes: &[FixSuggestion],
 ) -> Option<Asked> {
     let Some(pk) = picked else {
         ui.weak("Click a volume in either view to inspect it.");
@@ -365,6 +369,70 @@ pub fn ui(
 
             if pl.many {
                 row(ui, "MANY", "yes");
+            }
+
+            // Local live check & overlap-breaking suggestions.
+            if let Some(chk) = local_check
+                && chk.placement == p
+            {
+                ui.add_space(4.0);
+                if chk.problems.is_empty() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(100, 210, 120),
+                        "✓ Clear (no local overlaps or protrusions)",
+                    );
+                } else {
+                    let n = chk.problems.len();
+                    ui.colored_label(
+                        crate::problems::OVERLAP_COLOUR,
+                        format!(
+                            "⚠ {n} local problem{}",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                    );
+                    for prob in chk.problems.iter().take(4) {
+                        let (desc, col) = match prob.kind {
+                            LocalProblemKind::Overlap { other_volume, .. } => (
+                                format!(
+                                    "overlap with {} ({:.2} mm)",
+                                    short_name(&g.volumes[other_volume as usize].name),
+                                    prob.depth
+                                ),
+                                crate::problems::OVERLAP_COLOUR,
+                            ),
+                            LocalProblemKind::Protrusion => (
+                                format!("protrudes mother ({:.2} mm)", prob.depth),
+                                crate::problems::PROTRUSION_COLOUR,
+                            ),
+                        };
+                        ui.label(egui::RichText::new(format!("  • {desc}")).small().color(col));
+                    }
+                    if !local_fixes.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new("Suggested fixes").small().weak());
+                        for fix in local_fixes {
+                            let status = if fix.remaining_problems == 0 {
+                                "clears all".to_string()
+                            } else {
+                                format!("{} left", fix.remaining_problems)
+                            };
+                            let lbl = format!(
+                                "Move {:.2} mm ({}) — {status}",
+                                fix.distance_mm, fix.label
+                            );
+                            if ui
+                                .small_button(lbl)
+                                .on_hover_text(format!(
+                                    "Δ = ({:.2}, {:.2}, {:.2}) mm in mother frame",
+                                    fix.delta_mother[0], fix.delta_mother[1], fix.delta_mother[2]
+                                ))
+                                .clicked()
+                            {
+                                asked = Some(Asked::SetPlacementTransform(p, fix.transform));
+                            }
+                        }
+                    }
+                }
             }
         }
         if let Some(b) = pk.world_box.or_else(|| instance_box(g, &l.path)) {
