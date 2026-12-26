@@ -913,3 +913,98 @@ fn placement_editing_move_make_unique_and_undo() {
         moved_tf
     );
 }
+
+#[test]
+fn placement_save_and_discard_round_trip() {
+    let _g = serial();
+    let src = test_data("talaia-gdml/tests/data/points/ellipsoids.gdml");
+    let dir = std::env::temp_dir().join(format!("talaia-app-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join("ellipsoids.gdml");
+    std::fs::copy(&src, &copy).unwrap();
+
+    let open_path = copy.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 720.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(
+                cc,
+                Some(open_path.clone()),
+                BackendChoice::Cpu,
+                DevOptions::default(),
+            )
+        });
+    step_until(&mut h, "ellipsoids.gdml to load", |a| {
+        a.document()
+            .is_some_and(|d| !d.busy() && d.camera.is_some() && d.slice.shot().is_some())
+            || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    // Pick placement 0 and move it.
+    let (p, orig_tf) = {
+        let doc = h.state().document().unwrap();
+        assert!(!doc.is_dirty());
+        let p = doc.g.volumes[doc.g.world as usize].placements.start;
+        (p, doc.g.placements[p as usize].transform)
+    };
+    let orig_pos = orig_tf.local_to_parent_origin();
+    let moved_tf = orig_tf
+        .with_mother_translation([orig_pos[0] + 12.5, orig_pos[1] - 7.5, orig_pos[2] + 3.0])
+        .with_xyz_euler_deg([0.0, 15.0, -25.0]);
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .set_placement_transform(p, moved_tf);
+    h.run_steps(2);
+    assert!(h.state().document().unwrap().is_dirty());
+    assert_eq!(h.state().document().unwrap().unsaved_edit_count(), 1);
+
+    // Click "Save" in the unsaved-edits banner.
+    h.get_by_label("Save").click();
+    h.run_steps(2);
+    assert!(!h.state().document().unwrap().is_dirty());
+
+    // Re-read the saved GDML file from disk and verify the transform persisted.
+    let saved_text = std::fs::read_to_string(&copy).unwrap();
+    let (loaded, _) = talaia_scene::open::open_with(
+        &copy,
+        &talaia_scene::Store::none(),
+        talaia_scene::open::OpenOptions::default(),
+    )
+    .unwrap();
+    let reread_tf = loaded.geometry.placements[p as usize].transform;
+    let rp = reread_tf.local_to_parent_origin();
+    let mp = moved_tf.local_to_parent_origin();
+    for i in 0..3 {
+        assert!(
+            (rp[i] - mp[i]).abs() < 1e-9,
+            "saved GDML origin[{i}] differs: {rp:?} vs {mp:?}\n{saved_text}"
+        );
+    }
+
+    // Make a second edit, then click "Discard" -> reverts to saved_tf and clears dirty.
+    let temp_tf = moved_tf.with_mother_translation([mp[0] + 50.0, mp[1], mp[2]]);
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .set_placement_transform(p, temp_tf);
+    h.run_steps(2);
+    assert!(h.state().document().unwrap().is_dirty());
+
+    h.get_by_label("Discard").click();
+    h.run_steps(2);
+    assert!(!h.state().document().unwrap().is_dirty());
+    let after_discard = h.state().document().unwrap().g.placements[p as usize]
+        .transform
+        .local_to_parent_origin();
+    for i in 0..3 {
+        assert!(
+            (after_discard[i] - mp[i]).abs() < 1e-9,
+            "discard did not restore saved transform: {after_discard:?} vs {mp:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

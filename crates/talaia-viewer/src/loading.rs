@@ -13,6 +13,7 @@ use crate::tasks::{Progress, Task};
 /// A geometry opened.
 pub struct Opened {
     pub path: PathBuf,
+    pub reader: Reader,
     pub geometry: Arc<Geometry>,
     /// What each material looks like in realistic colours.
     pub looks: Arc<talaia_render::looks::Looks>,
@@ -143,12 +144,13 @@ fn build_opened(
         return Err("cancelled".into());
     }
     progress.set_step("Reading and building…");
-    let (loaded, _reader) =
+    let (loaded, reader) =
         talaia_scene::open::open_with(input, store, OpenOptions { root_materials })?;
     notices.extend(loaded.notices);
     let looks = talaia_render::looks::Looks::new(&loaded.geometry, &[])?;
     Ok(Opened {
         path: display_path.to_path_buf(),
+        reader,
         looks: Arc::new(looks),
         geometry: Arc::new(loaded.geometry),
         notices,

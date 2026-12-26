@@ -4,7 +4,7 @@
 //! work on the UI thread (decision 0008): picks run on a worker, tracing in the views'
 //! backends, the GPU copy on a task.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use talaia::check::{Check, CheckOptions};
@@ -13,6 +13,9 @@ use talaia::vec3::{dot, scale, sub};
 use talaia::view::short_name;
 use talaia::{Aabb, Affine, Camera, Clip, Cutaway, Geometry, Vec3};
 use talaia_render::colours::ColourBy;
+use talaia_scene::gdml_write::{self, GdmlEdit};
+use talaia_scene::open::Reader;
+use talaia_scene::root_edits::{ClonedVolume, EditFile, RootEdit, RootMatrix, UniqueStep};
 use talaia_scene::rule::Matcher;
 use talaia_scene::{CompiledHiding, Rule};
 
@@ -119,11 +122,24 @@ pub enum GizmoFrame {
     Local,
 }
 
+/// One step in a recorded `MakeUnique` edit (used for GDML & ROOT write-back).
+#[derive(Clone)]
+pub struct UniqueStepRecord {
+    pub mother: String,
+    pub physvol_index: usize,
+    pub node: String,
+    pub copy: i64,
+}
+
 /// An undoable geometry edit (interleaved with scene [`Edit`]s in [`Document`]).
 #[derive(Clone)]
 pub enum GeomEdit {
     MovePlacement {
         placement: u32,
+        mother_name: String,
+        physvol_index: usize,
+        node_name: String,
+        copy_number: i64,
         before: Box<Affine>,
         after: Box<Affine>,
     },
@@ -132,6 +148,8 @@ pub enum GeomEdit {
         after_g: Arc<Geometry>,
         before_path: Vec<u32>,
         after_path: Vec<u32>,
+        steps: Vec<UniqueStepRecord>,
+        cloned: Vec<(String, String)>,
     },
 }
 
@@ -309,9 +327,19 @@ impl DraftSession {
 
 pub struct Document {
     pub path: PathBuf,
+    pub reader: Reader,
     /// Where `File → Save view` (`Ctrl+S`) writes (`--state` or `<path>.view.json`).
     pub state_path: PathBuf,
     pub g: Arc<Geometry>,
+    /// Snapshot of `g` at open and after each successful save (for Discard).
+    saved_g: Arc<Geometry>,
+    /// Number of `UndoEntry::Geom` entries in `undo_order` at the last save; `None` if
+    /// the user undid past the saved point and made a new geometry edit.
+    saved_geom_len: Option<usize>,
+    /// Snapshot of active geometry edits at the last save (restored on Discard).
+    saved_geom_edits: Vec<(GeomEdit, String)>,
+    /// Original GDML source text read before the first GDML save.
+    base_gdml_source: Option<String>,
     pub notices: Vec<String>,
     /// Maximum hierarchy depth of the geometry (for the Level selector).
     pub max_depth: u32,
@@ -401,6 +429,7 @@ impl Document {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         path: PathBuf,
+        reader: Reader,
         g: Arc<Geometry>,
         looks: Arc<talaia_render::looks::Looks>,
         notices: Vec<String>,
@@ -429,14 +458,20 @@ impl Document {
             }
         };
         let state_path = state::default_state_path(&path);
+        let saved_g = g.clone();
         Document {
             path,
+            reader,
             state_path,
             view3d: View3d::new(g.clone(), looks.clone(), cpu, Some(ctx.clone()), render_state),
             slice: SliceView::new(g.clone(), looks, region, ctx.clone()),
             orbit: Orbit::fit(&region, 1.5),
             max_depth,
             region,
+            saved_g,
+            saved_geom_len: Some(0),
+            saved_geom_edits: Vec::new(),
+            base_gdml_source: None,
             notices,
             scene: Scene::default(),
             views: Vec::new(),
@@ -760,9 +795,15 @@ impl Document {
             self.apply_live_geometry(g_final, patch, false);
             let pname = short_name(&self.g.placements[p as usize].name).to_string();
             let name = format!("move {pname}");
+            let (mother_name, physvol_index, node_name, copy_number) =
+                placement_mother_info(&self.g, p);
             self.push_geom_edit(
                 GeomEdit::MovePlacement {
                     placement: p,
+                    mother_name,
+                    physvol_index,
+                    node_name,
+                    copy_number,
                     before: Box::new(before),
                     after: Box::new(after),
                 },
@@ -797,9 +838,15 @@ impl Document {
         self.apply_live_geometry(new_g, Some(patch), false);
         let pname = short_name(&self.g.placements[p as usize].name).to_string();
         let name = format!("move {pname}");
+        let (mother_name, physvol_index, node_name, copy_number) =
+            placement_mother_info(&self.g, p);
         self.push_geom_edit(
             GeomEdit::MovePlacement {
                 placement: p,
+                mother_name,
+                physvol_index,
+                node_name,
+                copy_number,
                 before: Box::new(before),
                 after: Box::new(transform),
             },
@@ -822,11 +869,13 @@ impl Document {
             Ok(Some(mu)) => {
                 let after_g = Arc::new(mu.geometry);
                 let after_path = mu.new_path;
-                let desc = if mu.cloned.is_empty() {
+                let steps = make_unique_steps(&before_g, &before_path, mu.cloned.len());
+                let cloned = mu.cloned;
+                let desc = if cloned.is_empty() {
                     "make unique".to_string()
                 } else {
                     let names: Vec<&str> =
-                        mu.cloned.iter().map(|(_, n)| short_name(n)).collect();
+                        cloned.iter().map(|(_, n)| short_name(n)).collect();
                     format!("make unique ({})", names.join(", "))
                 };
                 self.swap_geometry_full(after_g.clone(), Some(&after_path));
@@ -837,6 +886,8 @@ impl Document {
                         after_g,
                         before_path,
                         after_path,
+                        steps,
+                        cloned,
                     },
                     desc,
                 );
@@ -852,9 +903,206 @@ impl Document {
     }
 
     fn push_geom_edit(&mut self, edit: GeomEdit, name: String) {
+        let cur_geom_len = self.active_geom_len();
+        if self.saved_geom_len.is_some_and(|s| s > cur_geom_len) {
+            self.saved_geom_len = None;
+        }
         self.history.clear_redo();
         self.redo_order.clear();
         self.undo_order.push(UndoEntry::Geom(Box::new(edit), name));
+    }
+
+    fn active_geom_len(&self) -> usize {
+        self.undo_order
+            .iter()
+            .filter(|e| matches!(e, UndoEntry::Geom(_, _)))
+            .count()
+    }
+
+    /// Whether there are unsaved geometry edits relative to the last saved state.
+    pub fn is_dirty(&self) -> bool {
+        self.unsaved_edit_count() > 0
+    }
+
+    /// Number of unsaved geometry edits relative to the last saved state.
+    pub fn unsaved_edit_count(&self) -> usize {
+        let cur = self.active_geom_len();
+        match self.saved_geom_len {
+            Some(saved) => cur.abs_diff(saved),
+            None => cur.max(1),
+        }
+    }
+
+    /// Default path for saving geometry edits (`self.path` for GDML; `<stem>.edits.json`
+    /// next to `self.path` for ROOT).
+    pub fn default_save_path(&self) -> PathBuf {
+        match self.reader {
+            Reader::Gdml => self.path.clone(),
+            Reader::Root => {
+                let name = self
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("geometry");
+                let stem = name
+                    .strip_suffix(".talaia.json")
+                    .or_else(|| name.strip_suffix(".root"))
+                    .or_else(|| name.strip_suffix(".json"))
+                    .unwrap_or(name);
+                self.path.with_file_name(format!("{stem}.edits.json"))
+            }
+        }
+    }
+
+    /// Write active geometry edits to disk (`dest` or [`Self::default_save_path`]).
+    pub fn save_geometry(&mut self, dest: Option<PathBuf>) -> Result<PathBuf, String> {
+        if self.draft.is_some() {
+            self.commit_placement_drag();
+        }
+        let target = dest.unwrap_or_else(|| self.default_save_path());
+        let active: Vec<&GeomEdit> = self
+            .undo_order
+            .iter()
+            .filter_map(|e| match e {
+                UndoEntry::Geom(g, _) => Some(g.as_ref()),
+                UndoEntry::Scene => None,
+            })
+            .collect();
+
+        match self.reader {
+            Reader::Gdml => {
+                if self.base_gdml_source.is_none() {
+                    let src = std::fs::read_to_string(&self.path)
+                        .map_err(|e| format!("{}: {e}", self.path.display()))?;
+                    self.base_gdml_source = Some(src);
+                }
+                let base = self.base_gdml_source.as_deref().unwrap();
+                let mut gdml_edits = Vec::with_capacity(active.len());
+                for e in &active {
+                    match e {
+                        GeomEdit::MakeUnique { steps, cloned, .. } => {
+                            gdml_edits.push(GdmlEdit::MakeUnique {
+                                steps: steps
+                                    .iter()
+                                    .map(|s| (s.mother.clone(), s.physvol_index))
+                                    .collect(),
+                                cloned: cloned.clone(),
+                            });
+                        }
+                        GeomEdit::MovePlacement {
+                            mother_name,
+                            physvol_index,
+                            after,
+                            ..
+                        } => {
+                            gdml_edits.push(GdmlEdit::SetPlacement {
+                                mother: mother_name.clone(),
+                                physvol_index: *physvol_index,
+                                transform: **after,
+                            });
+                        }
+                    }
+                }
+                let patched = gdml_write::apply_edits(base, &gdml_edits)?;
+                write_atomic(&target, &patched)?;
+                self.path = target.clone();
+                self.messages
+                    .push(format!("saved GDML to {}", target.display()));
+            }
+            Reader::Root => {
+                let mut root_edits = Vec::with_capacity(active.len());
+                for e in &active {
+                    match e {
+                        GeomEdit::MakeUnique { steps, cloned, .. } => {
+                            root_edits.push(RootEdit::MakeUnique {
+                                steps: steps
+                                    .iter()
+                                    .map(|s| UniqueStep {
+                                        mother: s.mother.clone(),
+                                        node: s.node.clone(),
+                                        copy: s.copy,
+                                    })
+                                    .collect(),
+                                cloned: cloned
+                                    .iter()
+                                    .map(|(from, to)| ClonedVolume {
+                                        from: from.clone(),
+                                        to: to.clone(),
+                                    })
+                                    .collect(),
+                            });
+                        }
+                        GeomEdit::MovePlacement {
+                            mother_name,
+                            node_name,
+                            copy_number,
+                            before,
+                            after,
+                            ..
+                        } => {
+                            root_edits.push(RootEdit::MovePlacement {
+                                mother: mother_name.clone(),
+                                node: node_name.clone(),
+                                copy: *copy_number,
+                                old_matrix: RootMatrix::from_affine(before),
+                                new_matrix: RootMatrix::from_affine(after),
+                            });
+                        }
+                    }
+                }
+                let source_name = self
+                    .path
+                    .file_name()
+                    .map_or_else(|| self.path.display().to_string(), |n| {
+                        n.to_string_lossy().into_owned()
+                    });
+                let edit_file = EditFile::new(source_name, &root_edits);
+                let json = edit_file.to_json_pretty()?;
+                write_atomic(&target, &json)?;
+                self.messages.push(format!(
+                    "saved ROOT edits to {} — apply with: python3 tools/root-export/apply.py {} {} -o out.root",
+                    target.display(),
+                    self.path.display(),
+                    target.display()
+                ));
+            }
+        }
+
+        self.saved_g = self.g.clone();
+        self.saved_geom_len = Some(self.active_geom_len());
+        self.saved_geom_edits = self
+            .undo_order
+            .iter()
+            .filter_map(|e| match e {
+                UndoEntry::Geom(g, name) => Some(((**g).clone(), name.clone())),
+                UndoEntry::Scene => None,
+            })
+            .collect();
+        Ok(target)
+    }
+
+    /// Revert all unsaved geometry edits back to the last saved geometry.
+    pub fn discard_geometry_edits(&mut self) {
+        if self.draft.is_some() {
+            self.cancel_placement_drag();
+        }
+        if !self.is_dirty() {
+            return;
+        }
+        let target_g = self.saved_g.clone();
+        // Rebuild undo_order keeping scene entries intact and restoring saved geom entries.
+        self.undo_order
+            .retain(|e| matches!(e, UndoEntry::Scene));
+        for (edit, name) in &self.saved_geom_edits {
+            self.undo_order
+                .push(UndoEntry::Geom(Box::new(edit.clone()), name.clone()));
+        }
+        self.redo_order.clear();
+        self.saved_geom_len = Some(self.saved_geom_edits.len());
+        self.picked = None;
+        self.hovered = None;
+        self.swap_geometry_full(target_g, None);
+        self.messages.push("discarded unsaved geometry edits".into());
     }
 
     fn apply_geom_edit(&mut self, edit: &GeomEdit, forward: bool) {
@@ -863,6 +1111,7 @@ impl Document {
                 placement,
                 before,
                 after,
+                ..
             } => {
                 let tf = if forward { **after } else { **before };
                 let mut draft = PlacementDraft::begin(&self.g, *placement);
@@ -875,6 +1124,7 @@ impl Document {
                 after_g,
                 before_path,
                 after_path,
+                ..
             } => {
                 let (g, path) = if forward {
                     (after_g.clone(), after_path.as_slice())
@@ -1670,4 +1920,68 @@ fn pin_summary(g: &Geometry, pk: &Picked) -> String {
         }
         VolumeKind::Assembly => vname.to_string(),
     }
+}
+
+/// Find `(mother_name, physvol_index, node_name, copy_number)` for placement `p`.
+fn placement_mother_info(g: &Geometry, p: u32) -> (String, usize, String, i64) {
+    let pl = &g.placements[p as usize];
+    for vol in &g.volumes {
+        if vol.placements.start <= p && p < vol.placements.end {
+            return (
+                vol.name.clone(),
+                (p - vol.placements.start) as usize,
+                pl.name.clone(),
+                pl.copy_number,
+            );
+        }
+    }
+    (String::new(), 0, pl.name.clone(), pl.copy_number)
+}
+
+/// Build the `UniqueStepRecord` chain for `Geometry::make_unique_along`'s `cloned` list.
+fn make_unique_steps(g: &Geometry, before_path: &[u32], cloned_len: usize) -> Vec<UniqueStepRecord> {
+    if cloned_len == 0 || before_path.len() < cloned_len {
+        return Vec::new();
+    }
+    let mut mothers = Vec::with_capacity(before_path.len());
+    let mut cur = g.world;
+    for &p in before_path {
+        mothers.push(cur);
+        cur = g.placements[p as usize].volume;
+    }
+    let top = before_path.len() - cloned_len;
+    let mut steps = Vec::with_capacity(cloned_len);
+    for k in 0..cloned_len {
+        let idx = top - 1 + k;
+        let mother_v = mothers[idx];
+        let p = before_path[idx];
+        let mv = &g.volumes[mother_v as usize];
+        let pl = &g.placements[p as usize];
+        steps.push(UniqueStepRecord {
+            mother: mv.name.clone(),
+            physvol_index: (p - mv.placements.start) as usize,
+            node: pl.name.clone(),
+            copy: pl.copy_number,
+        });
+    }
+    steps
+}
+
+/// Write `contents` to `path` atomically via a temp file in the same directory.
+fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("talaia");
+    let pid = std::process::id();
+    let tmp = dir.join(format!(".{fname}.talaia-tmp-{pid}"));
+    std::fs::write(&tmp, contents).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
 }

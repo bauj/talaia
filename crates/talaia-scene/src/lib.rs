@@ -14,3 +14,5 @@ pub use bounds::{contents_box, for_each_instance, for_each_placed, union_box};
 pub use hiding::{CompiledHiding, Hiding};
 pub use rule::Rule;
 pub use store::Store;
+pub use talaia_gdml::write as gdml_write;
+pub use talaia_root::edits as root_edits;

@@ -289,6 +289,32 @@ impl ViewerApp {
             self.open(p, ctx);
         }
     }
+
+    fn save_geometry_as_dialog(&mut self) {
+        let Some(doc) = self.document() else {
+            return;
+        };
+        let def = doc.default_save_path();
+        let (label, exts): (&str, &[&str]) = match doc.reader {
+            talaia_scene::open::Reader::Gdml => ("GDML files", &["gdml"]),
+            talaia_scene::open::Reader::Root => ("Talaia ROOT edit lists", &["json"]),
+        };
+        let mut dialog = rfd::FileDialog::new().add_filter(label, exts);
+        if let Some(dir) = def.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(name) = def.file_name() {
+            dialog = dialog.set_file_name(name.to_string_lossy());
+        }
+        if let Some(p) = dialog.save_file()
+            && let Screen::Ready(doc) = &mut self.screen
+            && let Err(e) = doc.save_geometry(Some(p))
+        {
+            self.say(format!("save geometry failed: {e}"));
+        }
+    }
 }
 
 impl eframe::App for ViewerApp {
@@ -475,6 +501,7 @@ impl ViewerApp {
                     };
                     let mut doc = Document::new(
                         o.path,
+                        o.reader,
                         o.geometry,
                         o.looks,
                         o.notices,
@@ -511,11 +538,14 @@ impl ViewerApp {
     fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut open = false;
         let mut open_path: Option<PathBuf> = None;
+        let mut save_geom = false;
+        let mut save_geom_as = false;
         let mut save_view = false;
         let mut save_view_as = false;
         let mut open_view = false;
         let mut new_theme: Option<egui::ThemePreference> = None;
         let has_doc = matches!(self.screen, Screen::Ready(_));
+        let is_dirty = self.document().is_some_and(Document::is_dirty);
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
@@ -543,6 +573,21 @@ impl ViewerApp {
                         });
                     }
                     if has_doc {
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                is_dirty,
+                                egui::Button::new("Save geometry  Ctrl+Shift+S"),
+                            )
+                            .clicked()
+                        {
+                            save_geom = true;
+                            ui.close();
+                        }
+                        if ui.button("Save geometry as…").clicked() {
+                            save_geom_as = true;
+                            ui.close();
+                        }
                         ui.separator();
                         if ui.button("Save view  Ctrl+S").clicked() {
                             save_view = true;
@@ -613,6 +658,20 @@ impl ViewerApp {
             self.open(p, ctx);
         } else if open || ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.command) {
             self.open_dialog(ctx);
+        } else if has_doc
+            && (save_geom
+                || (is_dirty
+                    && ctx.input(|i| {
+                        i.key_pressed(egui::Key::S) && i.modifiers.command && i.modifiers.shift
+                    })))
+        {
+            if let Screen::Ready(doc) = &mut self.screen
+                && let Err(e) = doc.save_geometry(None)
+            {
+                self.say(format!("save geometry failed: {e}"));
+            }
+        } else if has_doc && save_geom_as {
+            self.save_geometry_as_dialog();
         } else if has_doc
             && (save_view
                 || ctx.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.command && !i.modifiers.shift))
@@ -850,6 +909,46 @@ impl ViewerApp {
                 }
             });
         });
+        // Unsaved geometry edits banner.
+        let mut banner_save_as = false;
+        if doc.is_dirty() {
+            let n = doc.unsaved_edit_count();
+            let mut banner_err: Option<String> = None;
+            let frame = egui::Frame::new()
+                .fill(egui::Color32::from_rgb(78, 54, 16))
+                .inner_margin(egui::Margin::symmetric(10, 4));
+            egui::Panel::top("unsaved_banner")
+                .frame(frame)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let plural = if n == 1 { "" } else { "s" };
+                        let suffix = match doc.reader {
+                            talaia_scene::open::Reader::Gdml => "",
+                            talaia_scene::open::Reader::Root => " (writes .edits.json)",
+                        };
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 214, 128),
+                            format!("● {n} unsaved placement edit{plural}{suffix}"),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Discard").clicked() {
+                                doc.discard_geometry_edits();
+                            }
+                            if ui.button("Save as…").clicked() {
+                                banner_save_as = true;
+                            }
+                            if ui.button("Save").clicked()
+                                && let Err(e) = doc.save_geometry(None)
+                            {
+                                banner_err = Some(format!("save geometry failed: {e}"));
+                            }
+                        });
+                    });
+                });
+            if let Some(err) = banner_err {
+                doc.messages.push(err);
+            }
+        }
         // Status bar.
         let message = self
             .message
@@ -1064,6 +1163,9 @@ impl ViewerApp {
         ruler::window(ctx, doc);
         if doc.busy() {
             ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        if banner_save_as {
+            self.save_geometry_as_dialog();
         }
     }
 

@@ -7,6 +7,7 @@
 //! the engine's [`talaia::Geometry`].
 
 pub mod build;
+pub mod edits;
 pub mod model;
 
 pub use build::{

@@ -13,6 +13,7 @@ pub mod division;
 pub mod eval;
 pub mod model;
 pub mod reader;
+pub mod write;
 pub mod xml;
 
 pub use build::{BuildNotice, build};
