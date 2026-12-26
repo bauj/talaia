@@ -26,6 +26,8 @@ fn render_ray(l: Lane) {
         cap = select(saved.extra >> 8u, NONE, (saved.extra >> 8u) == 0xffu);
         t1 = saved.t_end;
         tracing = true;
+    } else {
+        reset_ghosts();
     }
     let px = job_pixel(r);
     if px.x >= P.width || px.y >= P.height {
@@ -117,6 +119,7 @@ fn render_ray(l: Lane) {
                 hits[b + 5u] = bitcast<u32>(n.y);
                 hits[b + 6u] = bitcast<u32>(n.z);
             }
+            write_ghost(i, t0);
             finish_camera_ray(r);
             return;
         }
@@ -125,6 +128,7 @@ fn render_ray(l: Lane) {
         part += 1u;
     }
     write_hit(i, reach, ST_MISS, 0u, 0u, NONE, 0u, NONE);
+    write_ghost(i, t0);
     finish_camera_ray(r);
 }
 

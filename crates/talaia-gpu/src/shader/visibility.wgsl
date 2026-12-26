@@ -10,7 +10,7 @@
 // the level shown (NONE: every level), whether problems show. The world's own
 // material is never drawn. See `visibility.rs`.
 
-const VIS_ARRAYS: u32 = 7u;
+const VIS_ARRAYS: u32 = 8u;
 
 // Bit 31 of `lv_entry[l]`: the path is inside X at level l.
 const IN_X: u32 = 0x80000000u;
@@ -26,6 +26,14 @@ fn level_shown() -> u32 {
 
 fn problems_shown() -> bool {
     return vis[P.vis_flags + 1u] != 0u;
+}
+
+fn has_ghosts() -> bool {
+    return vis[P.vis_flags + 2u] != 0u;
+}
+
+fn entry_ghost(e: u32) -> bool {
+    return has_ghosts() && vis_bit(7u, e);
 }
 
 // Whether the own material of entry `e`'s volume is drawn, inside X or not.

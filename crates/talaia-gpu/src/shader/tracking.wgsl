@@ -22,19 +22,62 @@ fn own_status(l: u32, plen: u32) -> u32 {
         // The world's own material is never drawn.
         return ST_HIDDEN;
     }
+    let e = entry_at(l);
+    if entry_ghost(e) {
+        // A ghost volume is never solid; rays pass through it.
+        return ST_HIDDEN;
+    }
     let shown = level_shown();
     if shown != NONE && plen == shown + 1u {
         // At the level shown a volume is drawn whatever its material, when the
         // rules show its instance.
-        if entry_shown(entry_at(l), inside_x(l)) {
+        if entry_shown(e, inside_x(l)) {
             return ST_INSIDE;
         }
         return ST_HIDDEN;
     }
-    if entry_drawn(entry_at(l), inside_x(l)) {
+    if entry_drawn(e, inside_x(l)) {
         return ST_INSIDE;
     }
     return ST_HIDDEN;
+}
+
+// Innermost ghost volume on levels 1 .. depth, or NONE.
+fn innermost_ghost(depth: u32) -> u32 {
+    for (var l = depth; l > 1u; l--) {
+        let e = entry_at(l - 1u);
+        if entry_ghost(e) {
+            return entry_volume(e);
+        }
+    }
+    return NONE;
+}
+
+fn reset_ghosts() {
+    g_ghosts = 0u;
+    g_ghost_vol = NONE;
+    g_ghost_t = BIG;
+    g_ghost_n = vec3<f32>(0.0);
+    g_ghost_in = NONE;
+}
+
+// Write the ray's ghost record: count, volume, t (+ t_offset), normal
+// (octahedral, two snorm16).
+fn write_ghost(i: u32, t_offset: f32) {
+    if P.ghost_out == NONE {
+        return;
+    }
+    let n = g_ghost_n / max(abs(g_ghost_n.x) + abs(g_ghost_n.y) + abs(g_ghost_n.z), 1e-20);
+    var e = n.xy;
+    if n.z < 0.0 {
+        let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), e >= vec2<f32>(0.0));
+        e = (1.0 - abs(e.yx)) * s;
+    }
+    let b = P.ghost_out + 4u * i;
+    hits[b] = g_ghosts;
+    hits[b + 1u] = g_ghost_vol;
+    hits[b + 2u] = bitcast<u32>(select(BIG, g_ghost_t + t_offset, g_ghosts > 0u));
+    hits[b + 3u] = pack2x16snorm(e);
 }
 
 // The entry of the problem a located point stopped at (PROBLEM status).
@@ -217,6 +260,7 @@ fn trace_begin(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f32) {
     r_he = NONE;
     r_step = 0u;
     r_resumed = false;
+    g_ghost_in = NONE;
 }
 
 // Trace on until the ray ends (its hit written for ray `i`: true) or has
@@ -239,6 +283,19 @@ fn trace_run(i: u32, work_end: u32) -> bool {
         if r_resumed {
             g_work = work_before;
             r_resumed = false;
+        }
+        // A change of the innermost ghost volume is a ghost boundary.
+        if P.ghost_out != NONE {
+            let g = innermost_ghost(loc.depth);
+            if r_step > 0u && g != g_ghost_in {
+                if g_ghosts == 0u {
+                    g_ghost_vol = select(g_ghost_in, g, g != NONE);
+                    g_ghost_t = r_tc;
+                    g_ghost_n = surface_normal(r_hs, r_hl, r_he, r_tc);
+                }
+                g_ghosts += 1u;
+            }
+            g_ghost_in = g;
         }
         if loc.status != ST_HIDDEN {
             write_hit(i, r_tc, loc.status, loc.depth, r_step, r_hs, r_hl, r_he);

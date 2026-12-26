@@ -179,6 +179,25 @@ impl<'a> Paint<'a> {
         }
     }
 
+    /// Colour of volume `vol` by itself (used for ghost shells and legends).
+    pub fn volume_colour(&self, vol: u32) -> Rgb {
+        let g = self.geometry;
+        let Some(v) = g.volumes.get(vol as usize) else {
+            return PROBLEM;
+        };
+        match (self.by, &v.kind) {
+            (ColourBy::Volume, _) => volume_colour(&v.name),
+            (ColourBy::Material, &talaia::geometry::VolumeKind::Solid { material, .. }) => {
+                material_colour(&g.materials[material as usize].name)
+            }
+            (ColourBy::Realistic, &talaia::geometry::VolumeKind::Solid { material, .. }) => {
+                self.look(material).srgb()
+            }
+            (ColourBy::Depth, _) => ramp(0.5),
+            _ => [180, 180, 180],
+        }
+    }
+
     /// Colour of a label: its volume's (by name, material or depth) when inside one,
     /// [`ON_SURFACE`], [`BACKGROUND`] outside, [`PROBLEM`] for problems (images draw
     /// them as [`problem`]'s stripes instead).

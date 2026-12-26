@@ -13,7 +13,7 @@ struct Cam {
 struct Resolve {
     // Full image width, height; low image width, height.
     size: vec4<u32>,
-    // x: blocks per row of the mask.
+    // x: blocks per row of the mask; y: whether there are ghost records.
     blocks: vec4<u32>,
     // The camera traced.
     cam: Cam,
@@ -26,6 +26,7 @@ struct Resolve {
 @group(0) @binding(4) var<storage, read_write> gbuf: array<u32>;
 
 const G_WORDS: u32 = 8u;
+const GHOST_WORDS: u32 = 4u;
 const ST_MISS: u32 = 3u;
 const ST_STEPS: u32 = 4u;
 
@@ -80,9 +81,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let px = gid.y * w + gid.x;
     let out = G_WORDS * px;
+    let ghosts = R.blocks.y != 0u;
+    let gout = G_WORDS * w * h + GHOST_WORDS * px;
     if mask[(gid.y / 8u) * R.blocks.x + gid.x / 8u] != 0u {
         for (var k = 0u; k < G_WORDS; k++) {
             gbuf[out + k] = full[out + k];
+        }
+        if ghosts {
+            for (var k = 0u; k < GHOST_WORDS; k++) {
+                gbuf[gout + k] = full[gout + k];
+            }
         }
         return;
     }
@@ -124,5 +132,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = bitcast<f32>(low[at]);
     if (low[at + 3u] & 0xffu) != ST_MISS && any(n != vec3<f32>(0.0)) && t >= 0.0 && t < 1e30 {
         gbuf[out] = bitcast<u32>(on_plane(gid.xy, vec2<u32>(lx, ly), t, n));
+    }
+    if ghosts {
+        let gat = G_WORDS * R.size.z * R.size.w + GHOST_WORDS * lp;
+        for (var k = 0u; k < GHOST_WORDS; k++) {
+            gbuf[gout + k] = low[gat + k];
+        }
     }
 }

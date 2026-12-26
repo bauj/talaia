@@ -657,7 +657,7 @@ impl ViewerApp {
             return;
         };
         // Shortcuts (undo/redo, Esc, Hide/Isolate/Show all, Frame, Ruler, Sidebar).
-        let (undo, redo, esc, toggle_sb, key_h, key_shift_h, key_alt_h, key_f, key_m) =
+        let (undo, redo, esc, toggle_sb, key_h, key_shift_h, key_alt_h, key_g, key_f, key_m) =
             ctx.input(|i| {
                 (
                     i.key_pressed(egui::Key::Z) && i.modifiers.command && !i.modifiers.shift,
@@ -677,6 +677,10 @@ impl ViewerApp {
                         && !i.modifiers.command
                         && !i.modifiers.shift
                         && i.modifiers.alt,
+                    i.key_pressed(egui::Key::G)
+                        && !i.modifiers.command
+                        && !i.modifiers.shift
+                        && !i.modifiers.alt,
                     i.key_pressed(egui::Key::F)
                         && !i.modifiers.command
                         && !i.modifiers.shift
@@ -727,6 +731,11 @@ impl ViewerApp {
             }
             if key_alt_h {
                 doc.apply(Edit::ShowAll);
+            }
+            if key_g
+                && let Some(r) = doc.target_rule()
+            {
+                doc.apply(Edit::GhostRule(r));
             }
             if key_f {
                 doc.frame_target();
@@ -804,6 +813,16 @@ impl ViewerApp {
                         .clicked()
                     {
                         doc.apply(Edit::ShowAll);
+                    }
+                }
+                if doc.scene.hiding.has_ghosts() {
+                    ui.separator();
+                    if ui
+                        .button("No ghosts")
+                        .on_hover_text("Remove all ghost shells")
+                        .clicked()
+                    {
+                        doc.apply(Edit::ClearGhosts);
                     }
                 }
             });
@@ -895,6 +914,9 @@ impl ViewerApp {
                     SidebarAction::ClearSelection => doc.clear_selection(),
                     SidebarAction::HideRule(r) => doc.apply(Edit::HideRule(r)),
                     SidebarAction::RemoveHideRule(i) => doc.apply(Edit::RemoveHideRule(i)),
+                    SidebarAction::GhostRule(r) => doc.apply(Edit::GhostRule(r)),
+                    SidebarAction::RemoveGhostRule(i) => doc.apply(Edit::RemoveGhostRule(i)),
+                    SidebarAction::ClearGhosts => doc.apply(Edit::ClearGhosts),
                     SidebarAction::Isolate(r) => doc.apply(Edit::Isolate(r)),
                     SidebarAction::Frame => doc.frame_target(),
                     SidebarAction::ShowAll => doc.apply(Edit::ShowAll),
@@ -936,7 +958,9 @@ impl ViewerApp {
             .default_size(self.settings.inspector_width.unwrap_or(320.0))
             .show(ui, |ui| {
                 ui.add_space(4.0);
-                if let Some(asked) = inspector::ui(ui, &doc.g, doc.picked.as_ref()) {
+                if let Some(asked) =
+                    inspector::ui(ui, &doc.g, doc.picked.as_ref(), &doc.compiled_hiding)
+                {
                     match asked {
                         inspector::Asked::Ancestor(n) => doc.pick_ancestor(n),
                         inspector::Asked::HideVolume(name) => {
@@ -944,6 +968,12 @@ impl ViewerApp {
                         }
                         inspector::Asked::IsolateVolume(name) => {
                             doc.apply(Edit::Isolate(Some(Rule::Volumes(vec![name]))));
+                        }
+                        inspector::Asked::GhostVolume(name) => {
+                            doc.apply(Edit::GhostRule(Rule::Volumes(vec![name])));
+                        }
+                        inspector::Asked::UnghostVolume(name) => {
+                            doc.apply(Edit::UnghostRule(Rule::Volumes(vec![name])));
                         }
                         inspector::Asked::ToggleMaterial(name) => {
                             doc.apply(Edit::ToggleMaterial(name));
@@ -1896,7 +1926,16 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
             ui.close();
         }
         if ui.button(format!("Isolate {short}")).clicked() {
-            doc.apply(Edit::Isolate(Some(Rule::Volumes(vec![vname]))));
+            doc.apply(Edit::Isolate(Some(Rule::Volumes(vec![vname.clone()]))));
+            ui.close();
+        }
+        if doc.compiled_hiding.is_ghost(v) {
+            if ui.button(format!("Unghost {short}")).clicked() {
+                doc.apply(Edit::UnghostRule(Rule::Volumes(vec![vname])));
+                ui.close();
+            }
+        } else if ui.button(format!("Ghost {short}  G")).clicked() {
+            doc.apply(Edit::GhostRule(Rule::Volumes(vec![vname])));
             ui.close();
         }
         if let Some(mname) = mname {
@@ -1968,6 +2007,10 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
     }
     if doc.scene.hiding.hides_more_than_air() && ui.button("Show all  Alt+H").clicked() {
         doc.apply(Edit::ShowAll);
+        ui.close();
+    }
+    if doc.scene.hiding.has_ghosts() && ui.button("No ghosts").clicked() {
+        doc.apply(Edit::ClearGhosts);
         ui.close();
     }
 }

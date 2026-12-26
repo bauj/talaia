@@ -69,6 +69,9 @@ pub enum SidebarAction {
     ClearSelection,
     HideRule(Rule),
     RemoveHideRule(usize),
+    GhostRule(Rule),
+    RemoveGhostRule(usize),
+    ClearGhosts,
     Isolate(Option<Rule>),
     Frame,
     ShowAll,
@@ -150,6 +153,29 @@ fn find_tab(ui: &mut egui::Ui, state: &mut SidebarState, doc: &Document) -> Opti
         ui.separator();
     }
 
+    // Active ghost rules.
+    if !doc.scene.hiding.ghost.is_empty() {
+        ui.horizontal(|ui| {
+            ui.strong(format!("Ghosts ({})", doc.scene.hiding.ghost.len()));
+            if ui.small_button("No ghosts").clicked() {
+                action = Some(SidebarAction::ClearGhosts);
+            }
+        });
+        for (i, r) in doc.scene.hiding.ghost.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Remove ghost rule")
+                    .clicked()
+                {
+                    action = Some(SidebarAction::RemoveGhostRule(i));
+                }
+                ui.label(r.to_string());
+            });
+        }
+        ui.separator();
+    }
+
     // Rule input.
     ui.label("Selection rule");
     let resp = ui.add(
@@ -199,6 +225,13 @@ fn find_tab(ui: &mut egui::Ui, state: &mut SidebarState, doc: &Document) -> Opti
                 action = Some(SidebarAction::Isolate(Some(sel.rule.clone())));
             }
             if ui
+                .button("Ghost")
+                .on_hover_text("Draw selected volumes as semi-transparent ghost shells (G)")
+                .clicked()
+            {
+                action = Some(SidebarAction::GhostRule(sel.rule.clone()));
+            }
+            if ui
                 .button("Frame")
                 .on_hover_text("Frame selection in 3D and slice (F)")
                 .clicked()
@@ -243,6 +276,15 @@ fn find_tab(ui: &mut egui::Ui, state: &mut SidebarState, doc: &Document) -> Opti
                                 action = Some(SidebarAction::HideRule(with_contents(
                                     Rule::Volumes(vec![vol.name.clone()]),
                                 )));
+                            }
+                            if ui
+                                .small_button("Ghost")
+                                .on_hover_text("Draw this volume as a ghost shell")
+                                .clicked()
+                            {
+                                action = Some(SidebarAction::GhostRule(Rule::Volumes(vec![
+                                    vol.name.clone(),
+                                ])));
                             }
                         });
                     });

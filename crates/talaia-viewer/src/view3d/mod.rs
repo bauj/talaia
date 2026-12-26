@@ -366,6 +366,7 @@ impl View3d {
                             full_camera.width as u32,
                             full_camera.height as u32,
                             f.preview,
+                            f.has_ghosts,
                             f.filled.as_deref(),
                             &f.camera,
                         );
@@ -450,9 +451,17 @@ fn compose_with_backdrop(
     let mut rgb = render_rgb(&paint, &shot.hits, cam);
     let (w, h) = (cam.width, cam.height);
     // Flat colours sit on the window's background; realistic ones keep their sky.
+    // Re-composite ghosts over the dark background on miss pixels.
+    let has_ghosts = shot.hits.ghosts.len() == w * h;
     for (k, &id) in shot.hits.ids.iter().enumerate() {
         if id == NO_HIT && look.by != ColourBy::Realistic {
-            rgb[3 * k..3 * k + 3].copy_from_slice(&BACKGROUND);
+            let bg = if has_ghosts && shot.hits.ghosts[k].count > 0 {
+                let dir = cam.direction(k % w, k / w);
+                talaia_render::ghost::over(&paint, &shot.hits.ghosts[k], dir, BACKGROUND)
+            } else {
+                BACKGROUND
+            };
+            rgb[3 * k..3 * k + 3].copy_from_slice(&bg);
         }
     }
     let vol = |k: usize| -> u32 {

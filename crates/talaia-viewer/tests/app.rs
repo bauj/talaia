@@ -707,3 +707,85 @@ fn saved_views_pins_and_view_file_round_trip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ghost_shading_ui_undo_and_view_file() {
+    let _one = serial();
+    let path = test_data("talaia-root/tests/data/rootgeom.talaia.json");
+    let dir = std::env::temp_dir().join(format!("talaia_ghost_app_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_file = dir.join("ghost.view.json");
+
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 650.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(
+                cc,
+                Some(path.clone()),
+                BackendChoice::Cpu,
+                DevOptions {
+                    root_materials: Some(talaia_scene::open::MaterialSource::Material),
+                    ..DevOptions::default()
+                },
+            )
+        });
+    step_until(&mut h, "geometry to open", |a| {
+        a.document().is_some() || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    // Select a non-world volume and press G to ghost it.
+    let vname = {
+        let doc = h.state().document().unwrap();
+        doc.g
+            .volumes
+            .iter()
+            .enumerate()
+            .find(|&(i, _)| i as u32 != doc.g.world)
+            .map(|(_, v)| v.name.clone())
+            .unwrap()
+    };
+    let rule: talaia_scene::Rule = format!("lv \"{vname}\"").parse().unwrap();
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .select_rule(rule)
+        .unwrap();
+    h.step();
+    shortcut(&mut h, egui::Key::G, egui::Modifiers::NONE);
+    step_until(&mut h, "ghosted 3D frame to finish", |a| {
+        a.document().is_some_and(|d| {
+            d.compiled_hiding.has_ghosts()
+                && d.view3d.shot().is_some_and(|s| s.complete && !s.preview)
+        })
+    });
+    {
+        let doc = h.state().document().unwrap();
+        assert_eq!(doc.scene.hiding.ghost.len(), 1);
+        assert!(doc.compiled_hiding.has_ghosts());
+        assert!(
+            !doc.view3d.shot().unwrap().hits.ghosts.is_empty(),
+            "ghost records should be attached to the shot"
+        );
+    }
+
+    // Save to view file and verify `ghost` round-trips.
+    h.state_mut()
+        .save_view_to(Some(state_file.clone()))
+        .expect("save view file");
+    let loaded = talaia_viewer::state::ViewState::load(&state_file).unwrap();
+    assert_eq!(loaded.scene.ghost.len(), 1);
+
+    // Clear ghosts via Edit::ClearGhosts, then undo to restore.
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .apply(Edit::ClearGhosts);
+    h.step();
+    assert!(!h.state().document().unwrap().compiled_hiding.has_ghosts());
+    shortcut(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+    assert!(h.state().document().unwrap().compiled_hiding.has_ghosts());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

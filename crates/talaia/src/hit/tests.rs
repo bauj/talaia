@@ -458,3 +458,55 @@ fn hits_from_far_away_are_those_of_brute_force() {
     }
     assert!(hit > 200, "{hit} hits");
 }
+
+/// Ghost volumes are stepped through while their non-ghost daughters still show; each
+/// ray records its first ghost boundary and total count of ghost boundaries crossed
+/// before the hit (or along the whole ray on a miss).
+#[test]
+fn ghost_volumes_pass_through_and_record_boundaries() {
+    let mut b = Builder::new();
+    let steel = b.add_material("steel");
+    b.set_density(steel, Some(7.9));
+    let air = b.add_material("air");
+    b.set_density(air, Some(0.0012));
+    let inner_s = cube(&mut b, "inner", 4.0);
+    let inner_v = vol(&mut b, "inner", inner_s, steel, vec![]);
+    let outer_s = cube(&mut b, "outer", 20.0);
+    let outer_v = vol(&mut b, "outer", outer_s, steel, vec![at(inner_v, [0.0; 3])]);
+    let w_s = cube(&mut b, "w", 100.0);
+    let world = vol(&mut b, "w", w_s, air, vec![at(outer_v, [0.0; 3])]);
+    let g = b.build(world).unwrap();
+
+    let mut vis = Visibility::solid(&g);
+    vis.ghosts = vec![false; g.volumes.len()];
+    vis.ghosts[outer_v as usize] = true;
+
+    // Ray through the centre hits the solid inner cube after crossing outer's entry face.
+    let centre = Line::new([-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.0, 120.0);
+    // Ray missing inner crosses both outer faces (count = 2) and misses everything solid.
+    let rim = Line::new([-50.0, 12.0, 0.0], [1.0, 0.0, 0.0], 0.0, 120.0);
+    // Ray missing outer altogether has count = 0.
+    let miss = Line::new([-50.0, 30.0, 0.0], [1.0, 0.0, 0.0], 0.0, 120.0);
+
+    let h = g.first_hits(&[centre, rim, miss], &vis).unwrap();
+    assert_eq!(h.ghosts.len(), 3);
+
+    // Centre: hits inner at t = 46 (x = -4), ghost entry at t = 30 (x = -20), count = 1.
+    assert_eq!(h.label(0).unwrap().volume(&g), Some(inner_v));
+    assert!((h.t[0] - 46.0).abs() < 1e-9);
+    assert_eq!(h.ghosts[0].count, 1);
+    assert_eq!(h.ghosts[0].volume, outer_v);
+    assert!((h.ghosts[0].t - 30.0).abs() < 1e-9);
+    assert!((h.ghosts[0].normal[0] + 1.0).abs() < 1e-9);
+
+    // Rim: misses solid, crosses outer entry (t = 30) and exit (t = 70), count = 2.
+    assert!(h.label(1).is_none());
+    assert_eq!(h.ghosts[1].count, 2);
+    assert_eq!(h.ghosts[1].volume, outer_v);
+    assert!((h.ghosts[1].t - 30.0).abs() < 1e-9);
+
+    // Miss: no hit, no ghost boundaries.
+    assert!(h.label(2).is_none());
+    assert_eq!(h.ghosts[2].count, 0);
+    assert_eq!(h.ghosts[2].volume, NO_VOLUME);
+}

@@ -56,7 +56,7 @@ pub const TAIL_WORK: u32 = 64 * SLICE_WORK;
 pub const CAPACITY: u32 = 1 << 17;
 
 /// Words of a paused ray's state, as in the shader.
-pub const STATE_WORDS: usize = 10;
+pub const STATE_WORDS: usize = 17;
 
 /// What went wrong on the GPU side.
 #[derive(Clone, Debug, PartialEq, Eq)]

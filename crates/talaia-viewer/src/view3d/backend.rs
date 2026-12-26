@@ -39,9 +39,10 @@ pub struct Finished {
     /// `true` when every pixel of this batch has landed.
     pub complete: bool,
     pub hits: Hits,
-    /// Packed `G_WORDS`-per-pixel G-buffer words ready for GPU upload (built off the UI
-    /// thread).
+    /// Packed G-buffer words ready for GPU upload (built off the UI thread).
     pub packed: Vec<u32>,
+    /// Whether `packed` and `hits` include ghost records.
+    pub has_ghosts: bool,
     /// Present only when `!complete`: which pixels of `hits` have landed so far.
     pub filled: Option<Vec<bool>>,
     /// Seconds the trace took so far.
@@ -121,16 +122,20 @@ impl Worker {
                     };
                     let t = Instant::now();
                     let landed = match trace(&batch) {
-                        Ok((hits, packed)) => Landed::Done(Box::new(Finished {
-                            generation: batch.generation,
-                            camera: batch.camera,
-                            preview: batch.preview,
-                            complete: true,
-                            hits,
-                            packed,
-                            filled: None,
-                            seconds: t.elapsed().as_secs_f64(),
-                        })),
+                        Ok((hits, packed)) => {
+                            let has_ghosts = !hits.ghosts.is_empty();
+                            Landed::Done(Box::new(Finished {
+                                generation: batch.generation,
+                                camera: batch.camera,
+                                preview: batch.preview,
+                                complete: true,
+                                hits,
+                                packed,
+                                has_ghosts,
+                                filled: None,
+                                seconds: t.elapsed().as_secs_f64(),
+                            }))
+                        }
                         Err(e) => Landed::Failed(e),
                     };
                     let failed = matches!(landed, Landed::Failed(_));
@@ -426,12 +431,13 @@ fn run_gpu_batch(
             }
             slices = (2 * slices).min(32);
         }
-        let raw = match job.read_hits(gpu) {
+        let (raw, ghosts) = match job.read_hits_and_ghosts(gpu) {
             Ok(h) => h,
             Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
         };
-        let packed = pack_gpu_hits(gg, &raw);
-        let hits = gg.to_hits(&raw);
+        let has_ghosts = !ghosts.is_empty();
+        let packed = pack_gpu_hits(gg, &raw, &ghosts);
+        let hits = gg.to_hits_with_ghosts(&raw, ghosts);
         return send_landed(
             tx,
             repaint,
@@ -442,6 +448,7 @@ fn run_gpu_batch(
                 complete: true,
                 hits,
                 packed,
+                has_ghosts,
                 filled: None,
                 seconds: t.elapsed().as_secs_f64(),
             })),
@@ -460,7 +467,13 @@ fn run_gpu_batch(
         steps: 0,
         normal: [0.0; 3],
     };
+    let has_ghosts = job.has_ghosts();
     let mut raw = vec![miss; w * h];
+    let mut raw_ghosts = if has_ghosts {
+        vec![talaia::Ghost::default(); w * h]
+    } else {
+        Vec::new()
+    };
     let mut filled = vec![false; w * h];
     let blocks = job.blocks().to_vec();
     let mut landed_block = vec![false; blocks.len()];
@@ -480,11 +493,11 @@ fn run_gpu_batch(
             .filter(|&k| !landed_block[k] && prog.blocks_left.get(k).copied().unwrap_or(0) == 0)
             .collect();
         if !newly.is_empty() || prog.done {
-            let read = match job.read_blocks(gpu, &newly) {
+            let read = match job.read_blocks_and_ghosts(gpu, &newly) {
                 Ok(r) => r,
                 Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
             };
-            for (idx, b_hits) in read {
+            for (idx, b_hits, b_ghosts) in read {
                 landed_block[idx] = true;
                 let [bx, by] = blocks[idx];
                 let x0 = (bx * 8) as usize;
@@ -495,12 +508,15 @@ fn run_gpu_batch(
                     for dx in 0..bw {
                         let dst = (y0 + dy) * w + (x0 + dx);
                         raw[dst] = b_hits[dy * bw + dx];
+                        if has_ghosts {
+                            raw_ghosts[dst] = b_ghosts[dy * bw + dx];
+                        }
                         filled[dst] = true;
                     }
                 }
             }
-            let packed = pack_gpu_hits(gg, &raw);
-            let hits = gg.to_hits(&raw);
+            let packed = pack_gpu_hits(gg, &raw, &raw_ghosts);
+            let hits = gg.to_hits_with_ghosts(&raw, raw_ghosts.clone());
             let done = prog.done;
             let stop = send_landed(
                 tx,
@@ -512,6 +528,7 @@ fn run_gpu_batch(
                     complete: done,
                     hits,
                     packed,
+                    has_ghosts,
                     filled: (!done).then(|| filled.clone()),
                     seconds: t.elapsed().as_secs_f64(),
                 })),

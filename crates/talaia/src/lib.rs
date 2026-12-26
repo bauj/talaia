@@ -38,7 +38,7 @@ pub mod view;
 
 pub use bbox::Aabb;
 pub use geometry::{Builder, Face, Geometry};
-pub use hit::{Hits, Visibility};
+pub use hit::{Ghost, Hits, Visibility};
 pub use locate::{GridMode, Locations};
 pub use placed::PlacedBox;
 pub use reference::{Depth, Label, Status};

@@ -22,7 +22,7 @@ const C_BLOCKS: u32 = 12u;
 const FRESH: u32 = 0x80000000u;
 
 // Words of a paused ray's state.
-const STATE_WORDS: u32 = 10u;
+const STATE_WORDS: u32 = 17u;
 
 // Where things are in `ctl` after the blocks: two lists of workgroups (the
 // one the slice runs, the one it fills for the next), then each
@@ -59,6 +59,13 @@ fn trace_save(r: u32, extra: u32, t_end: f32) {
     states[b + 6u] = r_he;
     states[b + 7u] = r_step;
     states[b + 8u] = g_work;
+    states[b + 9u] = g_ghosts;
+    states[b + 10u] = g_ghost_vol;
+    states[b + 11u] = bitcast<u32>(g_ghost_t);
+    states[b + 12u] = bitcast<u32>(g_ghost_n.x);
+    states[b + 13u] = bitcast<u32>(g_ghost_n.y);
+    states[b + 14u] = bitcast<u32>(g_ghost_n.z);
+    states[b + 15u] = g_ghost_in;
 }
 
 // The lane's paused ray: its trace state back (located again from level 0
@@ -80,6 +87,15 @@ fn trace_load() -> Saved {
     r_he = states[b + 6u];
     r_step = states[b + 7u];
     g_work = states[b + 8u];
+    g_ghosts = states[b + 9u];
+    g_ghost_vol = states[b + 10u];
+    g_ghost_t = bitcast<f32>(states[b + 11u]);
+    g_ghost_n = vec3<f32>(
+        bitcast<f32>(states[b + 12u]),
+        bitcast<f32>(states[b + 13u]),
+        bitcast<f32>(states[b + 14u]),
+    );
+    g_ghost_in = states[b + 15u];
     r_start = 0u;
     r_resumed = true;
     return Saved(states[b], states[b + 4u] >> 8u, g_tmax);
@@ -203,6 +219,7 @@ fn trace_listed(l: Lane) {
     let o = vec3<f32>(rays[b], rays[b + 1u], rays[b + 2u]);
     let d = vec3<f32>(rays[b + 4u], rays[b + 5u], rays[b + 6u]);
     if l.fresh {
+        reset_ghosts();
         trace_begin(o, d, rays[b + 3u], rays[b + 7u]);
     } else {
         g_o = o;
@@ -212,6 +229,7 @@ fn trace_listed(l: Lane) {
         trace_save(r, 0u, g_tmax);
         return;
     }
+    write_ghost(r, 0.0);
     atomicAdd(&ctl[C_DONE], 1u);
 }
 

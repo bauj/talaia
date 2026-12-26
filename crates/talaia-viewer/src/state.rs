@@ -157,6 +157,8 @@ pub struct SceneData {
     pub hidden_materials: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hide: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ghost: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub isolate: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -176,6 +178,7 @@ impl Default for SceneData {
             hide_air: true,
             hidden_materials: Vec::new(),
             hide: Vec::new(),
+            ghost: Vec::new(),
             isolate: None,
             level: None,
             cuts: Vec::new(),
@@ -192,6 +195,7 @@ impl SceneData {
             hide_air: s.hiding.hide_air,
             hidden_materials: s.hiding.hidden_materials.clone(),
             hide: s.hiding.hide.iter().map(|r| r.to_string()).collect(),
+            ghost: s.hiding.ghost.iter().map(|r| r.to_string()).collect(),
             isolate: s.hiding.isolate.as_ref().map(|r| r.to_string()),
             level: s.hiding.level,
             cuts: s.cuts.clone(),
@@ -216,6 +220,16 @@ impl SceneData {
                     Err(e) => warnings.push(format!("view file: skipped hide rule `{text}` ({e})")),
                 },
                 Err(e) => warnings.push(format!("view file: skipped hide rule `{text}` ({e})")),
+            }
+        }
+        let mut ghost = Vec::new();
+        for text in &self.ghost {
+            match text.parse::<Rule>() {
+                Ok(r) => match r.compile(g) {
+                    Ok(_) => ghost.push(r),
+                    Err(e) => warnings.push(format!("view file: skipped ghost rule `{text}` ({e})")),
+                },
+                Err(e) => warnings.push(format!("view file: skipped ghost rule `{text}` ({e})")),
             }
         }
         let mut isolate = None;
@@ -248,6 +262,7 @@ impl SceneData {
                 hide,
                 isolate,
                 level,
+                ghost,
             },
             cuts: self.cuts.clone(),
             cuts_off,
@@ -460,6 +475,7 @@ mod tests {
                 hide_air: false,
                 hidden_materials: vec!["G4_Al".into()],
                 hide: vec!["in lv Box".into()],
+                ghost: vec!["lv Shell".into()],
                 isolate: Some("lv Core".into()),
                 level: Some(2),
                 cuts: vec![

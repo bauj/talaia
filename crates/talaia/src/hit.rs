@@ -34,6 +34,45 @@ pub const WINDOW_OVERLAP: f64 = 1.0;
 /// Label id of a ray that hits nothing.
 pub const NO_HIT: u32 = u32::MAX;
 
+/// Volume index of a [`Ghost`] when the ray crossed no ghost boundary.
+pub const NO_VOLUME: u32 = u32::MAX;
+
+/// The ghost boundaries a ray crossed before its hit (or all of them, when it hits
+/// nothing): how many, and the first one. After llevant's `Ghost`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ghost {
+    /// Boundaries crossed; crossings within the tolerance of each other count once.
+    pub count: u32,
+    /// The ghost volume (index into [`Geometry::volumes`]) the ray enters or leaves at
+    /// the first boundary, or [`NO_VOLUME`].
+    pub volume: u32,
+    /// Where along the ray the first boundary is (`INFINITY` without one).
+    pub t: f64,
+    /// Unit normal there in the world frame, facing the ray.
+    pub normal: Vec3,
+}
+
+impl Default for Ghost {
+    fn default() -> Ghost {
+        Ghost {
+            count: 0,
+            volume: NO_VOLUME,
+            t: f64::INFINITY,
+            normal: [0.0; 3],
+        }
+    }
+}
+
+impl Ghost {
+    /// This ray's ghosts followed by those of a later part of it (across cutaway parts).
+    pub fn then(self, later: Ghost) -> Ghost {
+        Ghost {
+            count: self.count + later.count,
+            ..if self.count > 0 { self } else { later }
+        }
+    }
+}
+
 /// Which instances a view draws, by path (placements from the world down; empty for the
 /// world itself). Called for every segment a ray meets before its hit.
 pub type InstanceFilter<'a> = dyn Fn(&[u32]) -> bool + Sync + 'a;
@@ -63,6 +102,9 @@ pub struct Visibility<'a> {
     /// Instances whose problems show; `None` for all.
     pub problems_of: Option<&'a InstanceFilter<'a>>,
     pub level: Option<u32>,
+    /// By volume index ([`Geometry::volumes`]), or empty for no ghosts: volumes drawn as
+    /// semi-transparent shells over what lies behind them (rays pass through them).
+    pub ghosts: Vec<bool>,
 }
 
 impl std::fmt::Debug for Visibility<'_> {
@@ -73,6 +115,7 @@ impl std::fmt::Debug for Visibility<'_> {
             .field("problems", &self.problems)
             .field("problems_of", &self.problems_of.map(|_| "filter"))
             .field("level", &self.level)
+            .field("ghosts", &self.ghosts)
             .finish()
     }
 }
@@ -128,6 +171,7 @@ impl<'a> Visibility<'a> {
             problems: true,
             problems_of: None,
             level: None,
+            ghosts: Vec::new(),
         }
     }
 
@@ -157,6 +201,34 @@ impl<'a> Visibility<'a> {
         self.problems_of.is_none_or(|f| f(path))
     }
 
+    /// Whether volume `v` (index into [`Geometry::volumes`]) is a ghost.
+    #[inline]
+    pub fn is_ghost(&self, v: u32) -> bool {
+        self.ghosts.get(v as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether any volume is a ghost.
+    pub fn has_ghosts(&self) -> bool {
+        self.ghosts.iter().any(|&g| g)
+    }
+
+    /// Innermost ghost volume on the encoded label `key`'s placement path, or [`NO_VOLUME`].
+    fn innermost_ghost(&self, g: &Geometry, key: &[u32]) -> u32 {
+        let status = STATUSES[key[0] as usize];
+        if status == Status::Outside {
+            return NO_VOLUME;
+        }
+        let n = key[1] as usize;
+        let path = &key[2..2 + n];
+        for &p in path.iter().rev() {
+            let v = g.placements[p as usize].volume;
+            if self.is_ghost(v) {
+                return v;
+            }
+        }
+        NO_VOLUME
+    }
+
     /// Whether the segment of encoded label `key` is visible.
     fn shows(&self, g: &Geometry, key: &[u32], scratch: &mut Vec<u32>) -> bool {
         let status = STATUSES[key[0] as usize];
@@ -168,6 +240,9 @@ impl<'a> Visibility<'a> {
                 let v = path
                     .last()
                     .map_or(g.world, |&p| g.placements[p as usize].volume);
+                if self.is_ghost(v) {
+                    return false;
+                }
                 let at_level = self.level.is_some_and(|l| n == l as usize + 1);
                 (at_level || self.drawn[v as usize]) && self.draws(path)
             }
@@ -209,6 +284,13 @@ impl<'a> Visibility<'a> {
                 g.volumes.len()
             ));
         }
+        if !self.ghosts.is_empty() && self.ghosts.len() != g.volumes.len() {
+            return Err(format!(
+                "visibility has {} ghost flags for a geometry of {} volumes",
+                self.ghosts.len(),
+                g.volumes.len()
+            ));
+        }
         Ok(())
     }
 }
@@ -225,6 +307,9 @@ pub struct Hits {
     pub surface: Vec<u32>,
     pub normal: Vec<Vec3>,
     pub labels: Vec<Label>,
+    /// Per ray, the ghost boundaries crossed before the hit; empty when the visibility
+    /// has no ghosts.
+    pub ghosts: Vec<Ghost>,
 }
 
 impl Hits {
@@ -235,6 +320,7 @@ impl Hits {
             surface: vec![NO_SURFACE; n],
             normal: vec![[0.0; 3]; n],
             labels: Vec::new(),
+            ghosts: Vec::new(),
         }
     }
 
@@ -267,9 +353,10 @@ impl Geometry {
         vis.check(self)?;
         check_lines(rays)?;
         let depth = vis.depth();
+        let has_ghosts = vis.has_ghosts();
         let stop_at = |key: &[u32], scratch: &mut Vec<u32>| vis.shows(self, key, scratch);
         let stop: &StopAt<'_> = &stop_at;
-        let parts: Vec<Vec<Option<Found>>> = rays
+        let parts: Vec<Vec<(Option<Found>, Ghost)>> = rays
             .par_chunks(chunk_len(rays.len()))
             .map_init(
                 || {
@@ -280,14 +367,20 @@ impl Geometry {
                 |(tr, segs, scratch), chunk| {
                     chunk
                         .iter()
-                        .map(|r| self.first_hit(tr, segs, scratch, r, vis))
+                        .map(|r| self.first_hit(tr, segs, scratch, r, vis, has_ghosts))
                         .collect()
                 },
             )
             .collect();
         let mut out = Hits::with_len(rays.len());
+        if has_ghosts {
+            out.ghosts = vec![Ghost::default(); rays.len()];
+        }
         let mut ids: HashMap<Vec<u32>, u32> = HashMap::new();
-        for (i, f) in parts.into_iter().flatten().enumerate() {
+        for (i, (f, g)) in parts.into_iter().flatten().enumerate() {
+            if has_ghosts {
+                out.ghosts[i] = g;
+            }
             let Some(f) = f else { continue };
             let next = ids.len() as u32;
             let id = *ids.entry(f.key).or_insert(next);
@@ -310,11 +403,17 @@ impl Geometry {
         scratch: &mut Vec<u32>,
         r: &Line,
         vis: &Visibility<'_>,
-    ) -> Option<Found> {
-        let (t_min, t_max) = self.world_span(r)?;
+        has_ghosts: bool,
+    ) -> (Option<Found>, Ghost) {
+        let Some((t_min, t_max)) = self.world_span(r) else {
+            return (None, Ghost::default());
+        };
         let mut start = t_min;
         let mut done = t_min;
         let mut w = FIRST_WINDOW;
+        let mut ghost = Ghost::default();
+        let mut ghost_in: Option<u32> = None;
+        let mut last_ghost_t = f64::NEG_INFINITY;
         loop {
             let end = (done + w).min(t_max);
             let line = Line {
@@ -328,6 +427,37 @@ impl Geometry {
             let mut prev: Option<(usize, usize)> = None;
             for s in segs.iter() {
                 let key = &tr.keys()[s.key.0..s.key.1];
+                if has_ghosts {
+                    let status = STATUSES[key[0] as usize];
+                    if status != Status::OnSurface && (done == t_min || s.t1 > done) {
+                        let cur_g = vis.innermost_ghost(self, key);
+                        match ghost_in {
+                            None => ghost_in = Some(cur_g),
+                            Some(prev_g) if prev_g != cur_g => {
+                                if s.t0 > last_ghost_t + self.tolerance
+                                    && (done == t_min || s.t0 > done - self.tolerance)
+                                {
+                                    if ghost.count == 0 {
+                                        let vol = if cur_g != NO_VOLUME { cur_g } else { prev_g };
+                                        let prev_key = prev.map(|k| &tr.keys()[k.0..k.1]);
+                                        let normal = if s.s0 == NO_SURFACE {
+                                            [0.0; 3]
+                                        } else {
+                                            self.hit_normal(r, s.t0, s.s0, key, prev_key)
+                                        };
+                                        ghost.volume = vol;
+                                        ghost.t = s.t0;
+                                        ghost.normal = normal;
+                                    }
+                                    ghost.count += 1;
+                                    last_ghost_t = s.t0;
+                                }
+                                ghost_in = Some(cur_g);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if vis.shows(self, key, scratch) {
                     let prev_key = prev.map(|k| &tr.keys()[k.0..k.1]);
                     let normal = if s.s0 == NO_SURFACE {
@@ -335,17 +465,20 @@ impl Geometry {
                     } else {
                         self.hit_normal(r, s.t0, s.s0, key, prev_key)
                     };
-                    return Some(Found {
-                        t: s.t0,
-                        key: key.to_vec(),
-                        surface: s.s0,
-                        normal,
-                    });
+                    return (
+                        Some(Found {
+                            t: s.t0,
+                            key: key.to_vec(),
+                            surface: s.s0,
+                            normal,
+                        }),
+                        ghost,
+                    );
                 }
                 prev = Some(s.key);
             }
             if end >= t_max {
-                return None;
+                return (None, ghost);
             }
             done = end;
             start = (end - WINDOW_OVERLAP).max(t_min);
@@ -481,7 +614,11 @@ impl Geometry {
         let segments: Vec<Vec<(Line, Option<Vec3>)>> =
             pixels.iter().map(|&(i, j)| camera.segments(i, j)).collect();
         let n = pixels.len();
+        let has_ghosts = vis.has_ghosts();
         let mut out = Hits::with_len(n);
+        if has_ghosts {
+            out.ghosts = vec![Ghost::default(); n];
+        }
         let mut open: Vec<usize> = (0..n).filter(|&p| !segments[p].is_empty()).collect();
         let mut k = 0;
         let mut label_ids: HashMap<Label, u32> = HashMap::new();
@@ -490,6 +627,9 @@ impl Geometry {
             let h = self.first_hits(&rays, vis)?;
             let mut next = Vec::new();
             for (q, &p) in open.iter().enumerate() {
+                if has_ghosts {
+                    out.ghosts[p] = out.ghosts[p].then(h.ghosts[q]);
+                }
                 let Some(label) = h.label(q) else {
                     if k + 1 < segments[p].len() {
                         next.push(p);

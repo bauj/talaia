@@ -433,3 +433,94 @@ fn many_choice_takes_the_deeper_subtree() {
         assert!((h.t - 70.0).abs() < 1e-2, "ray {k}: t {}", h.t);
     }
 }
+
+/// Ghost volumes are stepped through on the GPU and record the same first ghost
+/// boundary and boundary count as the CPU, both for `trace_rays_ghosts` and `render`.
+#[test]
+fn ghost_volumes_match_cpu() {
+    use talaia::geometry::{Builder, Placement, Volume, VolumeKind};
+    use talaia::solid::Solid;
+    use talaia::{Aabb, Affine, Camera};
+    let Some(gpu) = gpu() else { return };
+    let mut b = Builder::new();
+    b.add_material("m");
+    let cube = |b: &mut Builder, name: &str, h: f64| {
+        b.add_solid(
+            name,
+            &Solid::Box {
+                dx: h,
+                dy: h,
+                dz: h,
+            },
+        )
+    };
+    let (s_world, s_outer, s_inner) = (
+        cube(&mut b, "world", 100.0),
+        cube(&mut b, "outer", 30.0),
+        cube(&mut b, "inner", 12.0),
+    );
+    let vol = |b: &mut Builder, name: &str, solid: u32, pl: Vec<Placement>| {
+        let placements = b.add_placements(pl);
+        b.add_volume(Volume {
+            name: name.into(),
+            kind: VolumeKind::Solid { solid, material: 0 },
+            placements,
+        })
+    };
+    let placed = |volume: u32| Placement {
+        name: format!("p{volume}"),
+        copy_number: 0,
+        volume,
+        transform: Affine::IDENTITY,
+        many: false,
+    };
+    let inner = vol(&mut b, "inner", s_inner, vec![]);
+    let outer = vol(&mut b, "outer", s_outer, vec![placed(inner)]);
+    let world = vol(&mut b, "world", s_world, vec![placed(outer)]);
+    let g = b.build(world).unwrap();
+
+    let mut vis = Visibility::all(&g);
+    vis.ghosts = vec![false; g.volumes.len()];
+    vis.ghosts[outer as usize] = true;
+
+    let region = Aabb {
+        lo: [-35.0; 3],
+        hi: [35.0; 3],
+    };
+    let cam = Camera::fit(&region, [-0.6, -0.7, 0.4], 64, 64);
+    let cpu = g.render(&cam, &vis).expect("CPU render");
+    let e = g.export();
+    let gg = GpuGeometry::new(gpu, &e).expect("upload");
+    gg.set_visibility(gpu, &e, &GpuVisibility::new(&g, &e, &vis).expect("vis"))
+        .expect("set visibility");
+    assert!(gg.has_ghosts());
+    let frame = gg.render(gpu, &cam).expect("GPU render");
+    assert_eq!(frame.ghosts.len(), cpu.ghosts.len());
+
+    let (mut ghosted, mut wrong, mut hit_inner, mut pass_through) = (0, 0, 0, 0);
+    for (k, (cg, gg_g)) in cpu.ghosts.iter().zip(&frame.ghosts).enumerate() {
+        if cg.count > 0 {
+            ghosted += 1;
+            if cpu.label(k).and_then(|l| l.volume(&g)) == Some(inner) {
+                hit_inner += 1;
+            } else {
+                pass_through += 1;
+            }
+        }
+        let same_count = cg.count == gg_g.count;
+        let same_vol = cg.volume == gg_g.volume;
+        let same_t = cg.count == 0 || (cg.t - gg_g.t).abs() < 0.05;
+        let dot_n = cg.normal[0] * gg_g.normal[0]
+            + cg.normal[1] * gg_g.normal[1]
+            + cg.normal[2] * gg_g.normal[2];
+        let same_n = cg.count == 0 || dot_n > 0.98;
+        if !(same_count && same_vol && same_t && same_n) {
+            wrong += 1;
+        }
+    }
+    eprintln!(
+        "ghosts: {ghosted} ghosted ({hit_inner} over inner, {pass_through} pass-through), {wrong} off"
+    );
+    assert!(hit_inner > 100 && pass_through > 100);
+    assert!(wrong <= 20, "too many ghost mismatches: {wrong}");
+}

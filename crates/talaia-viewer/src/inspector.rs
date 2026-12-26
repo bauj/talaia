@@ -5,6 +5,7 @@
 use talaia::geometry::VolumeKind;
 use talaia::view::short_name;
 use talaia::{Geometry, Status};
+use talaia_scene::CompiledHiding;
 
 use crate::pick::{Picked, instance_box, placements_of};
 
@@ -16,6 +17,10 @@ pub enum Asked {
     HideVolume(String),
     /// Isolate this volume and everything inside it.
     IsolateVolume(String),
+    /// Make this volume a semi-transparent ghost shell.
+    GhostVolume(String),
+    /// Stop drawing this volume as a ghost shell.
+    UnghostVolume(String),
     /// Toggle hiding this material.
     ToggleMaterial(String),
     /// Isolate strictly volumes of this material.
@@ -44,7 +49,12 @@ fn point(p: [f64; 3]) -> String {
 }
 
 /// Draw the page of `picked` (or a hint without one).
-pub fn ui(ui: &mut egui::Ui, g: &Geometry, picked: Option<&Picked>) -> Option<Asked> {
+pub fn ui(
+    ui: &mut egui::Ui,
+    g: &Geometry,
+    picked: Option<&Picked>,
+    hiding: &CompiledHiding,
+) -> Option<Asked> {
     let Some(pk) = picked else {
         ui.weak("Click a volume in either view to inspect it.");
         return None;
@@ -79,6 +89,21 @@ pub fn ui(ui: &mut egui::Ui, g: &Geometry, picked: Option<&Picked>) -> Option<As
                     .clicked()
                 {
                     asked = Some(Asked::IsolateVolume(vname.clone()));
+                }
+                if hiding.is_ghost(v) {
+                    if ui
+                        .small_button("Unghost")
+                        .on_hover_text("Stop drawing this volume as a ghost shell")
+                        .clicked()
+                    {
+                        asked = Some(Asked::UnghostVolume(vname.clone()));
+                    }
+                } else if ui
+                    .small_button("Ghost")
+                    .on_hover_text("Draw this volume as a semi-transparent ghost shell (G)")
+                    .clicked()
+                {
+                    asked = Some(Asked::GhostVolume(vname.clone()));
                 }
                 if ui
                     .small_button("Frame")

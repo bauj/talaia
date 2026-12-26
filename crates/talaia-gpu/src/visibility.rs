@@ -14,7 +14,7 @@ use wgpu::util::DeviceExt;
 use crate::{Error, Gpu, GpuGeometry, NONE, Result};
 
 /// Bit arrays per entry, as `VIS_ARRAYS` in the shader.
-const ARRAYS: usize = 7;
+const ARRAYS: usize = 8;
 const DRAWN_OUT: usize = 0;
 const DRAWN_IN: usize = 1;
 const ENTERS_X: usize = 2;
@@ -22,6 +22,7 @@ const WORTH_OUT: usize = 3;
 const WORTH_IN: usize = 4;
 const SHOWN_OUT: usize = 5;
 const SHOWN_IN: usize = 6;
+const GHOST: usize = 7;
 
 /// Where the parts of the visibility buffer start.
 pub(crate) struct VisLayout {
@@ -41,11 +42,12 @@ impl VisLayout {
         ARRAYS * self.words
     }
 
-    /// Every entry drawn and worth entering, every level, problems shown.
+    /// Every entry drawn and worth entering, every level, problems shown, no ghosts.
     pub fn everything(&self) -> Vec<u32> {
         let mut v = vec![u32::MAX; self.flags()];
         v[ENTERS_X * self.words..(ENTERS_X + 1) * self.words].fill(0);
-        v.extend([NONE, 1]);
+        v[GHOST * self.words..(GHOST + 1) * self.words].fill(0);
+        v.extend([NONE, 1, 0]);
         v
     }
 }
@@ -53,6 +55,7 @@ impl VisLayout {
 /// A visibility uploaded (one buffer per [`GpuGeometry::set_visibility`]).
 pub(crate) struct Vis {
     pub buffer: wgpu::Buffer,
+    pub ghosts: bool,
 }
 
 /// Why a visibility cannot be drawn on the GPU.
@@ -97,6 +100,8 @@ pub struct GpuVisibility {
     enters_x: Vec<bool>,
     shown_out: Vec<bool>,
     shown_in: Vec<bool>,
+    ghost: Vec<bool>,
+    pub has_ghosts: bool,
     pub level: Option<u32>,
     pub problems: bool,
 }
@@ -121,11 +126,24 @@ impl GpuVisibility {
                 g.volumes.len()
             )));
         }
+        if !vis.ghosts.is_empty() && vis.ghosts.len() != g.volumes.len() {
+            return Err(Unsupported(format!(
+                "visibility has {} ghost flags for a geometry of {} volumes",
+                vis.ghosts.len(),
+                g.volumes.len()
+            )));
+        }
         let drawn: Vec<bool> = e
             .entries
             .iter()
             .map(|en| vis.drawn[en.volume as usize])
             .collect();
+        let ghost: Vec<bool> = e
+            .entries
+            .iter()
+            .map(|en| vis.is_ghost(en.volume))
+            .collect();
+        let has_ghosts = ghost.iter().any(|&b| b);
         let n = e.entries.len();
         Ok(GpuVisibility {
             drawn_in: drawn.clone(),
@@ -133,6 +151,8 @@ impl GpuVisibility {
             enters_x: vec![false; n],
             shown_out: vec![true; n],
             shown_in: vec![true; n],
+            ghost,
+            has_ghosts,
             level: vis.level,
             problems: vis.problems,
         })
@@ -160,6 +180,7 @@ impl GpuVisibility {
             problems: vis.problems,
             problems_of: None,
             level: vis.level,
+            ghosts: vis.ghosts.clone(),
         };
         let mut out = GpuVisibility::new(g, e, &plain)?;
         let t = transitions(g, e, rules)?;
@@ -203,9 +224,10 @@ impl GpuVisibility {
                 v.drawn_out[k]
             };
             // An unsupported solid shows as a problem wherever it is met, as on the CPU,
-            // so a subtree holding one is worth entering when problems show.
+            // so a subtree holding one is worth entering when problems show. A ghost
+            // entry must also be entered so its boundaries are recorded.
             let unsupported = v.problems && e.solids[e.entries[k].solid as usize].unsupported;
-            if drawn || unsupported || v.level.is_some() || depth > 64 {
+            if drawn || v.ghost[k] || unsupported || v.level.is_some() || depth > 64 {
                 memo[k][s] = 3;
                 return true;
             }
@@ -241,6 +263,7 @@ impl GpuVisibility {
             (WORTH_IN, &worth_in),
             (SHOWN_OUT, &self.shown_out),
             (SHOWN_IN, &self.shown_in),
+            (GHOST, &self.ghost),
         ] {
             for (k, &b) in bits.iter().enumerate() {
                 if b {
@@ -248,7 +271,11 @@ impl GpuVisibility {
                 }
             }
         }
-        w.extend([self.level.unwrap_or(NONE), self.problems as u32]);
+        w.extend([
+            self.level.unwrap_or(NONE),
+            self.problems as u32,
+            self.has_ghosts as u32,
+        ]);
         w
     }
 }
@@ -366,8 +393,16 @@ impl GpuGeometry {
                 contents: bytemuck::cast_slice(&vis.words(e)),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-        *self.vis.lock().expect("visibility lock") = std::sync::Arc::new(Vis { buffer });
+        *self.vis.lock().expect("visibility lock") = std::sync::Arc::new(Vis {
+            buffer,
+            ghosts: vis.has_ghosts,
+        });
         Ok(())
+    }
+
+    /// Whether the current visibility has any ghost volumes.
+    pub fn has_ghosts(&self) -> bool {
+        self.current_vis().ghosts
     }
 
     pub(crate) fn current_vis(&self) -> std::sync::Arc<Vis> {

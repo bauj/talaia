@@ -511,7 +511,10 @@ impl GpuGeometry {
             world_box: e.world_box,
             pool,
             spare,
-            vis: std::sync::Mutex::new(std::sync::Arc::new(Vis { buffer: vis })),
+            vis: std::sync::Mutex::new(std::sync::Arc::new(Vis {
+                buffer: vis,
+                ghosts: false,
+            })),
             no_rays,
             layout,
             trace_rays,

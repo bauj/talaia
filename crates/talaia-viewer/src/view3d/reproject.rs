@@ -6,7 +6,7 @@
 use talaia::Camera;
 use wgpu::util::DeviceExt;
 
-use super::passes::{G_WORDS, storage_buf};
+use super::passes::{G_WORDS, GHOST_WORDS, storage_buf};
 
 /// A camera as the display shaders take it (`reproject.wgsl` and `resolve.wgsl`).
 #[repr(C)]
@@ -48,9 +48,10 @@ pub struct Reprojector {
     gather: wgpu::ComputePipeline,
     depth: wgpu::Buffer,
     owner: wgpu::Buffer,
-    /// The reprojected G-buffer, laid out as the input G-buffer (`G_WORDS` per pixel).
+    /// The reprojected G-buffer, laid out as the input G-buffer (`G_WORDS` per pixel, plus
+    /// `GHOST_WORDS` per pixel when ghosts are active).
     pub out: wgpu::Buffer,
-    size: (u32, u32),
+    size: (u32, u32, bool),
 }
 
 impl Reprojector {
@@ -104,7 +105,7 @@ impl Reprojector {
             depth: storage_buf(device, "reproject depth", 1),
             owner: storage_buf(device, "reproject owner", 1),
             out: storage_buf(device, "reprojected gbuf", G_WORDS),
-            size: (0, 0),
+            size: (0, 0, false),
         }
     }
 
@@ -118,18 +119,20 @@ impl Reprojector {
         gbuf: &wgpu::Buffer,
         width: u32,
         height: u32,
+        ghosts: bool,
         from: &Camera,
         to: &Camera,
     ) {
         let n = (width * height) as usize;
-        if self.size != (width, height) {
+        if self.size != (width, height, ghosts) {
             self.depth = storage_buf(device, "reproject depth", n);
             self.owner = storage_buf(device, "reproject owner", n);
-            self.out = storage_buf(device, "reprojected gbuf", G_WORDS * n);
-            self.size = (width, height);
+            let words_per = G_WORDS + if ghosts { GHOST_WORDS } else { 0 };
+            self.out = storage_buf(device, "reprojected gbuf", words_per * n);
+            self.size = (width, height, ghosts);
         }
         let u = Uniform {
-            size: [width, height, 0, 0],
+            size: [width, height, ghosts as u32, 0],
             a: Cam::new(from),
             b: Cam::new(to),
         };

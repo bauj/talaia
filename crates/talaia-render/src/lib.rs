@@ -15,6 +15,7 @@
 //! geometry is never changed to draw it.
 
 pub mod colours;
+pub mod ghost;
 pub mod looks;
 pub mod png;
 pub mod render;

@@ -77,6 +77,10 @@ pub(crate) struct RenderArgs {
     /// the rule selects them too. May be repeated.
     #[arg(help_heading = "Hiding", long)]
     hide: Vec<String>,
+    /// Draw matching volumes as semi-transparent ghost shells over what lies behind
+    /// them (`lv "CRYO*"`, `mat G4_Al`). May be repeated.
+    #[arg(help_heading = "Hiding", long)]
+    ghost: Vec<String>,
     /// Show only the instances a rule selects and what they hold; only their overlaps
     /// are drawn. The view is framed on them (`talaia bbox` gives the box).
     #[arg(help_heading = "Hiding", long)]
@@ -166,7 +170,7 @@ fn gpu_hits(
     if gave_up > 0 {
         eprintln!("{gave_up} rays gave up (too many steps): drawn as problems");
     }
-    Ok(Some(gg.to_hits(&frame.hits)))
+    Ok(Some(gg.to_hits_with_ghosts(&frame.hits, frame.ghosts)))
 }
 
 fn parse_rule(text: &str, what: &str, g: &Geometry) -> Result<Matcher, String> {
@@ -208,6 +212,11 @@ impl RenderArgs {
             .hide
             .iter()
             .map(|r| parse_rule(r, "--hide", g))
+            .collect::<Result<_, _>>()?;
+        let ghost: Vec<Matcher> = self
+            .ghost
+            .iter()
+            .map(|r| parse_rule(r, "--ghost", g))
             .collect::<Result<_, _>>()?;
         // Isolating keeps what the rule selects and everything inside it.
         let isolate = match &self.isolate {
@@ -328,6 +337,18 @@ impl RenderArgs {
         } else {
             Visibility::solid(g)
         };
+        if !ghost.is_empty() {
+            let mut flags = vec![false; g.volumes.len()];
+            for m in &ghost {
+                for (dst, src) in flags.iter_mut().zip(m.matching_volumes(g)) {
+                    *dst |= src;
+                }
+            }
+            flags[g.world as usize] = false;
+            if flags.iter().any(|&b| b) {
+                vis.ghosts = flags;
+            }
+        }
         vis.level = self.level;
         if !hide.is_empty() || isolate.is_some() {
             vis.instances = Some(&drawn);

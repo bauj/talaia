@@ -74,6 +74,10 @@ pub enum Edit {
     ToggleMaterial(String),
     HideRule(Rule),
     RemoveHideRule(usize),
+    GhostRule(Rule),
+    UnghostRule(Rule),
+    RemoveGhostRule(usize),
+    ClearGhosts,
     Isolate(Option<Rule>),
     Level(Option<u32>),
     ShowAll,
@@ -102,6 +106,10 @@ impl Edit {
             Edit::ToggleMaterial(m) => format!("toggle material {m}"),
             Edit::HideRule(r) => format!("hide {r}"),
             Edit::RemoveHideRule(_) => "remove hide rule".into(),
+            Edit::GhostRule(r) => format!("ghost {r}"),
+            Edit::UnghostRule(r) => format!("unghost {r}"),
+            Edit::RemoveGhostRule(_) => "remove ghost rule".into(),
+            Edit::ClearGhosts => "no ghosts".into(),
             Edit::Isolate(Some(r)) => format!("isolate {r}"),
             Edit::Isolate(None) => "stop isolating".into(),
             Edit::Level(Some(n)) => format!("level {n}"),
@@ -136,6 +144,20 @@ impl Edit {
                     s.hiding.hide.remove(*i);
                 }
             }
+            Edit::GhostRule(r) => {
+                if !s.hiding.ghost.contains(r) {
+                    s.hiding.ghost.push(r.clone());
+                }
+            }
+            Edit::UnghostRule(r) => {
+                s.hiding.ghost.retain(|x| x != r);
+            }
+            Edit::RemoveGhostRule(i) => {
+                if *i < s.hiding.ghost.len() {
+                    s.hiding.ghost.remove(*i);
+                }
+            }
+            Edit::ClearGhosts => s.hiding.clear_ghosts(),
             Edit::Isolate(r) => s.hiding.isolate = r.clone(),
             Edit::Level(l) => s.hiding.level = *l,
             Edit::ShowAll => s.hiding.show_all(),

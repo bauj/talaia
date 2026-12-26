@@ -100,6 +100,12 @@ struct Params {
     max_work: u32,
     // Where the flags start in `vis` (see visibility.wgsl).
     vis_flags: u32,
+    // Where each ray's ghost record (`write_ghost`) goes in `hits`, after the
+    // hits; NONE: no ghosts, nothing written.
+    ghost_out: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
     // The world's box (an assembly world has no solid).
     world_lo: vec4<f32>,
     world_hi: vec4<f32>,
@@ -153,6 +159,14 @@ var<private> g_o: vec3<f32>;
 var<private> g_d: vec3<f32>;
 // Estimated f32 error of the last crossing a `*_next` function accepted.
 var<private> g_root_err: f32;
+// The ghost boundaries crossed so far (`talaia::Ghost`): count, first
+// ghost volume, t (in o0-shifted ray coordinates) and normal, and the
+// innermost ghost volume of the previous step.
+var<private> g_ghosts: u32;
+var<private> g_ghost_vol: u32;
+var<private> g_ghost_t: f32;
+var<private> g_ghost_n: vec3<f32>;
+var<private> g_ghost_in: u32;
 // Box of the octree leaf the last `grid_leaf` found.
 var<private> g_llo: vec3<f32>;
 var<private> g_lhi: vec3<f32>;

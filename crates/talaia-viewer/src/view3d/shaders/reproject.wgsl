@@ -10,7 +10,7 @@ struct Cam {
 }
 
 struct Reproject {
-    // Width, height, 0, 0.
+    // Width, height, whether there are ghost records, 0.
     size: vec4<u32>,
     a: Cam,
     b: Cam,
@@ -23,6 +23,7 @@ struct Reproject {
 @group(0) @binding(4) var<storage, read_write> gout: array<u32>;
 
 const G_WORDS: u32 = 8u;
+const GHOST_WORDS: u32 = 4u;
 const NONE: u32 = 0xffffffffu;
 const ST_MISS: u32 = 3u;
 
@@ -49,12 +50,21 @@ fn ray_origin(c: Cam, p: vec2<u32>) -> vec3<f32> {
     return c.eye.xyz;
 }
 
+fn pixels() -> u32 {
+    return R.size.x * R.size.y;
+}
+
 // The point of source pixel `p` (w = 1), or w = 0 where it has none.
 fn point(p: vec2<u32>) -> vec4<f32> {
     let px = p.y * R.size.x + p.x;
     var t = bitcast<f32>(gin[G_WORDS * px]);
     if (gin[G_WORDS * px + 3u] & 0xffu) == ST_MISS {
-        t = min(R.a.eye.w, 1e7);
+        let g = G_WORDS * pixels() + GHOST_WORDS * px;
+        if R.size.z != 0u && gin[g] != 0u {
+            t = bitcast<f32>(gin[g + 2u]);
+        } else {
+            t = min(R.a.eye.w, 1e7);
+        }
     }
     if !(t >= 0.0 && t < 1e30) {
         return vec4<f32>(0.0);
@@ -157,6 +167,7 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let out = G_WORDS * qx;
+    let gout_at = G_WORDS * pixels() + GHOST_WORDS * qx;
     if o == NONE {
         gout[out] = bitcast<u32>(0.0);
         gout[out + 1u] = NONE;
@@ -166,6 +177,11 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
         gout[out + 5u] = 0u;
         gout[out + 6u] = 0u;
         gout[out + 7u] = 0u;
+        if R.size.z != 0u {
+            for (var k = 0u; k < GHOST_WORDS; k++) {
+                gout[gout_at + k] = 0u;
+            }
+        }
         return;
     }
     let at = G_WORDS * o;
@@ -177,5 +193,11 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
         let q = point(src).xyz;
         let t = dot(q - ray_origin(R.b, gid.xy), ray_dir(R.b, gid.xy));
         gout[out] = bitcast<u32>(max(t, 0.0));
+    }
+    if R.size.z != 0u {
+        let gat = G_WORDS * pixels() + GHOST_WORDS * o;
+        for (var k = 0u; k < GHOST_WORDS; k++) {
+            gout[gout_at + k] = gin[gat + k];
+        }
     }
 }

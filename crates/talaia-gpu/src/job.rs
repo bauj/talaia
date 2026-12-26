@@ -7,9 +7,9 @@ use talaia::{Camera, Line};
 use wgpu::util::DeviceExt;
 
 use crate::device::{output_buffer, read_buffer, read_mapped};
-use crate::hits::{Frame, HIT_WORDS, Hit, decode_all};
+use crate::hits::{Frame, GHOST_WORDS, HIT_WORDS, Hit, decode_all, decode_ghosts};
 use crate::visibility::Vis;
-use crate::{Error, Gpu, GpuGeometry, MAX_CUT_PLANES, MAX_CUT_REGIONS, Result, STATE_WORDS};
+use crate::{Error, Gpu, GpuGeometry, MAX_CUT_PLANES, MAX_CUT_REGIONS, NONE, Result, STATE_WORDS};
 
 /// Uniform block, as `Params` in the shader.
 #[repr(C)]
@@ -29,6 +29,8 @@ struct Params {
     tail_work: u32,
     max_work: u32,
     vis_flags: u32,
+    ghost_out: u32,
+    _pad: [u32; 3],
     world_lo: [f32; 4],
     world_hi: [f32; 4],
     eye: [f32; 4],
@@ -72,6 +74,8 @@ impl GpuGeometry {
             tail_work: u32::MAX,
             max_work: self.max_work,
             vis_flags: self.vis_flags(),
+            ghost_out: NONE,
+            _pad: [0; 3],
             world_lo: lo,
             world_hi: hi,
             eye: [0.0; 4],
@@ -202,6 +206,16 @@ impl GpuGeometry {
     /// First hits of explicit rays (lines in the world frame), seeing the current
     /// visibility ([`GpuGeometry::set_visibility`]).
     pub fn trace_rays(&self, gpu: &Gpu, rays: &[Line]) -> Result<Vec<Hit>> {
+        Ok(self.trace_rays_ghosts(gpu, rays)?.0)
+    }
+
+    /// [`GpuGeometry::trace_rays`], also returning each ray's ghost record (empty when
+    /// the current visibility has no ghosts).
+    pub fn trace_rays_ghosts(
+        &self,
+        gpu: &Gpu,
+        rays: &[Line],
+    ) -> Result<(Vec<Hit>, Vec<talaia::Ghost>)> {
         let mut data = Vec::with_capacity(8 * rays.len().max(1));
         for r in rays {
             data.extend(r.origin.iter().map(|&x| x as f32));
@@ -218,9 +232,14 @@ impl GpuGeometry {
             contents: bytemuck::cast_slice(&data),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let hits = output_buffer(gpu, (HIT_WORDS * rays.len().max(1)) as u64);
         let vis = self.current_vis();
-        let params = self.params(rays.len() as u32);
+        let n = rays.len().max(1);
+        let words_per = HIT_WORDS + if vis.ghosts { GHOST_WORDS } else { 0 };
+        let hits = output_buffer(gpu, (words_per * n) as u64);
+        let mut params = self.params(rays.len() as u32);
+        if vis.ghosts {
+            params.ghost_out = (HIT_WORDS * rays.len()) as u32;
+        }
         let job = self.job(
             gpu,
             params,
@@ -232,19 +251,31 @@ impl GpuGeometry {
             &[],
         );
         self.run_job(gpu, &job)?;
-        Ok(decode_all(&read_buffer(gpu, &hits)?, rays.len()))
+        let raw = read_buffer(gpu, &hits)?;
+        let ghosts = if vis.ghosts {
+            decode_ghosts(&raw[HIT_WORDS * rays.len()..], rays.len())
+        } else {
+            Vec::new()
+        };
+        Ok((decode_all(&raw, rays.len()), ghosts))
     }
 
     /// One frame through `camera`, with the rays [`Camera`] gives (a hit at the start of
     /// a part a cut keeps takes the cut's normal, as on the CPU).
     pub fn render(&self, gpu: &Gpu, camera: &Camera) -> Result<Frame> {
-        let (out, gpu_seconds) = self.trace_frame(gpu, camera)?;
+        let (out, has_ghosts, gpu_seconds) = self.trace_frame(gpu, camera)?;
         let n = camera.width * camera.height;
         let words = read_buffer(gpu, &out)?;
+        let ghosts = if has_ghosts {
+            decode_ghosts(&words[HIT_WORDS * n..], n)
+        } else {
+            Vec::new()
+        };
         Ok(Frame {
             width: camera.width,
             height: camera.height,
             hits: decode_all(&words, n),
+            ghosts,
             gpu_seconds,
         })
     }
@@ -253,7 +284,7 @@ impl GpuGeometry {
     /// frame took. Frames timed one after another keep the GPU busy, where `render`'s
     /// readback leaves it idle between them (llevant decision 0015).
     pub fn render_seconds(&self, gpu: &Gpu, camera: &Camera) -> Result<f64> {
-        Ok(self.trace_frame(gpu, camera)?.1)
+        Ok(self.trace_frame(gpu, camera)?.2)
     }
 
     /// Start an incremental camera trace (`max_work`: `None` uses [`GpuGeometry::max_work`],
@@ -271,7 +302,12 @@ impl GpuGeometry {
         }
         let (width, height) = (params.width, params.height);
         let vis: std::sync::Arc<Vis> = self.current_vis();
-        let hits = output_buffer(gpu, (HIT_WORDS * (width * height).max(1) as usize) as u64);
+        let n = (width * height).max(1) as usize;
+        let words_per = HIT_WORDS + if vis.ghosts { GHOST_WORDS } else { 0 };
+        if vis.ghosts {
+            params.ghost_out = (HIT_WORDS * (width * height) as usize) as u32;
+        }
+        let hits = output_buffer(gpu, (words_per * n) as u64);
         let blocks = image_blocks(width, height);
         let rays = 64 * blocks.len() as u32;
         let job = self.job(
@@ -297,14 +333,20 @@ impl GpuGeometry {
             blocks,
             width: width as usize,
             height: height as usize,
+            ghosts: vis.ghosts,
         })
     }
 
-    fn trace_frame(&self, gpu: &Gpu, camera: &Camera) -> Result<(wgpu::Buffer, f64)> {
-        let params = self.camera_params(camera)?;
+    fn trace_frame(&self, gpu: &Gpu, camera: &Camera) -> Result<(wgpu::Buffer, bool, f64)> {
+        let mut params = self.camera_params(camera)?;
         let (width, height) = (params.width, params.height);
         let vis: std::sync::Arc<Vis> = self.current_vis();
-        let out = output_buffer(gpu, (HIT_WORDS * (width * height).max(1) as usize) as u64);
+        let n = (width * height).max(1) as usize;
+        let words_per = HIT_WORDS + if vis.ghosts { GHOST_WORDS } else { 0 };
+        if vis.ghosts {
+            params.ghost_out = (HIT_WORDS * (width * height) as usize) as u32;
+        }
+        let out = output_buffer(gpu, (words_per * n) as u64);
         let blocks = image_blocks(width, height);
         let rays = 64 * blocks.len() as u32;
         let job = self.job(
@@ -318,7 +360,7 @@ impl GpuGeometry {
             &blocks,
         );
         let seconds = self.run_job(gpu, &job)?;
-        Ok((out, seconds))
+        Ok((out, vis.ghosts, seconds))
     }
 
     /// Uniforms for rendering through `camera`.
@@ -464,6 +506,7 @@ pub struct CameraJob {
     blocks: Vec<[u32; 2]>,
     width: usize,
     height: usize,
+    ghosts: bool,
 }
 
 impl CameraJob {
@@ -473,6 +516,11 @@ impl CameraJob {
 
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    /// Whether this job's visibility has ghosts (and records them after hits).
+    pub fn has_ghosts(&self) -> bool {
+        self.ghosts
     }
 
     /// The 8 × 8 blocks in centre-out order.
@@ -490,14 +538,19 @@ impl CameraJob {
         Ok(Progress::from_words(&words))
     }
 
-    /// Read back the hits of the listed block indices (indices into [`CameraJob::blocks`]).
-    /// Each returned `(block_idx, hits)` holds `bw * bh` hits in row-major order inside that
-    /// block.
-    pub fn read_blocks(&self, gpu: &Gpu, indices: &[usize]) -> Result<Vec<(usize, Vec<Hit>)>> {
+    /// Read back the hits (and ghosts, when [`CameraJob::has_ghosts`]) of the listed
+    /// block indices.
+    #[allow(clippy::type_complexity)]
+    pub fn read_blocks_and_ghosts(
+        &self,
+        gpu: &Gpu,
+        indices: &[usize],
+    ) -> Result<Vec<(usize, Vec<Hit>, Vec<talaia::Ghost>)>> {
         if indices.is_empty() {
             return Ok(Vec::new());
         }
         let hit_bytes = (HIT_WORDS * 4) as u64;
+        let ghost_bytes = (GHOST_WORDS * 4) as u64;
         let mut layout = Vec::with_capacity(indices.len());
         let mut total_hits = 0usize;
         for &idx in indices {
@@ -509,12 +562,19 @@ impl CameraJob {
             layout.push((idx, x0, y0, bw, bh, total_hits));
             total_hits += bw * bh;
         }
+        let hits_total_bytes = (total_hits as u64) * hit_bytes;
+        let staging_bytes = if self.ghosts {
+            hits_total_bytes + (total_hits as u64) * ghost_bytes
+        } else {
+            hits_total_bytes
+        };
         let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera blocks readback"),
-            size: (total_hits as u64) * hit_bytes,
+            size: staging_bytes,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let ghost_src_base = ((self.width * self.height) as u64) * hit_bytes;
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         for &(_, x0, y0, bw, bh, base) in &layout {
             let row_bytes = (bw as u64) * hit_bytes;
@@ -523,21 +583,61 @@ impl CameraJob {
                 let dst = ((base + dy * bw) as u64) * hit_bytes;
                 enc.copy_buffer_to_buffer(&self.hits, src, &staging, dst, row_bytes);
             }
+            if self.ghosts {
+                let g_row_bytes = (bw as u64) * ghost_bytes;
+                for dy in 0..bh {
+                    let src = ghost_src_base
+                        + (((y0 + dy) * self.width + x0) as u64) * ghost_bytes;
+                    let dst = hits_total_bytes + ((base + dy * bw) as u64) * ghost_bytes;
+                    enc.copy_buffer_to_buffer(&self.hits, src, &staging, dst, g_row_bytes);
+                }
+            }
         }
         gpu.queue.submit([enc.finish()]);
         let words = read_mapped(gpu, &staging)?;
-        let all = decode_all(&words, total_hits);
+        let all_hits = decode_all(&words, total_hits);
+        let all_ghosts = if self.ghosts {
+            decode_ghosts(&words[HIT_WORDS * total_hits..], total_hits)
+        } else {
+            Vec::new()
+        };
         let mut out = Vec::with_capacity(layout.len());
         for (idx, _, _, bw, bh, base) in layout {
-            out.push((idx, all[base..base + bw * bh].to_vec()));
+            let g = if self.ghosts {
+                all_ghosts[base..base + bw * bh].to_vec()
+            } else {
+                Vec::new()
+            };
+            out.push((idx, all_hits[base..base + bw * bh].to_vec(), g));
         }
         Ok(out)
     }
 
-    /// Read back all `width × height` hits.
-    pub fn read_hits(&self, gpu: &Gpu) -> Result<Vec<Hit>> {
+    /// Read back the hits of the listed block indices (indices into [`CameraJob::blocks`]).
+    /// Each returned `(block_idx, hits)` holds `bw * bh` hits in row-major order inside that
+    /// block.
+    pub fn read_blocks(&self, gpu: &Gpu, indices: &[usize]) -> Result<Vec<(usize, Vec<Hit>)>> {
+        Ok(self
+            .read_blocks_and_ghosts(gpu, indices)?
+            .into_iter()
+            .map(|(idx, h, _)| (idx, h))
+            .collect())
+    }
+
+    /// Read back all `width × height` hits (and ghosts, when [`CameraJob::has_ghosts`]).
+    pub fn read_hits_and_ghosts(&self, gpu: &Gpu) -> Result<(Vec<Hit>, Vec<talaia::Ghost>)> {
         let n = self.width * self.height;
         let words = read_buffer(gpu, &self.hits)?;
-        Ok(decode_all(&words, n))
+        let ghosts = if self.ghosts {
+            decode_ghosts(&words[HIT_WORDS * n..], n)
+        } else {
+            Vec::new()
+        };
+        Ok((decode_all(&words, n), ghosts))
+    }
+
+    /// Read back all `width × height` hits.
+    pub fn read_hits(&self, gpu: &Gpu) -> Result<Vec<Hit>> {
+        Ok(self.read_hits_and_ghosts(gpu)?.0)
     }
 }

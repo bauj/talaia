@@ -26,6 +26,8 @@ pub struct Hiding {
     pub isolate: Option<Rule>,
     /// Hierarchy level shown (`None` = all levels, `Some(n)` = `Depth::Level(n)`).
     pub level: Option<u32>,
+    /// Rules whose matching logical volumes are drawn as semi-transparent ghost shells.
+    pub ghost: Vec<Rule>,
 }
 
 impl Default for Hiding {
@@ -36,6 +38,7 @@ impl Default for Hiding {
             hide: Vec::new(),
             isolate: None,
             level: None,
+            ghost: Vec::new(),
         }
     }
 }
@@ -67,11 +70,22 @@ impl Hiding {
         }
     }
 
-    /// Clear hidden materials, hide rules and isolate (keeping `hide_air` and `level`).
+    /// Clear hidden materials, hide rules and isolate (keeping `hide_air`, `level`, and
+    /// `ghost`).
     pub fn show_all(&mut self) {
         self.hidden_materials.clear();
         self.hide.clear();
         self.isolate = None;
+    }
+
+    /// Whether any ghost rules are active.
+    pub fn has_ghosts(&self) -> bool {
+        !self.ghost.is_empty()
+    }
+
+    /// Remove all ghost rules.
+    pub fn clear_ghosts(&mut self) {
+        self.ghost.clear();
     }
 
     /// Compile for `g`. Returns an error if any rule fails to compile against `g`.
@@ -128,11 +142,29 @@ impl Hiding {
             }
             None => None,
         };
+        let mut ghosts = Vec::new();
+        for r in &self.ghost {
+            let m = r.compile(g)?;
+            let matched = m.matching_volumes(g);
+            if ghosts.is_empty() {
+                ghosts = vec![false; g.volumes.len()];
+            }
+            for (dst, src) in ghosts.iter_mut().zip(matched) {
+                *dst |= src;
+            }
+        }
+        if let Some(w) = ghosts.get_mut(g.world as usize) {
+            *w = false;
+        }
+        if !ghosts.iter().any(|&b| b) {
+            ghosts.clear();
+        }
         Ok(CompiledHiding {
             drawn,
             hide,
             isolate,
             level: self.level,
+            ghosts,
         })
     }
 }
@@ -149,6 +181,8 @@ pub struct CompiledHiding {
     pub isolate: Option<Matcher>,
     /// Hierarchy level shown.
     pub level: Option<u32>,
+    /// Per volume: whether it is drawn as a ghost shell (empty when no ghosts).
+    pub ghosts: Vec<bool>,
 }
 
 impl CompiledHiding {
@@ -172,6 +206,16 @@ impl CompiledHiding {
         !self.hide.is_empty() || self.isolate.is_some()
     }
 
+    /// Whether any volume is a ghost.
+    pub fn has_ghosts(&self) -> bool {
+        self.ghosts.iter().any(|&b| b)
+    }
+
+    /// Whether volume `v` is a ghost.
+    pub fn is_ghost(&self, v: u32) -> bool {
+        self.ghosts.get(v as usize).copied().unwrap_or(false)
+    }
+
     /// Base [`Visibility`] without instance closures (for `GpuVisibility::with_rules`,
     /// which takes `hide` and `isolate` separately).
     pub fn base_visibility(&self) -> Visibility<'static> {
@@ -181,6 +225,7 @@ impl CompiledHiding {
             problems: true,
             problems_of: None,
             level: self.level,
+            ghosts: self.ghosts.clone(),
         }
     }
 
@@ -362,5 +407,24 @@ mod tests {
         assert!(mv[inner]);
         assert!(!mv[gas]);
         assert!(!mv[g.world as usize]);
+    }
+
+    #[test]
+    fn ghost_rules_compile_per_volume_and_survive_show_all() {
+        let g = sample_geometry();
+        let outer = g.volumes.iter().position(|v| v.name == "Outer").unwrap();
+        let inner = g.volumes.iter().position(|v| v.name == "Inner").unwrap();
+        let mut h = Hiding::default();
+        h.ghost.push("lv Outer".parse().unwrap());
+        assert!(h.has_ghosts());
+        let c = h.compile(&g).unwrap();
+        assert!(c.has_ghosts());
+        assert!(c.is_ghost(outer as u32));
+        assert!(!c.is_ghost(inner as u32));
+        assert!(!c.is_ghost(g.world));
+        h.show_all();
+        assert!(h.has_ghosts(), "show_all keeps ghost rules");
+        h.clear_ghosts();
+        assert!(!h.has_ghosts());
     }
 }

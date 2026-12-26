@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use talaia::hit::{Hits, NO_HIT};
+use talaia::hit::{Ghost, Hits, NO_HIT, NO_VOLUME};
 use talaia::trace::NO_SURFACE;
 use talaia::{Label, Status as CpuStatus};
 
@@ -10,6 +10,10 @@ use crate::{GpuGeometry, NONE};
 
 /// Words per hit, as in the shader.
 pub const HIT_WORDS: usize = 8;
+
+/// Words per ghost record (`count`, `volume`, `t`, octahedral snorm16 normal), appended
+/// after the hits when ghosts are active.
+pub const GHOST_WORDS: usize = 4;
 
 /// How a GPU ray ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,12 +77,81 @@ pub(crate) fn decode_all(words: &[u32], n: usize) -> Vec<Hit> {
         .collect()
 }
 
+/// Unpack a unit vector from octahedral snorm16 (as `write_ghost` packs it).
+pub fn unpack_normal(w: u32) -> [f32; 3] {
+    let snorm = |u: u16| (i16::from_ne_bytes(u.to_ne_bytes()) as f32 / 32767.0).clamp(-1.0, 1.0);
+    let x = snorm((w & 0xffff) as u16);
+    let y = snorm((w >> 16) as u16);
+    let z = 1.0 - x.abs() - y.abs();
+    let (nx, ny) = if z < 0.0 {
+        (
+            (1.0 - y.abs()) * if x >= 0.0 { 1.0 } else { -1.0 },
+            (1.0 - x.abs()) * if y >= 0.0 { 1.0 } else { -1.0 },
+        )
+    } else {
+        (x, y)
+    };
+    let len = (nx * nx + ny * ny + z * z).sqrt();
+    if len > 0.0 {
+        [nx / len, ny / len, z / len]
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// Pack a unit vector as octahedral snorm16 (matching `write_ghost` in WGSL).
+pub fn pack_normal(n: [f32; 3]) -> u32 {
+    let sum = (n[0].abs() + n[1].abs() + n[2].abs()).max(1e-20);
+    let (mut x, mut y, z) = (n[0] / sum, n[1] / sum, n[2] / sum);
+    if z < 0.0 {
+        let ox = (1.0 - y.abs()) * if x >= 0.0 { 1.0 } else { -1.0 };
+        let oy = (1.0 - x.abs()) * if y >= 0.0 { 1.0 } else { -1.0 };
+        x = ox;
+        y = oy;
+    }
+    let to_snorm = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+    u32::from(to_snorm(x)) | (u32::from(to_snorm(y)) << 16)
+}
+
+/// Decode one [`GHOST_WORDS`] ghost record.
+pub fn ghost_from_words(w: &[u32]) -> Ghost {
+    let count = w[0];
+    if count == 0 || w[1] == NONE {
+        return Ghost::default();
+    }
+    let n = unpack_normal(w[3]);
+    Ghost {
+        count,
+        volume: w[1],
+        t: f32::from_bits(w[2]) as f64,
+        normal: n.map(f64::from),
+    }
+}
+
+/// Encode one [`Ghost`] into [`GHOST_WORDS`] words for the GPU display G-buffer.
+pub fn ghost_to_words(g: &Ghost) -> [u32; GHOST_WORDS] {
+    if g.count == 0 || g.volume == NO_VOLUME {
+        return [0, NONE, f32::INFINITY.to_bits(), 0];
+    }
+    let n = g.normal.map(|x| x as f32);
+    [g.count, g.volume, (g.t as f32).to_bits(), pack_normal(n)]
+}
+
+pub(crate) fn decode_ghosts(words: &[u32], n: usize) -> Vec<Ghost> {
+    words[..GHOST_WORDS * n]
+        .chunks_exact(GHOST_WORDS)
+        .map(ghost_from_words)
+        .collect()
+}
+
 /// A traced camera image: one hit per pixel, rows from the top.
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub width: usize,
     pub height: usize,
     pub hits: Vec<Hit>,
+    /// Per pixel, ghost boundaries crossed before the hit; empty when no ghosts.
+    pub ghosts: Vec<Ghost>,
     /// GPU time from the first submission to the end, seconds.
     pub gpu_seconds: f64,
 }
@@ -104,6 +177,11 @@ impl GpuGeometry {
     /// empty path; rays that gave up, and paths too deep, [`CpuStatus::TooDeep`] (both
     /// drawn as problems).
     pub fn to_hits(&self, hits: &[Hit]) -> Hits {
+        self.to_hits_with_ghosts(hits, Vec::new())
+    }
+
+    /// Like [`GpuGeometry::to_hits`], attaching `ghosts`.
+    pub fn to_hits_with_ghosts(&self, hits: &[Hit], ghosts: Vec<Ghost>) -> Hits {
         let n = hits.len();
         let mut out = Hits {
             t: vec![f64::INFINITY; n],
@@ -111,6 +189,7 @@ impl GpuGeometry {
             surface: vec![NO_SURFACE; n],
             normal: vec![[0.0; 3]; n],
             labels: Vec::new(),
+            ghosts,
         };
         let mut ids: HashMap<(u8, u32, u32), u32> = HashMap::new();
         for (k, h) in hits.iter().enumerate() {

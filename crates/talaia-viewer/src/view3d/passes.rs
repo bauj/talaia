@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use talaia::geometry::VolumeKind;
 use talaia::hit::NO_HIT;
-use talaia::{Camera, Geometry, Hits, Status as CpuStatus};
-use talaia_gpu::{GpuGeometry, Hit as GpuHit, NONE, Status as GpuStatus};
+use talaia::{Camera, Geometry, Ghost, Hits, Status as CpuStatus};
+use talaia_gpu::{GpuGeometry, Hit as GpuHit, NONE, Status as GpuStatus, ghost_to_words};
 use talaia_render::colours::{ColourBy, material_colour, volume_colour};
+use talaia_render::ghost::{ALPHA as GHOST_ALPHA, MAX_ALPHA as GHOST_MAX_ALPHA, RIM as GHOST_RIM};
 use talaia_render::looks::{Looks, linear_to_srgb};
 use wgpu::util::DeviceExt;
 
@@ -18,6 +19,9 @@ use super::{BACKGROUND, PICKED};
 
 /// Words per pixel of the unified G-buffer (`prelude.wgsl`, `resolve.wgsl`, `reproject.wgsl`).
 pub const G_WORDS: usize = 8;
+
+/// Words per pixel of the ghost record appended after hits when ghosts are active.
+pub const GHOST_WORDS: usize = talaia_gpu::GHOST_WORDS;
 
 const PRELUDE: &str = include_str!("shaders/prelude.wgsl");
 
@@ -38,7 +42,9 @@ pub fn pack_cpu_hits(g: &Geometry, hits: &Hits) -> Vec<u32> {
         .iter()
         .map(|l| l.volume(g).unwrap_or(NONE))
         .collect();
-    let mut out = vec![0u32; G_WORDS * n];
+    let has_ghosts = hits.ghosts.len() == n;
+    let total = G_WORDS * n + if has_ghosts { GHOST_WORDS * n } else { 0 };
+    let mut out = vec![0u32; total];
     for (k, &id) in hits.ids.iter().enumerate() {
         let dst = &mut out[G_WORDS * k..G_WORDS * (k + 1)];
         if id == NO_HIT {
@@ -64,13 +70,21 @@ pub fn pack_cpu_hits(g: &Geometry, hits: &Hits) -> Vec<u32> {
         dst[6] = (hits.normal[k][2] as f32).to_bits();
         dst[7] = l.path.len() as u32;
     }
+    if has_ghosts {
+        for (k, g) in hits.ghosts.iter().enumerate() {
+            let dst = &mut out[G_WORDS * n + GHOST_WORDS * k..G_WORDS * n + GHOST_WORDS * (k + 1)];
+            dst.copy_from_slice(&ghost_to_words(g));
+        }
+    }
     out
 }
 
-/// Pack raw GPU [`GpuHit`]s into `G_WORDS * n` `u32` words for upload to the display G-buffer.
-pub fn pack_gpu_hits(gg: &GpuGeometry, hits: &[GpuHit]) -> Vec<u32> {
+/// Pack raw GPU [`GpuHit`]s (and optional [`Ghost`]s) into G-buffer words for upload.
+pub fn pack_gpu_hits(gg: &GpuGeometry, hits: &[GpuHit], ghosts: &[Ghost]) -> Vec<u32> {
     let n = hits.len();
-    let mut out = vec![0u32; G_WORDS * n];
+    let has_ghosts = ghosts.len() == n;
+    let total = G_WORDS * n + if has_ghosts { GHOST_WORDS * n } else { 0 };
+    let mut out = vec![0u32; total];
     for (k, h) in hits.iter().enumerate() {
         let dst = &mut out[G_WORDS * k..G_WORDS * (k + 1)];
         let st = match h.status {
@@ -88,6 +102,12 @@ pub fn pack_gpu_hits(gg: &GpuGeometry, hits: &[GpuHit]) -> Vec<u32> {
         dst[5] = h.normal[1].to_bits();
         dst[6] = h.normal[2].to_bits();
         dst[7] = h.path_len;
+    }
+    if has_ghosts {
+        for (k, g) in ghosts.iter().enumerate() {
+            let dst = &mut out[G_WORDS * n + GHOST_WORDS * k..G_WORDS * n + GHOST_WORDS * (k + 1)];
+            dst.copy_from_slice(&ghost_to_words(g));
+        }
     }
     out
 }
@@ -274,18 +294,20 @@ pub struct GpuDisplay {
     pass_layout: wgpu::BindGroupLayout,
     colour_pipeline: wgpu::ComputePipeline,
     outline_pipeline: wgpu::ComputePipeline,
+    ghost_pipeline: wgpu::ComputePipeline,
     highlight_pipeline: wgpu::ComputePipeline,
     reprojector: Reprojector,
-    /// Low-resolution hit buffer (`low_w × low_h × G_WORDS`).
+    /// Low-resolution hit buffer (`low_w × low_h × (G_WORDS [+ GHOST_WORDS])`).
     low_buf: wgpu::Buffer,
-    low_size: (u32, u32),
-    /// Full-resolution hit buffer (`full_w × full_h × G_WORDS`).
+    low_size: (u32, u32, bool),
+    /// Full-resolution hit buffer (`full_w × full_h × (G_WORDS [+ GHOST_WORDS])`).
     full_buf: wgpu::Buffer,
     /// Per 8×8 block of `full_buf`: 1 if refined, 0 if not.
     mask_buf: wgpu::Buffer,
-    /// Resolved full-resolution G-buffer (`full_w × full_h × G_WORDS`).
+    /// Resolved full-resolution G-buffer.
     gbuf: wgpu::Buffer,
     full_size: (u32, u32),
+    gbuf_ghosts: bool,
     /// Per-volume palette and selection bitmask.
     palette_buf: wgpu::Buffer,
     palette_by: Option<ColourBy>,
@@ -398,16 +420,18 @@ impl GpuDisplay {
         };
         let colour_pipeline = compile_pass("colour", include_str!("shaders/colour.wgsl"));
         let outline_pipeline = compile_pass("outline", include_str!("shaders/outline.wgsl"));
+        let ghost_pipeline = compile_pass("ghost", include_str!("shaders/ghost.wgsl"));
         let highlight_pipeline = compile_pass("highlight", include_str!("shaders/highlight.wgsl"));
         let reprojector = Reprojector::new(device);
 
         GpuDisplay {
             low_buf: storage_buf(device, "low-hits", G_WORDS),
-            low_size: (1, 1),
+            low_size: (1, 1, false),
             full_buf: storage_buf(device, "full-hits", G_WORDS),
             mask_buf: storage_buf(device, "block-mask", 1),
             gbuf: storage_buf(device, "gbuf", G_WORDS),
             full_size: (0, 0),
+            gbuf_ghosts: false,
             palette_buf: storage_buf(device, "palette", 2),
             palette_by: None,
             marks_buf: storage_buf(device, "marks", 1),
@@ -425,28 +449,34 @@ impl GpuDisplay {
             pass_layout,
             colour_pipeline,
             outline_pipeline,
+            ghost_pipeline,
             highlight_pipeline,
             reprojector,
         }
     }
 
-    fn ensure_full(&mut self, w: u32, h: u32) {
-        if self.full_size == (w, h) {
+    fn ensure_full(&mut self, w: u32, h: u32, ghosts: bool) {
+        let size_changed = self.full_size != (w, h);
+        if !size_changed && self.gbuf_ghosts == ghosts {
             return;
         }
         let device = &self.render_state.device;
         let n = (w * h) as usize;
         let bx = w.div_ceil(8) as usize;
         let by = h.div_ceil(8) as usize;
-        self.full_buf = storage_buf(device, "full-hits", G_WORDS * n);
-        self.mask_buf = storage_buf(device, "block-mask", (bx * by).max(1));
-        self.gbuf = storage_buf(device, "gbuf", G_WORDS * n);
-        self.full_size = (w, h);
-        let mut renderer = self.render_state.renderer.write();
-        if let Some(old) = self.targets.take() {
-            old.free(&mut renderer);
+        let words_per = G_WORDS + if ghosts { GHOST_WORDS } else { 0 };
+        self.full_buf = storage_buf(device, "full-hits", words_per * n);
+        self.gbuf = storage_buf(device, "gbuf", words_per * n);
+        self.gbuf_ghosts = ghosts;
+        if size_changed {
+            self.mask_buf = storage_buf(device, "block-mask", (bx * by).max(1));
+            self.full_size = (w, h);
+            let mut renderer = self.render_state.renderer.write();
+            if let Some(old) = self.targets.take() {
+                old.free(&mut renderer);
+            }
+            self.targets = Some(Targets::new(device, &mut renderer, w, h));
         }
-        self.targets = Some(Targets::new(device, &mut renderer, w, h));
     }
 
     /// Upload a traced shot (either a low-res preview or a full-res / partial-block shot)
@@ -460,25 +490,38 @@ impl GpuDisplay {
         full_w: u32,
         full_h: u32,
         preview: bool,
+        has_ghosts: bool,
         filled: Option<&[bool]>,
         camera: &Camera,
     ) {
-        self.ensure_full(full_w, full_h);
+        self.ensure_full(full_w, full_h, has_ghosts);
         let device = &self.render_state.device;
         let queue = &self.render_state.queue;
         let bx = full_w.div_ceil(8) as usize;
         let by = full_h.div_ceil(8) as usize;
+        let words_per = G_WORDS + if has_ghosts { GHOST_WORDS } else { 0 };
 
         if preview {
-            if self.low_size != (shot_w, shot_h) {
-                self.low_buf = storage_buf(device, "low-hits", G_WORDS * (shot_w * shot_h) as usize);
-                self.low_size = (shot_w, shot_h);
+            if self.low_size != (shot_w, shot_h, has_ghosts) {
+                self.low_buf =
+                    storage_buf(device, "low-hits", words_per * (shot_w * shot_h) as usize);
+                self.low_size = (shot_w, shot_h, has_ghosts);
             }
             queue.write_buffer(&self.low_buf, 0, bytemuck::cast_slice(packed));
             // Clear block mask so resolve reads from `low_buf`.
             let zeros = vec![0u32; (bx * by).max(1)];
             queue.write_buffer(&self.mask_buf, 0, bytemuck::cast_slice(&zeros));
         } else {
+            // Ensure `low_buf` also has room for ghosts if a partial full-res chunk
+            // resolves unrefined blocks from `low_buf`.
+            if self.low_size.2 != has_ghosts {
+                self.low_buf = storage_buf(
+                    device,
+                    "low-hits",
+                    words_per * (self.low_size.0 * self.low_size.1) as usize,
+                );
+                self.low_size.2 = has_ghosts;
+            }
             // Full-res shot (complete or partial 8×8 blocks).
             if shot_w == full_w && shot_h == full_h {
                 queue.write_buffer(&self.full_buf, 0, bytemuck::cast_slice(packed));
@@ -508,7 +551,7 @@ impl GpuDisplay {
         cam_full.height = full_h as usize;
         let u = ResolveUniform {
             size: [full_w, full_h, self.low_size.0, self.low_size.1],
-            blocks: [bx as u32, 0, 0, 0],
+            blocks: [bx as u32, has_ghosts as u32, 0, 0],
             cam: Cam::new(&cam_full),
         };
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -630,8 +673,16 @@ impl GpuDisplay {
         desired_sized.height = h as usize;
         let do_reproject = reproject && !same_pose(&shown, &desired_sized);
         if do_reproject {
-            self.reprojector
-                .encode(device, &mut enc, &self.gbuf, w, h, &shown, &desired_sized);
+            self.reprojector.encode(
+                device,
+                &mut enc,
+                &self.gbuf,
+                w,
+                h,
+                self.gbuf_ghosts,
+                &shown,
+                &desired_sized,
+            );
         }
         let active_gbuf = if do_reproject {
             &self.reprojector.out
@@ -694,7 +745,32 @@ impl GpuDisplay {
             cur = next;
         }
 
-        // Pass 3: highlight (if anything is picked, selected, or hovered).
+        // Pass 3: ghost shells (when active, after outlines and before highlight).
+        if self.gbuf_ghosts {
+            let next = 1 - cur;
+            let ghost_params = [
+                [GHOST_ALPHA, GHOST_RIM, GHOST_MAX_ALPHA, 0.0],
+                [0.0; 4],
+                [0.0; 4],
+            ];
+            dispatch_pass(
+                device,
+                &mut enc,
+                &self.pass_layout,
+                &self.ghost_pipeline,
+                &FrameUniform::new(shade_cam, w, h, hovered, ghost_params),
+                active_gbuf,
+                &targets.views[cur],
+                &targets.views[next],
+                &self.palette_buf,
+                &self.marks_buf,
+                w,
+                h,
+            );
+            cur = next;
+        }
+
+        // Pass 4: highlight (if anything is picked, selected, or hovered).
         let has_sel = !picked_volumes.is_empty() || selected_volumes.is_some();
         if has_sel || hovered[0] != NONE {
             let next = 1 - cur;

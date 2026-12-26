@@ -61,6 +61,9 @@ pub fn render_rgb(paint: &Paint<'_>, hits: &Hits, camera: &Camera) -> Vec<u8> {
         };
         img.extend_from_slice(&c);
     }
+    if !hits.ghosts.is_empty() {
+        crate::ghost::overlay(paint, &hits.ghosts, camera, &mut img);
+    }
     img
 }
 
