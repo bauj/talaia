@@ -1921,11 +1921,17 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
             (vol.name.clone(), mname)
         };
         let short = short_name(&vname).to_string();
-        if ui.button(format!("Hide {short}")).clicked() {
+        if ui
+            .add(egui::Button::new(format!("Hide {short}")).shortcut_text("H"))
+            .clicked()
+        {
             doc.apply(Edit::HideRule(with_contents(Rule::Volumes(vec![vname.clone()]))));
             ui.close();
         }
-        if ui.button(format!("Isolate {short}")).clicked() {
+        if ui
+            .add(egui::Button::new(format!("Isolate {short}")).shortcut_text("Shift+H"))
+            .clicked()
+        {
             doc.apply(Edit::Isolate(Some(Rule::Volumes(vec![vname.clone()]))));
             ui.close();
         }
@@ -1934,7 +1940,10 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
                 doc.apply(Edit::UnghostRule(Rule::Volumes(vec![vname])));
                 ui.close();
             }
-        } else if ui.button(format!("Ghost {short}  G")).clicked() {
+        } else if ui
+            .add(egui::Button::new(format!("Ghost {short}")).shortcut_text("G"))
+            .clicked()
+        {
             doc.apply(Edit::GhostRule(Rule::Volumes(vec![vname])));
             ui.close();
         }
@@ -2001,11 +2010,18 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
         });
         ui.separator();
     }
-    if ui.button("Frame  F").clicked() {
+    if ui
+        .add(egui::Button::new("Frame").shortcut_text("F"))
+        .clicked()
+    {
         doc.frame_target();
         ui.close();
     }
-    if doc.scene.hiding.hides_more_than_air() && ui.button("Show all  Alt+H").clicked() {
+    if doc.scene.hiding.hides_more_than_air()
+        && ui
+            .add(egui::Button::new("Show all").shortcut_text("Alt+H"))
+            .clicked()
+    {
         doc.apply(Edit::ShowAll);
         ui.close();
     }
