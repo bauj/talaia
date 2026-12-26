@@ -4,9 +4,10 @@
 
 use talaia::geometry::VolumeKind;
 use talaia::view::short_name;
-use talaia::{Geometry, Status};
+use talaia::{Affine, Geometry, Status};
 use talaia_scene::CompiledHiding;
 
+use crate::document::GizmoFrame;
 use crate::pick::{Picked, instance_box, placements_of};
 
 /// What the inspector asks for.
@@ -29,6 +30,18 @@ pub enum Asked {
     Frame,
     /// Pin the picked point.
     Pin([f64; 3]),
+    /// Clone the minimal shared mother chain along the picked path.
+    MakeUnique,
+    /// Begin a live draft drag on placement `p` from an inspector DragValue.
+    BeginPlacementDrag(u32),
+    /// Update the active inspector DragValue drag to `Affine`.
+    StepPlacementDrag(Affine),
+    /// Commit the active inspector DragValue drag.
+    CommitPlacementDrag,
+    /// Apply a discrete typed placement transform edit.
+    SetPlacementTransform(u32, Affine),
+    /// Switch the 3D placement gizmo reference frame.
+    SetGizmoFrame(GizmoFrame),
 }
 
 fn row(ui: &mut egui::Ui, key: &str, value: impl Into<egui::WidgetText>) {
@@ -54,6 +67,8 @@ pub fn ui(
     g: &Geometry,
     picked: Option<&Picked>,
     hiding: &CompiledHiding,
+    gizmo_frame: GizmoFrame,
+    dragging: bool,
 ) -> Option<Asked> {
     let Some(pk) = picked else {
         ui.weak("Click a volume in either view to inspect it.");
@@ -221,23 +236,133 @@ pub fn ui(
             }
         }
 
-        if let Some(&p) = l.path.last() {
+        let edit_path = pk.edit_path();
+        if let Some(&p) = edit_path.last() {
             let pl = &g.placements[p as usize];
             ui.separator();
             ui.strong("Placement in its mother");
             row(ui, "name", format!("{} [{}]", pl.name, pl.copy_number));
-            // Mother → daughter, so the daughter's origin in the mother and its axes.
-            let inv = pl.transform.inverse();
-            row(ui, "origin", format!("{} mm", point(inv.apply([0.0; 3]))));
-            let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-                .map(|a| inv.apply_dir(a));
-            for (n, a) in ["x axis", "y axis", "z axis"].iter().zip(axes) {
-                row(
-                    ui,
-                    n,
-                    format!("{:.4}, {:.4}, {:.4}", a[0], a[1], a[2]),
-                );
+            let n_inst = g.placement_instance_count(p);
+            ui.horizontal_wrapped(|ui| {
+                if n_inst > 1 {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Affects {n_inst} instances"),
+                    );
+                    if ui
+                        .small_button("Make unique")
+                        .on_hover_text(
+                            "Clone the shared mother volume chain along this path so edits affect only this instance",
+                        )
+                        .clicked()
+                    {
+                        asked = Some(Asked::MakeUnique);
+                    }
+                } else {
+                    ui.weak("Affects 1 instance");
+                }
+            });
+
+            let mut pos = pl.transform.local_to_parent_origin();
+            let mut pos_changed = false;
+            let mut pos_drag_started = false;
+            let mut pos_drag_stopped = false;
+            let mut pos_dragged = false;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("pos (mm)").weak());
+                for (i, lbl) in ["x", "y", "z"].iter().enumerate() {
+                    let r = ui.add(
+                        egui::DragValue::new(&mut pos[i])
+                            .prefix(format!("{lbl}: "))
+                            .speed(0.5)
+                            .fixed_decimals(2),
+                    );
+                    if r.drag_started() {
+                        pos_drag_started = true;
+                    }
+                    if r.dragged() {
+                        pos_dragged = true;
+                    }
+                    if r.drag_stopped() {
+                        pos_drag_stopped = true;
+                    }
+                    if r.changed() {
+                        pos_changed = true;
+                    }
+                }
+            });
+            if pos_drag_started {
+                asked = Some(Asked::BeginPlacementDrag(p));
+            } else if pos_drag_stopped {
+                asked = Some(Asked::CommitPlacementDrag);
+            } else if pos_changed {
+                let new_tf = pl.transform.with_mother_translation(pos);
+                if pos_dragged || dragging {
+                    asked = Some(Asked::StepPlacementDrag(new_tf));
+                } else {
+                    asked = Some(Asked::SetPlacementTransform(p, new_tf));
+                }
             }
+
+            let mut rot = pl.transform.to_xyz_euler_deg();
+            let mut rot_changed = false;
+            let mut rot_drag_started = false;
+            let mut rot_drag_stopped = false;
+            let mut rot_dragged = false;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("rot (°)").weak());
+                for (i, lbl) in ["rx", "ry", "rz"].iter().enumerate() {
+                    let r = ui.add(
+                        egui::DragValue::new(&mut rot[i])
+                            .prefix(format!("{lbl}: "))
+                            .speed(0.5)
+                            .fixed_decimals(2),
+                    );
+                    if r.drag_started() {
+                        rot_drag_started = true;
+                    }
+                    if r.dragged() {
+                        rot_dragged = true;
+                    }
+                    if r.drag_stopped() {
+                        rot_drag_stopped = true;
+                    }
+                    if r.changed() {
+                        rot_changed = true;
+                    }
+                }
+            });
+            if rot_drag_started {
+                asked = Some(Asked::BeginPlacementDrag(p));
+            } else if rot_drag_stopped {
+                asked = Some(Asked::CommitPlacementDrag);
+            } else if rot_changed {
+                let new_tf = pl.transform.with_xyz_euler_deg(rot);
+                if rot_dragged || dragging {
+                    asked = Some(Asked::StepPlacementDrag(new_tf));
+                } else {
+                    asked = Some(Asked::SetPlacementTransform(p, new_tf));
+                }
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("gizmo").weak());
+                if ui
+                    .selectable_label(gizmo_frame == GizmoFrame::Mother, "Mother")
+                    .on_hover_text("Align 3D move/rotate handles to the mother volume's axes")
+                    .clicked()
+                {
+                    asked = Some(Asked::SetGizmoFrame(GizmoFrame::Mother));
+                }
+                if ui
+                    .selectable_label(gizmo_frame == GizmoFrame::Local, "Local")
+                    .on_hover_text("Align 3D move/rotate handles to the placement's own axes")
+                    .clicked()
+                {
+                    asked = Some(Asked::SetGizmoFrame(GizmoFrame::Local));
+                }
+            });
+
             if pl.many {
                 row(ui, "MANY", "yes");
             }

@@ -131,6 +131,8 @@ pub struct View3d {
     /// The full-resolution camera last asked for, when it changed, and whether its full
     /// batch was sent.
     asked: Option<Camera>,
+    /// Stay in preview until still (set by live-drag `set_geometry(..., true)`).
+    preview_only: bool,
     last_move: Instant,
     full_sent: bool,
     shot: Option<Arc<Shot>>,
@@ -174,6 +176,7 @@ impl View3d {
             generation: 0,
             shot_version: 0,
             asked: None,
+            preview_only: false,
             last_move: Instant::now() - STILL_DELAY,
             full_sent: false,
             shot: None,
@@ -213,6 +216,33 @@ impl View3d {
     pub fn set_hiding(&mut self, hiding: Arc<CompiledHiding>) {
         self.hiding = hiding;
         self.asked = None;
+    }
+
+    /// Update the geometry shown (after a draft step, commit, undo, or Make unique).
+    /// When `patch` is `Some` and the GPU backend is active, patches the GPU buffers in
+    /// place without re-uploading; otherwise swaps the CPU backend's geometry.
+    pub fn set_geometry(
+        &mut self,
+        g: Arc<Geometry>,
+        patch: Option<talaia::draft::DraftPatch>,
+        preview_only: bool,
+    ) {
+        self.g = g.clone();
+        if let Some(p) = patch {
+            self.backend.apply_patch(p);
+        }
+        self.backend.set_geometry(g);
+        self.asked = None;
+        self.preview_only = preview_only;
+        self.full_sent = false;
+        self.last_move = if preview_only {
+            Instant::now()
+        } else {
+            Instant::now() - STILL_DELAY
+        };
+        if let Some(r) = &self.repaint {
+            r.request_repaint();
+        }
     }
 
     /// Notices to show (a backend that failed), taken.
@@ -303,11 +333,12 @@ impl View3d {
                 hiding: self.hiding.clone(),
             });
             self.asked = Some(camera);
-            self.last_move = if first {
+            self.last_move = if first && !self.preview_only {
                 Instant::now() - STILL_DELAY
             } else {
                 Instant::now()
             };
+            self.preview_only = false;
             self.full_sent = false;
         } else if !self.full_sent {
             let elapsed = self.last_move.elapsed();

@@ -15,6 +15,7 @@ use talaia_scene::open::MaterialSource;
 
 use crate::cuts::{self, CutState};
 use crate::document::{BackendChoice, Document, Where, with_contents};
+use crate::edit::PlacementGizmo;
 use crate::handles::{CutHandles, Proj};
 use crate::loading::{self, LoadOutcome, Loading, RootChoice};
 use crate::places::{self, PlacesAction};
@@ -85,6 +86,7 @@ pub struct ViewerApp {
     settings: Settings,
     sidebar: SidebarState,
     cut_handles: CutHandles,
+    placement_gizmo: PlacementGizmo,
     /// View state queued to apply once the geometry currently loading finishes opening.
     pending_state: Option<(PathBuf, ViewState)>,
     screenshot_asked: bool,
@@ -139,6 +141,7 @@ impl ViewerApp {
             settings,
             sidebar: SidebarState::default(),
             cut_handles: CutHandles::default(),
+            placement_gizmo: PlacementGizmo::default(),
             pending_state: None,
             screenshot_asked: false,
             orbit_phase: OrbitPhase::Waiting,
@@ -561,14 +564,14 @@ impl ViewerApp {
                 });
                 if let Screen::Ready(doc) = &mut self.screen {
                     ui.menu_button("Edit", |ui| {
-                        let u = doc.history.undo_name().map(|n| format!("Undo {n}"));
+                        let u = doc.undo_name().map(|n| format!("Undo {n}"));
                         if ui
                             .add_enabled(u.is_some(), egui::Button::new(u.unwrap_or("Undo".into())))
                             .clicked()
                         {
                             doc.undo();
                         }
-                        let r = doc.history.redo_name().map(|n| format!("Redo {n}"));
+                        let r = doc.redo_name().map(|n| format!("Redo {n}"));
                         if ui
                             .add_enabled(r.is_some(), egui::Button::new(r.unwrap_or("Redo".into())))
                             .clicked()
@@ -656,8 +659,8 @@ impl ViewerApp {
         let Screen::Ready(doc) = &mut self.screen else {
             return;
         };
-        // Shortcuts (undo/redo, Esc, Hide/Isolate/Show all, Frame, Ruler, Sidebar).
-        let (undo, redo, esc, toggle_sb, key_h, key_shift_h, key_alt_h, key_g, key_f, key_m) =
+        // Shortcuts (undo/redo, Esc, Hide/Isolate/Show all, Frame, Move, Ruler, Sidebar).
+        let (undo, redo, esc, toggle_sb, key_h, key_shift_h, key_alt_h, key_g, key_f, key_t, key_m) =
             ctx.input(|i| {
                 (
                     i.key_pressed(egui::Key::Z) && i.modifiers.command && !i.modifiers.shift,
@@ -685,6 +688,10 @@ impl ViewerApp {
                         && !i.modifiers.command
                         && !i.modifiers.shift
                         && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::T)
+                        && !i.modifiers.command
+                        && !i.modifiers.shift
+                        && !i.modifiers.alt,
                     i.key_pressed(egui::Key::M)
                         && !i.modifiers.command
                         && !i.modifiers.shift
@@ -704,9 +711,12 @@ impl ViewerApp {
                 doc.redo();
             }
             if esc {
-                if doc.ruler_anchor.is_some() {
+                if self.placement_gizmo.dragging() || doc.is_dragging_placement() {
+                    self.placement_gizmo.cancel(doc);
+                    doc.cancel_placement_drag();
+                } else if doc.ruler_anchor.is_some() {
                     doc.ruler_anchor = None;
-                } else if doc.tool == Tool::Ruler {
+                } else if doc.tool != Tool::Select {
                     doc.tool = Tool::Select;
                 } else if doc.cut_selected.is_some() || doc.slice_selected {
                     doc.select_cut(None);
@@ -715,6 +725,9 @@ impl ViewerApp {
                     doc.clear_pick();
                     doc.clear_selection();
                 }
+            }
+            if key_t {
+                doc.tool = Tool::Move;
             }
             if key_m {
                 doc.tool = Tool::Ruler;
@@ -750,6 +763,16 @@ impl ViewerApp {
                     .clicked()
                 {
                     doc.tool = Tool::Select;
+                    doc.ruler_anchor = None;
+                }
+                if ui
+                    .selectable_label(doc.tool == Tool::Move, "Move")
+                    .on_hover_text(
+                        "Move/rotate tool (T): drag 3D arrows/rings or drag in the slice",
+                    )
+                    .clicked()
+                {
+                    doc.tool = Tool::Move;
                     doc.ruler_anchor = None;
                 }
                 if ui
@@ -958,9 +981,14 @@ impl ViewerApp {
             .default_size(self.settings.inspector_width.unwrap_or(320.0))
             .show(ui, |ui| {
                 ui.add_space(4.0);
-                if let Some(asked) =
-                    inspector::ui(ui, &doc.g, doc.picked.as_ref(), &doc.compiled_hiding)
-                {
+                if let Some(asked) = inspector::ui(
+                    ui,
+                    &doc.g,
+                    doc.picked.as_ref(),
+                    &doc.compiled_hiding,
+                    doc.gizmo_frame,
+                    doc.is_dragging_placement(),
+                ) {
                     match asked {
                         inspector::Asked::Ancestor(n) => doc.pick_ancestor(n),
                         inspector::Asked::HideVolume(name) => {
@@ -983,6 +1011,14 @@ impl ViewerApp {
                         }
                         inspector::Asked::Frame => doc.frame_target(),
                         inspector::Asked::Pin(pt) => doc.add_pin(pt),
+                        inspector::Asked::MakeUnique => doc.make_unique_picked(),
+                        inspector::Asked::BeginPlacementDrag(p) => doc.begin_placement_drag(p),
+                        inspector::Asked::StepPlacementDrag(tf) => doc.step_placement_drag(tf),
+                        inspector::Asked::CommitPlacementDrag => doc.commit_placement_drag(),
+                        inspector::Asked::SetPlacementTransform(p, tf) => {
+                            doc.set_placement_transform(p, tf);
+                        }
+                        inspector::Asked::SetGizmoFrame(f) => doc.gizmo_frame = f,
                     }
                 }
             });
@@ -990,6 +1026,7 @@ impl ViewerApp {
         // The views.
         let maximised = &mut self.maximised;
         let cut_handles = &mut self.cut_handles;
+        let placement_gizmo = &mut self.placement_gizmo;
         egui::CentralPanel::default_margins().show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();
             let gap = 4.0;
@@ -1017,11 +1054,11 @@ impl ViewerApp {
             }
             if let Some(r) = left {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-                view3d_ui(&mut child, doc, cut_handles, maximised);
+                view3d_ui(&mut child, doc, cut_handles, placement_gizmo, maximised);
             }
             if let Some(r) = right {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-                slice_ui(&mut child, doc, maximised);
+                slice_ui(&mut child, doc, placement_gizmo, maximised);
             }
         });
         ruler::window(ctx, doc);
@@ -1541,6 +1578,7 @@ fn view3d_ui(
     ui: &mut egui::Ui,
     doc: &mut Document,
     cut_handles: &mut CutHandles,
+    placement_gizmo: &mut PlacementGizmo,
     maximised: &mut Option<Where>,
 ) {
     let mut fit = false;
@@ -1585,7 +1623,7 @@ fn view3d_ui(
             rect,
             ppp,
         };
-        cut_handles.input(&proj, &response, doc)
+        placement_gizmo.input_3d(&proj, &response, doc) || cut_handles.input(&proj, &response, doc)
     } else {
         false
     };
@@ -1605,7 +1643,7 @@ fn view3d_ui(
             doc.hovered = None;
         }
         match doc.tool {
-            Tool::Select => {
+            Tool::Select | Tool::Move => {
                 if response.clicked_by(egui::PointerButton::Primary)
                     && let Some((i, j)) =
                         response.interact_pointer_pos().and_then(|p| proj.pixel(p))
@@ -1676,6 +1714,8 @@ fn view3d_ui(
     doc.view3d.frame(&painter, rect, cam.clone(), look);
     // Cut outlines, 3D slice plane rectangle, and interactive handles.
     cut_handles.overlay(&proj, &response, doc, &painter);
+    // 3D placement move/rotate gizmo (when Move tool is active).
+    placement_gizmo.overlay_3d(&proj, &response, doc, &painter);
     // Found problem boxes and slice-seen overlap markers (when enabled).
     problems::draw_overlay(&proj, doc, &painter);
     // Ruler line, boundary ticks, and live preview.
@@ -1720,7 +1760,12 @@ fn view3d_ui(
     }
 }
 
-fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>) {
+fn slice_ui(
+    ui: &mut egui::Ui,
+    doc: &mut Document,
+    placement_gizmo: &mut PlacementGizmo,
+    maximised: &mut Option<Where>,
+) {
     let rect = ui.available_rect_before_wrap();
     let aspect = (rect.width() / rect.height().max(1.0)) as f64;
     let mut moving = false;
@@ -1879,6 +1924,9 @@ fn slice_ui(ui: &mut egui::Ui, doc: &mut Document, maximised: &mut Option<Where>
             if let Some(p) = events.clicked {
                 doc.pick_slice(p, true);
             }
+        }
+        Tool::Move => {
+            placement_gizmo.input_slice(&events, doc);
         }
         Tool::Ruler => match doc.ruler_mode {
             RulerMode::TwoPoints => {

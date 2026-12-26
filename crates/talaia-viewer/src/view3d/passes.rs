@@ -310,7 +310,7 @@ pub struct GpuDisplay {
     gbuf_ghosts: bool,
     /// Per-volume palette and selection bitmask.
     palette_buf: wgpu::Buffer,
-    palette_by: Option<ColourBy>,
+    palette_by: Option<(ColourBy, usize)>,
     marks_buf: wgpu::Buffer,
     marks_key: (Vec<u32>, u64),
     targets: Option<Targets>,
@@ -642,15 +642,16 @@ impl GpuDisplay {
         let device = &self.render_state.device;
         let queue = &self.render_state.queue;
 
-        // Upload palette only when colouring mode changes.
-        if self.palette_by != Some(by) {
+        // Upload palette when colouring mode or volume count changes (e.g. Make unique).
+        let pkey = (by, g.volumes.len());
+        if self.palette_by != Some(pkey) {
             let pal = build_palette(g, looks, by);
             self.palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("palette"),
                 contents: bytemuck::cast_slice(&pal),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-            self.palette_by = Some(by);
+            self.palette_by = Some(pkey);
         }
 
         // Upload selection bitmask only when pick/selection changes.

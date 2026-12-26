@@ -87,7 +87,12 @@ pub struct GpuGeometry {
     pub(crate) n_volumes: usize,
     /// Where each part of the pool starts (`Params`, in its order).
     pub(crate) offsets: [u32; 11],
-    pub(crate) world_box: talaia::Aabb,
+    pub(crate) pool_shift: u32,
+    pub(crate) level_entries_start: Vec<u32>,
+    pub(crate) level_bvh_nodes_start: Vec<u32>,
+    pub(crate) level_bvh_items_start: Vec<u32>,
+    pub(crate) level_grid_root: Vec<u32>,
+    pub(crate) world_box: std::sync::Mutex<talaia::Aabb>,
     pub(crate) pool: Vec<wgpu::Buffer>,
     /// A word bound to each pool binding the geometry leaves unused.
     pub(crate) spare: Vec<wgpu::Buffer>,

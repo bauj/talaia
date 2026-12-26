@@ -28,6 +28,7 @@ use crate::slice::{Frame, SliceState};
 pub enum Tool {
     #[default]
     Select,
+    Move,
     Ruler,
 }
 

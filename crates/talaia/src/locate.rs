@@ -92,7 +92,7 @@ pub struct Level {
 }
 
 impl Level {
-    fn build(g: &Geometry, v: u32, mode: GridMode) -> Level {
+    pub(crate) fn build(g: &Geometry, v: u32, mode: GridMode) -> Level {
         let mut l = Level::default();
         let mut boxes = Vec::new();
         let mut to_local = Vec::new();
@@ -294,7 +294,7 @@ fn flatten(
 pub struct Search {
     pub(crate) levels: Vec<Level>,
     /// Index in `levels` per volume; [`NONE`] for assemblies other than the world.
-    of_volume: Vec<u32>,
+    pub(crate) of_volume: Vec<u32>,
 }
 
 impl Search {

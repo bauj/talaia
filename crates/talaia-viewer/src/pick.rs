@@ -21,20 +21,24 @@ pub struct Picked {
 
 impl Picked {
     fn new(g: &Geometry, label: Label, point: Vec3, normal: Option<Vec3>) -> Picked {
-        let box_path = if label.status == Status::Inside {
-            Some(label.path.as_slice())
-        } else if label.status == Status::Overlap {
-            label.involved.first().map(Vec::as_slice)
-        } else {
-            None
-        };
-        let world_box = box_path.and_then(|p| instance_box(g, p));
+        let ep = edit_path_of(&label);
+        let world_box = (!ep.is_empty() || label.status == Status::Inside)
+            .then(|| instance_box(g, &ep))
+            .flatten();
         Picked {
             label,
             point,
             normal,
             world_box,
         }
+    }
+
+    /// Full placement path from the world to the instance being inspected or edited:
+    /// `label.path` when `Status::Inside`, or `label.path + label.involved[0]` when
+    /// `Status::Overlap` (so clicking an overlap targets the overlapping daughter, not
+    /// its mother envelope).
+    pub fn edit_path(&self) -> Vec<u32> {
+        edit_path_of(&self.label)
     }
 
     /// The volume holding the point, when inside one (or the first overlapping daughter
@@ -63,6 +67,17 @@ impl Picked {
         }
         out
     }
+}
+
+fn edit_path_of(label: &Label) -> Vec<u32> {
+    if label.status == Status::Overlap
+        && let Some(first) = label.involved.first()
+    {
+        let mut full = label.path.clone();
+        full.extend_from_slice(first);
+        return full;
+    }
+    label.path.clone()
 }
 
 /// The first visible hit through pixel `(i, j)` of `camera`, with what the 3D view

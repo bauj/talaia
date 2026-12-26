@@ -269,6 +269,10 @@ impl History {
     pub fn redo_name(&self) -> Option<&str> {
         self.redo.last().map(|r| r.1.as_str())
     }
+
+    pub fn clear_redo(&mut self) {
+        self.redo.clear();
+    }
 }
 
 #[cfg(test)]

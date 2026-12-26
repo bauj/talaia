@@ -10,6 +10,7 @@
 pub mod bbox;
 pub mod bvh;
 pub mod check;
+pub mod draft;
 pub mod edges;
 pub mod export;
 pub mod expr;

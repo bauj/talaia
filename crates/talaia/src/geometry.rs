@@ -182,6 +182,25 @@ impl Geometry {
     pub fn first_placement(&self, v: u32) -> u32 {
         self.volumes[v as usize].placements.start
     }
+
+    /// How many physical instances of logical volume `v` exist below the world.
+    pub fn instance_count(&self, v: u32) -> u64 {
+        self.instance_ids()
+            .of_volume(v)
+            .map_or(0, |r| r.end - r.start)
+    }
+
+    /// How many physical instances are affected by editing placement `p` (accounts for
+    /// both repeated mothers and division cells sharing a placement range).
+    pub fn placement_instance_count(&self, p: u32) -> u64 {
+        let mut total = 0u64;
+        for (v, vol) in self.volumes.iter().enumerate() {
+            if vol.placements.start <= p && p < vol.placements.end {
+                total = total.saturating_add(self.instance_count(v as u32));
+            }
+        }
+        total
+    }
 }
 
 /// Builds a [`Geometry`]. Solids, volumes and materials are numbered in the order they

@@ -265,6 +265,8 @@ pub struct SliceEvents {
     pub clicked: Option<Vec3>,
     /// A left drag started there.
     pub drag_started: Option<Vec3>,
+    /// A left drag is currently at this point.
+    pub dragged: Option<Vec3>,
     /// A left drag ended there.
     pub drag_stopped: Option<Vec3>,
     /// A right click there (for the context menu).
@@ -428,6 +430,15 @@ impl SliceView {
         }
     }
 
+    /// Update the geometry traced by the slice view (after a draft step, commit, undo,
+    /// or Make unique).
+    pub fn set_geometry(&mut self, g: Arc<Geometry>) {
+        self.g = g;
+        self.asked = None;
+        self.full_sent = false;
+        self.ctx.request_repaint();
+    }
+
     /// Centre the slice on `b` (keeping the current plane orientation).
     pub fn frame_box(&mut self, b: &Aabb, aspect: f64) {
         let f = self.state.frame();
@@ -556,6 +567,11 @@ impl SliceView {
             && let Some(pos) = response.interact_pointer_pos()
         {
             events.drag_started = Some(self.state.point(to_plane(pos, &self.state)));
+        }
+        if response.dragged_by(egui::PointerButton::Primary)
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            events.dragged = Some(self.state.point(to_plane(pos, &self.state)));
         }
         if response.drag_stopped_by(egui::PointerButton::Primary)
             && let Some(pos) = response.interact_pointer_pos()

@@ -69,12 +69,17 @@ pub trait TraceBackend {
     fn poll(&mut self) -> Vec<Landed>;
     /// A batch is in flight or waiting.
     fn busy(&self) -> bool;
+    /// Apply an in-place GPU draft patch before the next trace batch (GPU backend).
+    fn apply_patch(&mut self, _patch: talaia::draft::DraftPatch) {}
+    /// Swap the CPU geometry used for subsequent traces (CPU backend).
+    fn set_geometry(&mut self, _g: Arc<Geometry>) {}
 }
 
 /// The slot a worker takes its next batch from.
 #[derive(Default)]
 struct Slot {
     waiting: Option<Batch>,
+    pending_patch: Option<talaia::draft::DraftPatch>,
     in_flight: bool,
     closed: bool,
 }
@@ -192,16 +197,20 @@ impl Drop for Worker {
 /// and vacuum see-through, as `talaia render`).
 pub struct CpuBackend {
     worker: Worker,
+    geom: Arc<Mutex<Arc<Geometry>>>,
 }
 
 impl CpuBackend {
     pub fn new(g: Arc<Geometry>, repaint: Option<egui::Context>) -> CpuBackend {
+        let geom = Arc::new(Mutex::new(g));
+        let g_slot = geom.clone();
         let worker = Worker::new("cpu-trace", repaint, move |b: &Batch| {
+            let g = g_slot.lock().expect("cpu geom").clone();
             let hits = b.hiding.with_visibility(&g, |vis| g.render(&b.camera, vis))?;
             let packed = pack_cpu_hits(&g, &hits);
             Ok((hits, packed))
         });
-        CpuBackend { worker }
+        CpuBackend { worker, geom }
     }
 }
 
@@ -223,6 +232,9 @@ impl TraceBackend for CpuBackend {
     }
     fn busy(&self) -> bool {
         self.worker.busy()
+    }
+    fn set_geometry(&mut self, g: Arc<Geometry>) {
+        *self.geom.lock().expect("cpu geom") = g;
     }
 }
 
@@ -356,19 +368,29 @@ impl GpuBackend {
             .name("gpu-trace".into())
             .spawn(move || {
                 loop {
-                    let batch = {
+                    let (batch, patch) = {
                         let mut slot = s.slot.lock().expect("slot");
                         loop {
                             if slot.closed {
                                 return;
                             }
                             if let Some(b) = slot.waiting.take() {
+                                let p = slot.pending_patch.take();
                                 slot.in_flight = true;
-                                break b;
+                                break (b, p);
+                            }
+                            if let Some(p) = slot.pending_patch.take() {
+                                drop(slot);
+                                gg.patch(&gpu, &p);
+                                slot = s.slot.lock().expect("slot");
+                                continue;
                             }
                             slot = s.wake.wait(slot).expect("slot");
                         }
                     };
+                    if let Some(p) = patch {
+                        gg.patch(&gpu, &p);
+                    }
                     let failed = run_gpu_batch(&gpu, &gg, &s, &tx, &repaint, batch);
                     s.slot.lock().expect("slot").in_flight = false;
                     if failed {
@@ -383,7 +405,7 @@ impl GpuBackend {
 
 fn should_abort(s: &Shared) -> bool {
     let slot = s.slot.lock().expect("slot");
-    slot.closed || slot.waiting.is_some()
+    slot.closed || slot.waiting.is_some() || slot.pending_patch.is_some()
 }
 
 fn send_landed(
@@ -419,7 +441,7 @@ fn run_gpu_batch(
     if batch.preview {
         let mut slices = 4usize;
         loop {
-            if should_abort(s) {
+            if s.slot.lock().expect("slot").closed {
                 return false;
             }
             let prog = match job.step(gpu, slices) {
@@ -572,6 +594,10 @@ impl TraceBackend for GpuBackend {
     fn busy(&self) -> bool {
         let slot = self.shared.slot.lock().expect("slot");
         slot.in_flight || slot.waiting.is_some()
+    }
+    fn apply_patch(&mut self, patch: talaia::draft::DraftPatch) {
+        self.shared.slot.lock().expect("slot").pending_patch = Some(patch);
+        self.shared.wake.notify_one();
     }
 }
 

@@ -244,6 +244,140 @@ impl Affine {
     pub fn det(&self) -> f64 {
         det(&self.lin)
     }
+
+    /// The daughter's origin in the parent (mother) frame: `self⁻¹(0)`.
+    #[inline]
+    pub fn local_to_parent_origin(&self) -> Vec3 {
+        self.inverse().disp
+    }
+
+    /// A copy of this transform whose daughter origin in the mother frame is `pos`,
+    /// preserving the linear part (rotation, reflection, or scale).
+    pub fn with_mother_translation(&self, pos: Vec3) -> Affine {
+        let disp = [
+            -dot(self.lin[0], pos),
+            -dot(self.lin[1], pos),
+            -dot(self.lin[2], pos),
+        ];
+        Affine { disp, ..*self }
+    }
+
+    /// Rotate the daughter in place about its own origin by `angle_rad` (right-handed)
+    /// around `axis_mother` (in mother coordinates), preserving any reflection or scale.
+    pub fn rotate_around_axis(&self, axis_mother: Vec3, angle_rad: f64) -> Affine {
+        let len = norm(axis_mother);
+        if len == 0.0 || angle_rad == 0.0 {
+            return *self;
+        }
+        let u = scale(axis_mother, 1.0 / len);
+        let r_delta = rotation_rad(u, angle_rad);
+        let r_delta_t = transpose(&r_delta);
+        let pos = self.local_to_parent_origin();
+        let lin = mul(&self.lin, &r_delta_t);
+        let inv = mul(&r_delta, &self.inv);
+        let disp = [-dot(lin[0], pos), -dot(lin[1], pos), -dot(lin[2], pos)];
+        Affine {
+            lin,
+            disp,
+            inv,
+            kind: self.kind,
+        }
+    }
+
+    /// Extract GDML-convention XYZ Euler angles `(rx, ry, rz)` in degrees from the
+    /// rotation part of this transform (`R = Rz(rz) · Ry(ry) · Rx(rx)` for a rigid
+    /// placement, matching `design.md` §5).
+    pub fn to_xyz_euler_deg(&self) -> Vec3 {
+        let r = self.rotation_part();
+        let sb = (-r[2][0]).clamp(-1.0, 1.0);
+        let b = sb.asin();
+        let (a, c) = if b.cos().abs() > 1e-12 {
+            (r[2][1].atan2(r[2][2]), r[1][0].atan2(r[0][0]))
+        } else {
+            ((-r[1][2]).atan2(r[1][1]), 0.0)
+        };
+        [a.to_degrees(), b.to_degrees(), c.to_degrees()]
+    }
+
+    /// Replace the rotation part with GDML-convention XYZ Euler angles `(rx, ry, rz)` in
+    /// degrees while keeping the daughter's origin in the mother frame (and any
+    /// reflection/scale factor) intact.
+    pub fn with_xyz_euler_deg(&self, euler_deg: Vec3) -> Affine {
+        let pos = self.local_to_parent_origin();
+        let r_new = euler_xyz_matrix(euler_deg);
+        let (lin, inv) = match self.kind {
+            Kind::Rigid => (r_new, transpose(&r_new)),
+            Kind::Reflection => {
+                // `self.lin = S · R_old`, where `S = diag(-1, 1, 1)` flips row 0.
+                let lin = [scale(r_new[0], -1.0), r_new[1], r_new[2]];
+                (lin, transpose(&lin))
+            }
+            Kind::General => {
+                let r_old = self.rotation_part();
+                let delta = mul(&transpose(&r_old), &r_new);
+                let lin = mul(&self.lin, &delta);
+                let inv = mul(&transpose(&delta), &self.inv);
+                (lin, inv)
+            }
+        };
+        let disp = [-dot(lin[0], pos), -dot(lin[1], pos), -dot(lin[2], pos)];
+        Affine {
+            lin,
+            disp,
+            inv,
+            kind: self.kind,
+        }
+    }
+
+    /// Pure orthonormal rotation matrix (`det = +1`) extracted from `self.lin`.
+    fn rotation_part(&self) -> [Vec3; 3] {
+        match self.kind {
+            Kind::Rigid => self.lin,
+            Kind::Reflection => [scale(self.lin[0], -1.0), self.lin[1], self.lin[2]],
+            Kind::General => {
+                let mut m = self.lin;
+                if det(&m) < 0.0 {
+                    m[0] = scale(m[0], -1.0);
+                }
+                orthonormalize(&m, false)
+            }
+        }
+    }
+}
+
+/// GDML rotation matrix `R = Rz(rz) · Ry(ry) · Rx(rx)` for angles in degrees.
+pub fn euler_xyz_matrix(deg: Vec3) -> [Vec3; 3] {
+    let (sa, ca) = deg[0].to_radians().sin_cos();
+    let (sb, cb) = deg[1].to_radians().sin_cos();
+    let (sc, cc) = deg[2].to_radians().sin_cos();
+    [
+        [cb * cc, sa * sb * cc - ca * sc, ca * sb * cc + sa * sc],
+        [cb * sc, sa * sb * sc + ca * cc, ca * sb * sc - sa * cc],
+        [-sb, sa * cb, ca * cb],
+    ]
+}
+
+/// Rotation by `rad` radians about unit axis `u` (right-handed).
+fn rotation_rad(u: Vec3, rad: f64) -> [Vec3; 3] {
+    let (s, c) = rad.sin_cos();
+    let k = 1.0 - c;
+    [
+        [
+            c + u[0] * u[0] * k,
+            u[0] * u[1] * k - u[2] * s,
+            u[0] * u[2] * k + u[1] * s,
+        ],
+        [
+            u[1] * u[0] * k + u[2] * s,
+            c + u[1] * u[1] * k,
+            u[1] * u[2] * k - u[0] * s,
+        ],
+        [
+            u[2] * u[0] * k - u[1] * s,
+            u[2] * u[1] * k + u[0] * s,
+            c + u[2] * u[2] * k,
+        ],
+    ]
 }
 
 fn det(m: &[Vec3; 3]) -> f64 {

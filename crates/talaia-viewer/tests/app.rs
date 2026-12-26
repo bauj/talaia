@@ -789,3 +789,127 @@ fn ghost_shading_ui_undo_and_view_file() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn placement_editing_move_make_unique_and_undo() {
+    let _one = serial();
+    let path = test_data("talaia-root/tests/data/rootgeom.talaia.json");
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 650.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(
+                cc,
+                Some(path.clone()),
+                BackendChoice::Cpu,
+                DevOptions {
+                    root_materials: Some(talaia_scene::open::MaterialSource::Material),
+                    ..Default::default()
+                },
+            )
+        });
+    step_until(&mut h, "geometry to open", |a| {
+        a.document().is_some() || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+    let ctrl = egui::Modifiers::COMMAND;
+
+    // Pick a placement inside a repeated mother (rootgeom has 4 REPLICA copies).
+    let shared_path: Vec<u32> = {
+        let doc = h.state().document().unwrap();
+        let g = &doc.g;
+        let mut found = None;
+        for p0 in g.volumes[g.world as usize].placements.clone() {
+            let v1 = g.placements[p0 as usize].volume;
+            for p1 in g.volumes[v1 as usize].placements.clone() {
+                if g.placement_instance_count(p1) > 1 {
+                    found = Some(vec![p0, p1]);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        found.expect("expected a shared placement in rootgeom")
+    };
+
+    {
+        let doc = h.state_mut().document_mut().unwrap();
+        let label = talaia::Label {
+            status: talaia::Status::Inside,
+            path: shared_path.clone(),
+            involved: Vec::new(),
+        };
+        let world_box = talaia_viewer::pick::instance_box(&doc.g, &shared_path);
+        doc.picked = Some(talaia_viewer::pick::Picked {
+            point: world_box.map_or([0.0; 3], |b| b.center()),
+            label,
+            world_box,
+            normal: None,
+        });
+    }
+    h.run_steps(2);
+
+    // Click "Make unique" in the inspector.
+    h.get_by_label("Make unique").click();
+    h.run_steps(2);
+    let (unique_p, orig_tf) = {
+        let doc = h.state().document().unwrap();
+        let pk = doc.picked.as_ref().unwrap();
+        let p = *pk.label.path.last().unwrap();
+        assert_eq!(doc.g.placement_instance_count(p), 1);
+        assert!(
+            doc.undo_name().is_some_and(|n| n.starts_with("make unique")),
+            "undo_name = {:?}",
+            doc.undo_name()
+        );
+        (p, doc.g.placements[p as usize].transform)
+    };
+
+    // Switch to Move tool via T shortcut.
+    shortcut(&mut h, egui::Key::T, egui::Modifiers::NONE);
+    assert_eq!(
+        h.state().document().unwrap().tool,
+        talaia_viewer::ruler::Tool::Move
+    );
+
+    // Move the unique placement by +25 mm in X and +30° around Z.
+    let orig_pos = orig_tf.local_to_parent_origin();
+    let moved_tf = orig_tf
+        .with_mother_translation([orig_pos[0] + 25.0, orig_pos[1], orig_pos[2]])
+        .rotate_around_axis([0.0, 0.0, 1.0], 30.0f64.to_radians());
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .set_placement_transform(unique_p, moved_tf);
+    h.run_steps(2);
+    assert_eq!(
+        h.state().document().unwrap().g.placements[unique_p as usize].transform,
+        moved_tf
+    );
+
+    // Undo move -> restores orig_tf; undo make unique -> restores shared count > 1.
+    shortcut(&mut h, egui::Key::Z, ctrl);
+    h.step();
+    assert_eq!(
+        h.state().document().unwrap().g.placements[unique_p as usize].transform,
+        orig_tf
+    );
+    shortcut(&mut h, egui::Key::Z, ctrl);
+    h.step();
+    {
+        let doc = h.state().document().unwrap();
+        let p = *doc.picked.as_ref().unwrap().label.path.last().unwrap();
+        assert!(doc.g.placement_instance_count(p) > 1);
+    }
+
+    // Redo make unique + redo move -> restores moved_tf.
+    shortcut(&mut h, egui::Key::Y, ctrl);
+    h.step();
+    shortcut(&mut h, egui::Key::Y, ctrl);
+    h.step();
+    assert_eq!(
+        h.state().document().unwrap().g.placements[unique_p as usize].transform,
+        moved_tf
+    );
+}

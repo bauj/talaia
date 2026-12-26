@@ -504,11 +504,37 @@ impl GpuGeometry {
                 "the GPU cannot compile the renderer: {e}"
             )));
         }
+        let level_entries_start: Vec<u32> = e.levels.iter().map(|l| l.entries.start).collect();
+        let level_bvh_nodes_start: Vec<u32> = e.levels.iter().map(|l| l.bvh_root).collect();
+        let level_grid_root: Vec<u32> = e.levels.iter().map(|l| l.grid_root).collect();
+        let mut level_bvh_items_start = vec![NONE; e.levels.len()];
+        for (li, l) in e.levels.iter().enumerate() {
+            if l.bvh_root == NONE {
+                continue;
+            }
+            let end = e.levels[li + 1..]
+                .iter()
+                .find_map(|nxt| (nxt.bvh_root != NONE).then_some(nxt.bvh_root))
+                .unwrap_or(e.bvh_nodes.len() as u32);
+            if let Some(min_start) = e.bvh_nodes[l.bvh_root as usize..end as usize]
+                .iter()
+                .filter(|n| n.count > 0)
+                .map(|n| n.start)
+                .min()
+            {
+                level_bvh_items_start[li] = min_start;
+            }
+        }
         Ok(GpuGeometry {
             n_entries: e.entries.len(),
             n_volumes: e.volumes.len(),
             offsets: packed.offsets,
-            world_box: e.world_box,
+            pool_shift: shift,
+            level_entries_start,
+            level_bvh_nodes_start,
+            level_bvh_items_start,
+            level_grid_root,
+            world_box: std::sync::Mutex::new(e.world_box),
             pool,
             spare,
             vis: std::sync::Mutex::new(std::sync::Arc::new(Vis {
@@ -538,6 +564,83 @@ impl GpuGeometry {
             tail_work: crate::TAIL_WORK,
             capacity: crate::CAPACITY,
         })
+    }
+
+    /// Write a [`talaia::draft::DraftPatch`] into the uploaded pool buffers in place:
+    /// no full re-upload and no shader recompile (`llevant` decision 0011).
+    pub fn patch(&self, gpu: &Gpu, patch: &talaia::draft::DraftPatch) {
+        let write_words = |at: usize, words: &[u32]| {
+            let mut done = 0;
+            while done < words.len() {
+                let idx = at + done;
+                let chunk = idx >> self.pool_shift;
+                let off = idx & ((1usize << self.pool_shift) - 1);
+                let n = ((1usize << self.pool_shift) - off).min(words.len() - done);
+                gpu.queue.write_buffer(
+                    &self.pool[chunk],
+                    4 * off as u64,
+                    bytemuck::cast_slice(&words[done..done + n]),
+                );
+                done += n;
+            }
+        };
+
+        let mut buf = Vec::with_capacity(24);
+        for lp in &patch.levels {
+            let li = lp.level as usize;
+            // 1. Level `grid_root` (word +9 of the level record).
+            let grid_root = if patch.restore_grid {
+                self.level_grid_root[li]
+            } else {
+                NONE
+            };
+            let lvl_grid_at = self.offsets[3] as usize + li * LEVEL_WORDS + 9;
+            write_words(lvl_grid_at, &[grid_root]);
+
+            // 2. Affected entries: bbox (+0..6) and transform (+10..22).
+            let e_base = self.level_entries_start[li] as usize;
+            for &(local_idx, bbox, tf) in &lp.entries {
+                let base = self.offsets[4] as usize + (e_base + local_idx as usize) * ENTRY_WORDS;
+                buf.clear();
+                push_box(&mut buf, &bbox);
+                write_words(base, &buf);
+                buf.clear();
+                for row in tf.lin() {
+                    push_f32(&mut buf, row);
+                }
+                push_f32(&mut buf, &tf.disp());
+                write_words(base + 10, &buf);
+            }
+
+            // 3. Affected BVH items: bbox (+1..7 of each 8-word item).
+            let items_start = self.level_bvh_items_start[li];
+            if items_start != NONE {
+                for &(item_idx, bbox) in &lp.bvh_items {
+                    let base = self.offsets[6] as usize
+                        + (items_start as usize + item_idx as usize) * BVH_ITEM_WORDS
+                        + 1;
+                    buf.clear();
+                    push_box(&mut buf, &bbox);
+                    write_words(base, &buf);
+                }
+            }
+
+            // 4. Refitted BVH nodes: bbox (+0..6 of each 8-word node).
+            let nodes_start = self.level_bvh_nodes_start[li];
+            if nodes_start != NONE {
+                for &(node_idx, bbox) in &lp.bvh_nodes {
+                    let base = self.offsets[5] as usize
+                        + (nodes_start as usize + node_idx as usize) * BVH_NODE_WORDS;
+                    buf.clear();
+                    push_box(&mut buf, &bbox);
+                    write_words(base, &buf);
+                }
+            }
+        }
+
+        if let Some(wb) = patch.world_box {
+            *self.world_box.lock().expect("world_box") = wb;
+        }
     }
 
     /// Rebuild the tracing pipelines with these values of the shader's override

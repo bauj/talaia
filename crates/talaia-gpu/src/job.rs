@@ -49,7 +49,7 @@ const FRESH: u32 = 0x8000_0000;
 
 impl GpuGeometry {
     fn params(&self, n_rays: u32) -> Params {
-        let b = self.world_box;
+        let b = *self.world_box.lock().expect("world_box");
         let corner = |v: [f64; 3], down: bool| {
             let c = v.map(|x| crate::pack::round_out(x, down));
             [c[0], c[1], c[2], 0.0]

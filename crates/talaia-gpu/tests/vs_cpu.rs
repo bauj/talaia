@@ -524,3 +524,60 @@ fn ghost_volumes_match_cpu() {
     assert!(hit_inner > 100 && pass_through > 100);
     assert!(wrong <= 20, "too many ghost mismatches: {wrong}");
 }
+
+#[test]
+fn draft_patch_matches_fresh_upload() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let mut g = talaia::testkit::scene(7);
+    g.set_grid_mode(GridMode::Always);
+    assert!(!g.placements.is_empty());
+    let p = 0u32;
+    let orig_tf = g.placements[p as usize].transform;
+    let orig_pos = orig_tf.local_to_parent_origin();
+    let new_tf = orig_tf
+        .with_mother_translation([orig_pos[0] + 12.0, orig_pos[1] - 8.0, orig_pos[2] + 5.0])
+        .rotate_around_axis([0.0, 0.0, 1.0], 0.35);
+
+    let cam = talaia::Camera::fit(&g.bounds(), [-0.6, -0.7, 0.4], 64, 64);
+
+    // Upload original and render baseline.
+    let e_orig = g.export();
+    let gg = GpuGeometry::new(gpu, &e_orig).expect("upload orig");
+    let frame_orig = gg.render(gpu, &cam).expect("render orig");
+
+    // Apply draft patch in place.
+    let mut draft = talaia::draft::PlacementDraft::begin(&g, p);
+    let patch = draft.set(new_tf);
+    gg.patch(gpu, &patch);
+    let frame_patched = gg.render(gpu, &cam).expect("render patched");
+
+    // Fresh upload of moved geometry (with same BVH/no octree on touched level).
+    let e_moved = draft.geometry().export();
+    let gg_fresh = GpuGeometry::new(gpu, &e_moved).expect("upload moved");
+    let frame_fresh = gg_fresh.render(gpu, &cam).expect("render fresh");
+
+    // Patched GPU render must match fresh upload pixel-for-pixel.
+    assert_eq!(frame_patched.hits.len(), frame_fresh.hits.len());
+    for (k, (a, b)) in frame_patched.hits.iter().zip(&frame_fresh.hits).enumerate() {
+        assert_eq!(a.status, b.status, "pixel {k} status");
+        assert_eq!(a.entry, b.entry, "pixel {k} entry");
+        assert!((a.t - b.t).abs() < 1e-4, "pixel {k} t: {} vs {}", a.t, b.t);
+    }
+
+    // Revert patch must restore original render pixel-for-pixel.
+    let rev = draft.revert();
+    gg.patch(gpu, &rev);
+    let frame_reverted = gg.render(gpu, &cam).expect("render reverted");
+    for (k, (a, b)) in frame_reverted.hits.iter().zip(&frame_orig.hits).enumerate() {
+        assert_eq!(a.status, b.status, "revert pixel {k} status");
+        assert_eq!(a.entry, b.entry, "revert pixel {k} entry");
+        assert!(
+            (a.t - b.t).abs() < 1e-4,
+            "revert pixel {k} t: {} vs {}",
+            a.t,
+            b.t
+        );
+    }
+}

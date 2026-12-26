@@ -7,6 +7,7 @@ pub mod app;
 pub mod camera;
 pub mod cuts;
 pub mod document;
+pub mod edit;
 pub mod gizmo;
 pub mod handles;
 pub mod inspector;

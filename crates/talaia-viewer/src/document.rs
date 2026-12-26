@@ -5,12 +5,13 @@
 //! backends, the GPU copy on a task.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use talaia::check::{Check, CheckOptions};
+use talaia::draft::{DraftPatch, PlacementDraft};
 use talaia::vec3::{dot, scale, sub};
 use talaia::view::short_name;
-use talaia::{Aabb, Camera, Clip, Cutaway, Geometry, Vec3};
+use talaia::{Aabb, Affine, Camera, Clip, Cutaway, Geometry, Vec3};
 use talaia_render::colours::ColourBy;
 use talaia_scene::rule::Matcher;
 use talaia_scene::{CompiledHiding, Rule};
@@ -108,6 +109,204 @@ pub struct CheckRun {
     pub many_boxes: Vec<Option<Aabb>>,
 }
 
+/// Reference frame for the 3D placement gizmo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GizmoFrame {
+    /// Axes of the mother volume (matches inspector position coordinates).
+    #[default]
+    Mother,
+    /// Axes of the daughter placement itself.
+    Local,
+}
+
+/// An undoable geometry edit (interleaved with scene [`Edit`]s in [`Document`]).
+#[derive(Clone)]
+pub enum GeomEdit {
+    MovePlacement {
+        placement: u32,
+        before: Box<Affine>,
+        after: Box<Affine>,
+    },
+    MakeUnique {
+        before_g: Arc<Geometry>,
+        after_g: Arc<Geometry>,
+        before_path: Vec<u32>,
+        after_path: Vec<u32>,
+    },
+}
+
+enum UndoEntry {
+    Scene,
+    Geom(Box<GeomEdit>, String),
+}
+
+#[derive(Default)]
+struct DraftSlot {
+    target: Option<Affine>,
+    commit: bool,
+    cancel: bool,
+}
+
+enum DraftMsg {
+    Step {
+        g: Arc<Geometry>,
+        patch: DraftPatch,
+        transform: Affine,
+    },
+    Committed {
+        g: Arc<Geometry>,
+        patch: Option<DraftPatch>,
+        transform: Affine,
+    },
+    Reverted {
+        patch: DraftPatch,
+    },
+}
+
+/// Active background live-drag session owning a [`PlacementDraft`].
+struct DraftSession {
+    placement: u32,
+    original_g: Arc<Geometry>,
+    original_tf: Affine,
+    latest_tf: Affine,
+    slot: Arc<(Mutex<DraftSlot>, Condvar)>,
+    rx: mpsc::Receiver<DraftMsg>,
+}
+
+impl DraftSession {
+    fn start(g: Arc<Geometry>, placement: u32, ctx: egui::Context) -> DraftSession {
+        let original_tf = g.placements[placement as usize].transform;
+        let slot = Arc::new((Mutex::new(DraftSlot::default()), Condvar::new()));
+        let s = slot.clone();
+        let (tx, rx) = mpsc::channel();
+        let g_bg = g.clone();
+        std::thread::Builder::new()
+            .name("talaia-draft".into())
+            .spawn(move || {
+                let mut draft = PlacementDraft::begin(&g_bg, placement);
+                let mut cur_tf = original_tf;
+                loop {
+                    let (target, commit, cancel) = {
+                        let (lock, cv) = &*s;
+                        let mut st = lock.lock().expect("draft slot");
+                        loop {
+                            if st.cancel || st.commit || st.target.is_some() {
+                                let t = st.target.take();
+                                break (t, st.commit, st.cancel);
+                            }
+                            st = cv.wait(st).expect("draft slot");
+                        }
+                    };
+                    if cancel {
+                        let patch = draft.revert();
+                        let _ = tx.send(DraftMsg::Reverted { patch });
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let mut last_patch = None;
+                    if let Some(tf) = target {
+                        cur_tf = tf;
+                        last_patch = Some(draft.set(tf));
+                    }
+                    if commit {
+                        let g_final = Arc::new(draft.into_geometry());
+                        let _ = tx.send(DraftMsg::Committed {
+                            g: g_final,
+                            patch: last_patch,
+                            transform: cur_tf,
+                        });
+                        ctx.request_repaint();
+                        return;
+                    }
+                    if let Some(patch) = last_patch {
+                        let g_snap = Arc::new(draft.geometry().clone());
+                        if tx
+                            .send(DraftMsg::Step {
+                                g: g_snap,
+                                patch,
+                                transform: cur_tf,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            })
+            .expect("draft thread");
+        DraftSession {
+            placement,
+            original_g: g,
+            original_tf,
+            latest_tf: original_tf,
+            slot,
+            rx,
+        }
+    }
+
+    fn set(&mut self, tf: Affine) {
+        self.latest_tf = tf;
+        let (lock, cv) = &*self.slot;
+        lock.lock().expect("draft slot").target = Some(tf);
+        cv.notify_one();
+    }
+
+    fn poll_steps(&mut self) -> Option<(Arc<Geometry>, DraftPatch, Affine)> {
+        let mut latest = None;
+        while let Ok(msg) = self.rx.try_recv() {
+            if let DraftMsg::Step {
+                g,
+                patch,
+                transform,
+            } = msg
+            {
+                latest = Some((g, patch, transform));
+            }
+        }
+        latest
+    }
+
+    fn commit(self) -> Option<(Arc<Geometry>, Option<DraftPatch>, Affine)> {
+        {
+            let (lock, cv) = &*self.slot;
+            lock.lock().expect("draft slot").commit = true;
+            cv.notify_one();
+        }
+        let mut last_step_patch = None;
+        while let Ok(msg) = self.rx.recv() {
+            match msg {
+                DraftMsg::Step { patch, .. } => {
+                    last_step_patch = Some(patch);
+                }
+                DraftMsg::Committed {
+                    g,
+                    patch,
+                    transform,
+                } => {
+                    return Some((g, patch.or(last_step_patch), transform));
+                }
+                DraftMsg::Reverted { .. } => {}
+            }
+        }
+        None
+    }
+
+    fn cancel(self) -> Option<DraftPatch> {
+        {
+            let (lock, cv) = &*self.slot;
+            lock.lock().expect("draft slot").cancel = true;
+            cv.notify_one();
+        }
+        while let Ok(msg) = self.rx.recv() {
+            if let DraftMsg::Reverted { patch } = msg {
+                return Some(patch);
+            }
+        }
+        None
+    }
+}
+
 pub struct Document {
     pub path: PathBuf,
     /// Where `File → Save view` (`Ctrl+S`) writes (`--state` or `<path>.view.json`).
@@ -126,6 +325,12 @@ pub struct Document {
     pin_worker: Latest<Vec<PinInfo>>,
     pub compiled_hiding: Arc<CompiledHiding>,
     pub history: History,
+    undo_order: Vec<UndoEntry>,
+    redo_order: Vec<UndoEntry>,
+    draft: Option<DraftSession>,
+    pub gizmo_frame: GizmoFrame,
+    backend_choice: BackendChoice,
+    adapter: Option<wgpu::Adapter>,
     pub orbit: Orbit,
     pub view3d: View3d,
     pub slice: SliceView,
@@ -209,7 +414,7 @@ impl Document {
         let compiled_hiding = Arc::new(CompiledHiding::solid(&g));
         let cpu = Box::new(CpuBackend::new(g.clone(), Some(ctx.clone())));
         let mut messages = Vec::new();
-        let gpu = match (choice, adapter) {
+        let gpu = match (choice, adapter.as_ref()) {
             (BackendChoice::Cpu, _) => None,
             (_, None) => {
                 messages.push("no GPU adapter: tracing on the CPU".into());
@@ -217,6 +422,7 @@ impl Document {
             }
             (c, Some(a)) => {
                 let g = g.clone();
+                let a = a.clone();
                 Some(Task::spawn("gpu-upload", Some(ctx.clone()), move |_, send| {
                     send(backend::prepare_gpu(&g, &a, c == BackendChoice::Gpu));
                 }))
@@ -238,6 +444,12 @@ impl Document {
             pin_worker: Latest::new("pins", Some(ctx.clone())),
             compiled_hiding,
             history: History::default(),
+            undo_order: Vec::new(),
+            redo_order: Vec::new(),
+            draft: None,
+            gizmo_frame: GizmoFrame::Mother,
+            backend_choice: choice,
+            adapter,
             camera: None,
             picked: None,
             selection: None,
@@ -280,6 +492,11 @@ impl Document {
 
     /// Take what landed: the GPU copy, picks, framing boxes.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(d) = &mut self.draft
+            && let Some((g, patch, _)) = d.poll_steps()
+        {
+            self.apply_live_geometry(g, Some(patch), true);
+        }
         if let Some(t) = &self.gpu
             && let Some(r) = t.poll().pop()
         {
@@ -384,6 +601,8 @@ impl Document {
             _ => None,
         };
         if self.history.apply(&mut self.scene, e) {
+            self.undo_order.push(UndoEntry::Scene);
+            self.redo_order.clear();
             if added_cut {
                 self.select_cut(self.scene.cuts.len().checked_sub(1));
             } else if cleared_cuts {
@@ -413,43 +632,311 @@ impl Document {
         }
     }
 
+    pub fn undo_name(&self) -> Option<&str> {
+        match self.undo_order.last()? {
+            UndoEntry::Scene => self.history.undo_name(),
+            UndoEntry::Geom(_, name) => Some(name.as_str()),
+        }
+    }
+
+    pub fn redo_name(&self) -> Option<&str> {
+        match self.redo_order.last()? {
+            UndoEntry::Scene => self.history.redo_name(),
+            UndoEntry::Geom(_, name) => Some(name.as_str()),
+        }
+    }
+
     pub fn undo(&mut self) {
-        let old_hiding = self.scene.hiding.clone();
-        let old_cuts = (self.scene.cuts.clone(), self.scene.cuts_off.clone());
-        let old_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
-        if let Some(n) = self.history.undo(&mut self.scene) {
-            self.messages.push(format!("undid {n}"));
-            self.clamp_cut_selection();
-            if self.scene.hiding != old_hiding {
-                self.sync_hiding();
-            } else if (self.scene.cuts.clone(), self.scene.cuts_off.clone()) != old_cuts {
-                let ctx = self.ctx.clone();
-                self.sync_gpu_visibility(&ctx);
+        if self.draft.is_some() {
+            self.cancel_placement_drag();
+            return;
+        }
+        let Some(entry) = self.undo_order.pop() else {
+            return;
+        };
+        match entry {
+            UndoEntry::Scene => {
+                let old_hiding = self.scene.hiding.clone();
+                let old_cuts = (self.scene.cuts.clone(), self.scene.cuts_off.clone());
+                let old_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
+                if let Some(n) = self.history.undo(&mut self.scene) {
+                    self.redo_order.push(UndoEntry::Scene);
+                    self.messages.push(format!("undid {n}"));
+                    self.clamp_cut_selection();
+                    if self.scene.hiding != old_hiding {
+                        self.sync_hiding();
+                    } else if (self.scene.cuts.clone(), self.scene.cuts_off.clone()) != old_cuts {
+                        let ctx = self.ctx.clone();
+                        self.sync_gpu_visibility(&ctx);
+                    }
+                    let new_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
+                    if new_pin_pts != old_pin_pts {
+                        self.refresh_pins();
+                    }
+                }
             }
-            let new_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
-            if new_pin_pts != old_pin_pts {
-                self.refresh_pins();
+            UndoEntry::Geom(edit, name) => {
+                self.apply_geom_edit(&edit, false);
+                self.messages.push(format!("undid {name}"));
+                self.redo_order.push(UndoEntry::Geom(edit, name));
             }
         }
     }
 
     pub fn redo(&mut self) {
-        let old_hiding = self.scene.hiding.clone();
-        let old_cuts = (self.scene.cuts.clone(), self.scene.cuts_off.clone());
-        let old_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
-        if let Some(n) = self.history.redo(&mut self.scene) {
-            self.messages.push(format!("redid {n}"));
-            self.clamp_cut_selection();
-            if self.scene.hiding != old_hiding {
-                self.sync_hiding();
-            } else if (self.scene.cuts.clone(), self.scene.cuts_off.clone()) != old_cuts {
-                let ctx = self.ctx.clone();
-                self.sync_gpu_visibility(&ctx);
+        if self.draft.is_some() {
+            return;
+        }
+        let Some(entry) = self.redo_order.pop() else {
+            return;
+        };
+        match entry {
+            UndoEntry::Scene => {
+                let old_hiding = self.scene.hiding.clone();
+                let old_cuts = (self.scene.cuts.clone(), self.scene.cuts_off.clone());
+                let old_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
+                if let Some(n) = self.history.redo(&mut self.scene) {
+                    self.undo_order.push(UndoEntry::Scene);
+                    self.messages.push(format!("redid {n}"));
+                    self.clamp_cut_selection();
+                    if self.scene.hiding != old_hiding {
+                        self.sync_hiding();
+                    } else if (self.scene.cuts.clone(), self.scene.cuts_off.clone()) != old_cuts {
+                        let ctx = self.ctx.clone();
+                        self.sync_gpu_visibility(&ctx);
+                    }
+                    let new_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
+                    if new_pin_pts != old_pin_pts {
+                        self.refresh_pins();
+                    }
+                }
             }
-            let new_pin_pts: Vec<Vec3> = self.scene.pins.iter().map(|p| p.point).collect();
-            if new_pin_pts != old_pin_pts {
-                self.refresh_pins();
+            UndoEntry::Geom(edit, name) => {
+                self.apply_geom_edit(&edit, true);
+                self.messages.push(format!("redid {name}"));
+                self.undo_order.push(UndoEntry::Geom(edit, name));
             }
+        }
+    }
+
+    /// Whether a live placement drag is currently in flight.
+    pub fn is_dragging_placement(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// Begin a live-drag draft for placement `p`.
+    pub fn begin_placement_drag(&mut self, p: u32) {
+        if self.draft.is_some() {
+            self.cancel_placement_drag();
+        }
+        if (p as usize) >= self.g.placements.len() {
+            return;
+        }
+        self.draft = Some(DraftSession::start(self.g.clone(), p, self.ctx.clone()));
+    }
+
+    /// Update the active placement drag to `transform` (coalesced on the draft worker).
+    pub fn step_placement_drag(&mut self, transform: Affine) {
+        if let Some(d) = &mut self.draft {
+            d.set(transform);
+        }
+    }
+
+    /// Commit the active placement drag as one undoable edit.
+    pub fn commit_placement_drag(&mut self) {
+        let Some(d) = self.draft.take() else {
+            return;
+        };
+        let p = d.placement;
+        let before = d.original_tf;
+        let orig_g = d.original_g.clone();
+        if d.latest_tf == before {
+            if let Some(patch) = d.cancel() {
+                self.apply_live_geometry(orig_g, Some(patch), false);
+            }
+            return;
+        }
+        if let Some((g_final, patch, after)) = d.commit() {
+            self.apply_live_geometry(g_final, patch, false);
+            let pname = short_name(&self.g.placements[p as usize].name).to_string();
+            let name = format!("move {pname}");
+            self.push_geom_edit(
+                GeomEdit::MovePlacement {
+                    placement: p,
+                    before: Box::new(before),
+                    after: Box::new(after),
+                },
+                name,
+            );
+        }
+    }
+
+    /// Cancel the active placement drag and restore the original geometry & GPU octrees.
+    pub fn cancel_placement_drag(&mut self) {
+        let Some(d) = self.draft.take() else {
+            return;
+        };
+        let orig_g = d.original_g.clone();
+        if let Some(patch) = d.cancel() {
+            self.apply_live_geometry(orig_g, Some(patch), false);
+        }
+    }
+
+    /// Apply a single discrete placement transform edit (e.g. typed in the inspector).
+    pub fn set_placement_transform(&mut self, p: u32, transform: Affine) {
+        if (p as usize) >= self.g.placements.len() {
+            return;
+        }
+        let before = self.g.placements[p as usize].transform;
+        if before == transform {
+            return;
+        }
+        let mut draft = PlacementDraft::begin(&self.g, p);
+        let patch = draft.set(transform);
+        let new_g = Arc::new(draft.into_geometry());
+        self.apply_live_geometry(new_g, Some(patch), false);
+        let pname = short_name(&self.g.placements[p as usize].name).to_string();
+        let name = format!("move {pname}");
+        self.push_geom_edit(
+            GeomEdit::MovePlacement {
+                placement: p,
+                before: Box::new(before),
+                after: Box::new(transform),
+            },
+            name,
+        );
+    }
+
+    /// Clone the minimal chain of shared mother volumes along the picked placement path
+    /// so editing the picked placement affects only 1 physical instance.
+    pub fn make_unique_picked(&mut self) {
+        if self.draft.is_some() {
+            self.cancel_placement_drag();
+        }
+        let Some(pk) = &self.picked else {
+            return;
+        };
+        let before_path = pk.edit_path();
+        let before_g = self.g.clone();
+        match self.g.make_unique_along(&before_path) {
+            Ok(Some(mu)) => {
+                let after_g = Arc::new(mu.geometry);
+                let after_path = mu.new_path;
+                let desc = if mu.cloned.is_empty() {
+                    "make unique".to_string()
+                } else {
+                    let names: Vec<&str> =
+                        mu.cloned.iter().map(|(_, n)| short_name(n)).collect();
+                    format!("make unique ({})", names.join(", "))
+                };
+                self.swap_geometry_full(after_g.clone(), Some(&after_path));
+                self.messages.push(desc.clone());
+                self.push_geom_edit(
+                    GeomEdit::MakeUnique {
+                        before_g,
+                        after_g,
+                        before_path,
+                        after_path,
+                    },
+                    desc,
+                );
+            }
+            Ok(None) => {
+                self.messages
+                    .push("this placement already affects only 1 instance".into());
+            }
+            Err(why) => {
+                self.messages.push(format!("make unique failed: {why}"));
+            }
+        }
+    }
+
+    fn push_geom_edit(&mut self, edit: GeomEdit, name: String) {
+        self.history.clear_redo();
+        self.redo_order.clear();
+        self.undo_order.push(UndoEntry::Geom(Box::new(edit), name));
+    }
+
+    fn apply_geom_edit(&mut self, edit: &GeomEdit, forward: bool) {
+        match edit {
+            GeomEdit::MovePlacement {
+                placement,
+                before,
+                after,
+            } => {
+                let tf = if forward { **after } else { **before };
+                let mut draft = PlacementDraft::begin(&self.g, *placement);
+                let patch = draft.set(tf);
+                let new_g = Arc::new(draft.into_geometry());
+                self.apply_live_geometry(new_g, Some(patch), false);
+            }
+            GeomEdit::MakeUnique {
+                before_g,
+                after_g,
+                before_path,
+                after_path,
+            } => {
+                let (g, path) = if forward {
+                    (after_g.clone(), after_path.as_slice())
+                } else {
+                    (before_g.clone(), before_path.as_slice())
+                };
+                self.swap_geometry_full(g, Some(path));
+            }
+        }
+    }
+
+    /// Update `self.g` after a placement move (same volumes/placements, in-place GPU patch).
+    fn apply_live_geometry(
+        &mut self,
+        g: Arc<Geometry>,
+        patch: Option<DraftPatch>,
+        preview_only: bool,
+    ) {
+        self.g = g.clone();
+        if let Some(pk) = &mut self.picked {
+            let ep = pk.edit_path();
+            pk.world_box = pick::instance_box(&self.g, &ep);
+        }
+        self.view3d.set_geometry(g.clone(), patch, preview_only);
+        self.slice.set_geometry(g);
+    }
+
+    /// Replace `self.g` after a structural change (`MakeUnique` or its undo/redo):
+    /// recompiles hiding/selection, refreshes picked path, switches to CPU while a
+    /// background GPU upload runs.
+    fn swap_geometry_full(&mut self, g: Arc<Geometry>, update_picked_path: Option<&[u32]>) {
+        self.g = g.clone();
+        if let Some(new_path) = update_picked_path
+            && let Some(pk) = &mut self.picked
+        {
+            pk.label.status = talaia::Status::Inside;
+            pk.label.path = new_path.to_vec();
+            pk.label.involved.clear();
+            pk.world_box = pick::instance_box(&self.g, new_path);
+        }
+        // Recompile active Find rule selection if any.
+        if let Some(rule) = self.selection.as_ref().map(|s| s.rule.clone())
+            && self.select_rule(rule).is_err()
+        {
+            self.clear_selection();
+        }
+        // Switch 3D to CPU immediately and kick off fresh GPU upload if enabled.
+        self.gpu_ready = None;
+        self.gpu_fallback = false;
+        let cpu = Box::new(CpuBackend::new(g.clone(), Some(self.ctx.clone())));
+        self.view3d.set_backend(cpu);
+        self.view3d.set_geometry(g.clone(), None, false);
+        self.slice.set_geometry(g.clone());
+        self.sync_hiding();
+        if let (c, Some(a)) = (self.backend_choice, self.adapter.as_ref())
+            && c != BackendChoice::Cpu
+        {
+            let a = a.clone();
+            let ctx = self.ctx.clone();
+            self.gpu = Some(Task::spawn("gpu-upload", Some(ctx), move |_, send| {
+                send(backend::prepare_gpu(&g, &a, c == BackendChoice::Gpu));
+            }));
         }
     }
 
@@ -483,6 +970,8 @@ impl Document {
     /// Commit a completed 3D handle drag as a single undo step and refresh GPU fallback.
     pub fn commit_cut_drag(&mut self, before: Scene, name: String) {
         if self.history.push_from(before, &self.scene, name) {
+            self.undo_order.push(UndoEntry::Scene);
+            self.redo_order.clear();
             let ctx = self.ctx.clone();
             self.sync_gpu_visibility(&ctx);
         }
