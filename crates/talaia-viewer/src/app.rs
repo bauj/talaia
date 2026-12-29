@@ -984,34 +984,47 @@ impl ViewerApp {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let s = doc.view3d.stats;
-                    let chip = format!(
-                        "{}{}",
+                    let on_gpu = doc.view3d.on_gpu();
+                    let compiling = doc.gpu_pending();
+                    let stats_tip = format!(
+                        "{}\npreview {:.1} ms ({} so far), full {:.1} ms ({}), composing {:.1} ms\n\
+                         preview scale {} (GPU) / {} (CPU)",
                         doc.view3d.backend_name(),
-                        if doc.gpu_pending() { " (GPU compiling…)" } else { "" }
+                        1e3 * s.preview_s,
+                        s.previews,
+                        1e3 * s.full_s,
+                        s.fulls,
+                        1e3 * s.compose_s,
+                        doc.view3d.preview_scale_gpu,
+                        doc.view3d.preview_scale_cpu
                     );
+                    // Right-to-left layout: GPU on the far right, then CPU, then detail text.
                     if ui
-                        .small_button(chip)
+                        .selectable_label(on_gpu, "GPU")
+                        .on_hover_text(format!("Fast f32 GPU ray tracer\n{stats_tip}"))
+                        .clicked()
+                        && (!on_gpu || doc.backend_choice() == BackendChoice::Cpu)
+                    {
+                        self.choice = BackendChoice::Auto;
+                        doc.set_backend_choice(BackendChoice::Auto);
+                    }
+                    if ui
+                        .selectable_label(!on_gpu, "CPU")
                         .on_hover_text(format!(
-                            "Click to switch between GPU (fast) and CPU (exact, shows overlaps)\n\
-                             preview {:.1} ms ({} so far), full {:.1} ms ({}), composing {:.1} ms\n\
-                             preview scale {} (GPU) / {} (CPU)",
-                            1e3 * s.preview_s,
-                            s.previews,
-                            1e3 * s.full_s,
-                            s.fulls,
-                            1e3 * s.compose_s,
-                            doc.view3d.preview_scale_gpu,
-                            doc.view3d.preview_scale_cpu
+                            "Exact f64 CPU ray tracer (shows magenta overlap stripes)\n{stats_tip}"
                         ))
                         .clicked()
+                        && (on_gpu || doc.backend_choice() != BackendChoice::Cpu)
                     {
-                        let next = if doc.backend_choice() == BackendChoice::Cpu {
-                            BackendChoice::Auto
-                        } else {
-                            BackendChoice::Cpu
-                        };
-                        self.choice = next;
-                        doc.set_backend_choice(next);
+                        self.choice = BackendChoice::Cpu;
+                        doc.set_backend_choice(BackendChoice::Cpu);
+                    }
+                    if compiling {
+                        ui.weak("GPU compiling…");
+                        ui.spinner();
+                    } else {
+                        ui.weak(doc.view3d.backend_name())
+                            .on_hover_text(stats_tip);
                     }
                     ui.separator();
                     if let Some((step, secs)) = doc.check_running() {

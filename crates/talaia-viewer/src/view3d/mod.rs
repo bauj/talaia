@@ -210,6 +210,10 @@ impl View3d {
     pub fn set_backend(&mut self, b: Box<dyn TraceBackend>) {
         self.backend = b;
         self.asked = None;
+        self.full_sent = false;
+        if let Some(r) = &self.repaint {
+            r.request_repaint();
+        }
     }
 
     /// Update the visibility used for subsequent traces; triggers a re-trace.

@@ -1664,6 +1664,26 @@ impl Document {
             let ep = pk.edit_path();
             pk.world_box = pick::instance_box(&self.g, &ep);
         }
+        // Keep a parked `gpu_ready` in sync when editing on the CPU so switching back to
+        // GPU immediately shows the edited geometry.
+        if !self.view3d.on_gpu()
+            && let Some(ready) = &self.gpu_ready
+            && let Some(p) = &patch
+        {
+            let err = match p {
+                GpuPatch::Placement(dp) => {
+                    ready.geometry.patch(&ready.gpu, dp);
+                    None
+                }
+                GpuPatch::Solid { patch: sp, commit } => {
+                    ready.geometry.patch_solid(&ready.gpu, sp, *commit).err()
+                }
+            };
+            if err.is_some() {
+                // Slack full or patch error: force a fresh GPU upload if user switches back.
+                self.gpu_ready = None;
+            }
+        }
         self.view3d.set_geometry(g.clone(), patch, preview_only);
         self.slice.set_geometry(g);
         self.refresh_local_check(!preview_only);
@@ -1942,8 +1962,17 @@ impl Document {
             }
             BackendChoice::Auto | BackendChoice::Gpu => {
                 if self.gpu_ready.is_some() {
+                    let was_on_gpu = self.view3d.on_gpu();
                     self.gpu_fallback = false;
                     self.sync_gpu_visibility(&ctx);
+                    if !was_on_gpu && self.view3d.on_gpu()
+                        && let Some(ready) = &self.gpu_ready
+                    {
+                        self.messages.push(format!(
+                            "switched 3D backend to GPU ({})",
+                            ready.gpu.info.name
+                        ));
+                    }
                 } else if self.gpu.is_none() {
                     if let Some(a) = self.adapter.clone() {
                         let g = self.g.clone();
