@@ -1806,6 +1806,8 @@ fn view3d_ui(
         settings_button(ui, "Display", |ui| {
             ui.checkbox(&mut doc.view3d.outlines, "Outlines");
             ui.checkbox(&mut doc.view3d.reproject, "Reproject while moving");
+            ui.checkbox(&mut doc.show_axes_3d, "XYZ axes")
+                .on_hover_text("Draw world-origin XYZ coordinate frame axes");
             ui.separator();
             ui.checkbox(&mut doc.problems_on_top, "Show problems in 3D")
                 .on_hover_text("Draw found problem boxes and slice-seen markers over everything");
@@ -1932,6 +1934,10 @@ fn view3d_ui(
     );
     let look = doc.look_3d();
     doc.view3d.frame(&painter, rect, cam.clone(), look);
+    // World-origin XYZ coordinate frame axes (toggleable from Display menu).
+    if doc.show_axes_3d {
+        gizmo::draw_origin_axes_3d(&proj, crate::handles::handle_size(doc) * 1.15, &painter);
+    }
     // Cut outlines, 3D slice plane rectangle, and interactive handles.
     cut_handles.overlay(&proj, &response, doc, &painter);
     // 3D placement move/rotate gizmo (when Move tool is active) and Alt-drag face overlay.
@@ -2093,6 +2099,9 @@ fn slice_ui(
                     ui.radio_value(mode, Outlines::Material, "Between materials");
                 });
             }
+            ui.separator();
+            ui.checkbox(&mut doc.show_axes_slice, "XYZ axes")
+                .on_hover_text("Draw projected origin axes and corner axis triad");
         });
         if let Some(r) = doc.slice.state.radial {
             let up = r.axis_index().map_or("axis", axis_name);
@@ -2109,6 +2118,9 @@ fn slice_ui(
     let look = doc.look_slice();
     let (events, response) = doc.slice.ui(ui, look);
     let slice_painter = ui.painter_at(response.rect);
+    if doc.show_axes_slice {
+        gizmo::draw_axes_slice(&doc.slice.state, response.rect, &slice_painter);
+    }
     ruler::draw_slice(
         &doc.slice.state,
         response.rect,

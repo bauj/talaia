@@ -407,6 +407,8 @@ pub struct DisplayState {
     pub reproject: bool,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub show_cuts: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub show_axes: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub slice_in_3d: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -421,6 +423,7 @@ impl Default for DisplayState {
             outlines: true,
             reproject: true,
             show_cuts: true,
+            show_axes: true,
             slice_in_3d: false,
             cut_at_slice: false,
             problems_on_top: false,
@@ -514,6 +517,7 @@ mod tests {
                 outlines: false,
                 reproject: false,
                 show_cuts: false,
+                show_axes: false,
                 slice_in_3d: true,
                 cut_at_slice: true,
                 problems_on_top: true,

@@ -804,6 +804,10 @@ pub struct Document {
     gpu_fallback_reason: Option<String>,
     /// Show cut outlines and handles in the 3D view (selected cut is always shown).
     pub show_cuts: bool,
+    /// Show world-origin XYZ coordinate frame axes in the 3D view (default on).
+    pub show_axes_3d: bool,
+    /// Show coordinate frame axes & corner triad in the 2D slice view (default on).
+    pub show_axes_slice: bool,
     /// Show the 2D slice plane rectangle and handles in the 3D view.
     pub slice_in_3d: bool,
     /// True while the user is dragging/editing the slice plane position/angle in its header.
@@ -939,6 +943,8 @@ impl Document {
             gpu_fallback: false,
             gpu_fallback_reason: None,
             show_cuts: true,
+            show_axes_3d: true,
+            show_axes_slice: true,
             slice_in_3d: false,
             slice_moving: false,
             cut_at_slice: false,
@@ -3131,6 +3137,7 @@ impl Document {
                 outlines: self.view3d.outlines,
                 reproject: self.view3d.reproject,
                 show_cuts: self.show_cuts,
+                show_axes: self.show_axes_3d,
                 slice_in_3d: self.slice_in_3d,
                 cut_at_slice: self.cut_at_slice,
                 problems_on_top: self.problems_on_top,
@@ -3180,6 +3187,8 @@ impl Document {
         self.view3d.outlines = state.display.outlines;
         self.view3d.reproject = state.display.reproject;
         self.show_cuts = state.display.show_cuts;
+        self.show_axes_3d = state.display.show_axes;
+        self.show_axes_slice = state.display.show_axes;
         self.slice_in_3d = state.display.slice_in_3d;
         self.set_cut_at_slice(state.display.cut_at_slice);
         self.problems_on_top = state.display.problems_on_top;
