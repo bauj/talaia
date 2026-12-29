@@ -321,14 +321,77 @@ def apply_edits(ROOT, geo, edits_data, force=False):
             nd.SetMatrix(new_h)
         elif kind == "set_solid":
             solid_name = edit["solid"]
-            new_sh = build_shape(ROOT, solid_name, edit["new_solid"])
+            spec = edit["new_solid"]
             vols = geo.GetListOfVolumes()
             matched = 0
-            for i in range(vols.GetEntriesFast()):
-                v = vols.At(i)
-                if v and not v.IsAssembly() and v.GetShape() and v.GetShape().GetName() == solid_name:
-                    v.SetShape(new_sh)
-                    matched += 1
+            if spec.get("kind") == "composite":
+                new_left = make_hmatrix(ROOT, spec["left_matrix"], f"talaia_bool_l_{idx}")
+                new_right = make_hmatrix(ROOT, spec["right_matrix"], f"talaia_bool_r_{idx}")
+                new_left.RegisterYourself()
+                new_right.RegisterYourself()
+                for i in range(vols.GetEntriesFast()):
+                    v = vols.At(i)
+                    if not (v and not v.IsAssembly() and v.GetShape()):
+                        continue
+                    sh = v.GetShape()
+                    if sh.GetName() == solid_name and sh.InheritsFrom("TGeoCompositeShape"):
+                        bn = sh.GetBoolNode()
+                        op_cls = bn.IsA().GetName()
+                        ctor = getattr(ROOT, op_cls)
+                        new_bn = ctor(bn.GetLeftShape(), bn.GetRightShape(), new_left, new_right)
+                        ROOT.SetOwnership(new_bn, False)
+                        new_cs = ROOT.TGeoCompositeShape(solid_name, new_bn)
+                        ROOT.SetOwnership(new_cs, False)
+                        v.SetShape(new_cs)
+                        matched += 1
+            else:
+                new_sh = build_shape(ROOT, solid_name, spec)
+
+                def replace_in_composite(sh):
+                    if not sh or not sh.InheritsFrom("TGeoCompositeShape"):
+                        return None
+                    bn = sh.GetBoolNode()
+                    ls = bn.GetLeftShape()
+                    rs = bn.GetRightShape()
+                    changed = False
+                    if ls and ls.GetName() == solid_name:
+                        ls = new_sh
+                        changed = True
+                    else:
+                        sub_l = replace_in_composite(ls)
+                        if sub_l is not None:
+                            ls = sub_l
+                            changed = True
+                    if rs and rs.GetName() == solid_name:
+                        rs = new_sh
+                        changed = True
+                    else:
+                        sub_r = replace_in_composite(rs)
+                        if sub_r is not None:
+                            rs = sub_r
+                            changed = True
+                    if not changed:
+                        return None
+                    ctor = getattr(ROOT, bn.IsA().GetName())
+                    new_bn = ctor(ls, rs, bn.GetLeftMatrix(), bn.GetRightMatrix())
+                    ROOT.SetOwnership(new_bn, False)
+                    new_cs = ROOT.TGeoCompositeShape(sh.GetName(), new_bn)
+                    ROOT.SetOwnership(new_cs, False)
+                    return new_cs
+
+                for i in range(vols.GetEntriesFast()):
+                    v = vols.At(i)
+                    if not (v and not v.IsAssembly() and v.GetShape()):
+                        continue
+                    sh = v.GetShape()
+                    if sh.GetName() == solid_name:
+                        v.SetShape(new_sh)
+                        matched += 1
+                    elif sh.InheritsFrom("TGeoCompositeShape"):
+                        updated = replace_in_composite(sh)
+                        if updated is not None:
+                            v.SetShape(updated)
+                            matched += 1
             if matched == 0:
                 raise SystemExit(
                     f"edit #{idx}: no volume with shape {solid_name!r} found in ROOT geometry"

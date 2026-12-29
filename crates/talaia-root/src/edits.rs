@@ -191,6 +191,11 @@ pub enum RootSolid {
         rhi: f64,
         dz: f64,
     },
+    /// Operand matrices of a `TGeoCompositeShape` (`fLeftMat`, `fRightMat`), in cm.
+    Composite {
+        left_matrix: RootMatrix,
+        right_matrix: RootMatrix,
+    },
 }
 
 impl RootSolid {
@@ -396,6 +401,10 @@ impl RootSolid {
                 rlo: cm(*rlo),
                 rhi: cm(*rhi),
                 dz: cm(*dz),
+            },
+            Solid::Boolean { ta, tb, .. } => RootSolid::Composite {
+                left_matrix: RootMatrix::from_affine(ta),
+                right_matrix: RootMatrix::from_affine(tb),
             },
             other => {
                 return Err(format!(

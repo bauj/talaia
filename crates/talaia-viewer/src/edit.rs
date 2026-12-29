@@ -7,7 +7,7 @@ use talaia::solid::{Solid, apply_face_drag, face_label};
 use talaia::vec3::{add, cross, dot, norm, normalize, scale, sub};
 use talaia::{Affine, Depth, Geometry, Vec3};
 
-use crate::document::{Document, GizmoFrame, Where};
+use crate::document::{Document, GizmoFrame, OperandSide, Where};
 use crate::handles::{Proj, handle_size};
 use crate::pick;
 use crate::ruler::Tool;
@@ -30,7 +30,17 @@ enum Grip {
     Ring(usize),
 }
 
+enum GizmoTarget {
+    Placement(u32),
+    Operand {
+        bool_solid: u32,
+        side: OperandSide,
+        orig_solid: Box<Solid>,
+    },
+}
+
 struct Drag3d {
+    target: GizmoTarget,
     grip: Grip,
     anchor: Vec3,
     axis_world: Vec3,
@@ -142,11 +152,60 @@ pub fn world_to_mother(g: &Geometry, path: &[u32]) -> Affine {
     t
 }
 
-/// Anchor point (world space) and three unit gizmo axes (world space) for the picked
-/// placement, or `None` if nothing non-world is picked.
-fn gizmo_frame_world(doc: &Document) -> Option<(u32, Vec3, [Vec3; 3], Affine)> {
+/// Anchor point (world space), three unit gizmo axes (world space), parent frame
+/// transform, target transform, and optional operand world box for the 3D gizmo.
+#[allow(clippy::type_complexity)]
+fn gizmo_frame_world(
+    doc: &Document,
+) -> Option<(GizmoTarget, Vec3, [Vec3; 3], Affine, Affine, Option<talaia::Aabb>)> {
     let pk = doc.picked.as_ref()?;
     let path = pk.edit_path();
+
+    // If a boolean operand is selected inside the picked volume's solid, attach to it.
+    if let Some(op) = doc.edit_operand
+        && let Some(vol) = pk.volume(&doc.g)
+        && let VolumeKind::Solid { solid: vol_solid, .. } = doc.g.volumes[vol as usize].kind
+        && vol_solid == op.root_solid
+        && let Solid::Boolean { ta, tb, .. } = doc.g.solids[op.bool_solid as usize].solid
+        && let Some(root_to_bool) = find_operand_transform(&doc.g, op.root_solid, op.bool_solid)
+    {
+        let w2v = pick::world_to_local(&doc.g, &path);
+        let w2b = root_to_bool.compose(&w2v);
+        let b2w = w2b.inverse();
+        let tf = match op.side {
+            OperandSide::Left => ta,
+            OperandSide::Right => tb,
+        };
+        let op_box_local = doc.g.solids[op.operand_solid as usize].bbox;
+        let op_to_world = b2w.compose(&tf.inverse());
+        let op_world_box = (op_box_local.is_finite() && !op_box_local.is_empty())
+            .then(|| op_box_local.transformed(&op_to_world));
+        let origin_world = b2w.apply(tf.local_to_parent_origin());
+        let anchor = op_world_box.map_or(origin_world, |b| b.center());
+        let basis_tf = match doc.gizmo_frame {
+            GizmoFrame::Mother => b2w,
+            GizmoFrame::Local => op_to_world,
+        };
+        let axes = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+        .map(|e| normalize(basis_tf.apply_dir(e)));
+        return Some((
+            GizmoTarget::Operand {
+                bool_solid: op.bool_solid,
+                side: op.side,
+                orig_solid: Box::new(doc.g.solids[op.bool_solid as usize].solid.clone()),
+            },
+            anchor,
+            axes,
+            w2b,
+            tf,
+            op_world_box,
+        ));
+    }
+
     let &p = path.last()?;
     let w2m = world_to_mother(&doc.g, &path);
     let m2w = w2m.inverse();
@@ -166,7 +225,30 @@ fn gizmo_frame_world(doc: &Document) -> Option<(u32, Vec3, [Vec3; 3], Affine)> {
         [0.0, 0.0, 1.0],
     ]
     .map(|e| normalize(basis_tf.apply_dir(e)));
-    Some((p, anchor, axes, w2m))
+    Some((GizmoTarget::Placement(p), anchor, axes, w2m, tf, None))
+}
+
+fn with_operand_tf(orig: &Solid, side: OperandSide, tf: Affine) -> Solid {
+    if let Solid::Boolean { op, a, b, ta, tb } = *orig {
+        match side {
+            OperandSide::Left => Solid::Boolean {
+                op,
+                a,
+                b,
+                ta: tf,
+                tb,
+            },
+            OperandSide::Right => Solid::Boolean {
+                op,
+                a,
+                b,
+                ta,
+                tb: tf,
+            },
+        }
+    } else {
+        orig.clone()
+    }
 }
 
 fn along(
@@ -303,7 +385,13 @@ impl PlacementGizmo {
     }
 
     pub fn cancel(&mut self, doc: &mut Document) {
-        if self.drag_3d.take().is_some() || self.drag_slice.take().is_some() {
+        if let Some(d) = self.drag_3d.take() {
+            match d.target {
+                GizmoTarget::Placement(_) => doc.cancel_placement_drag(),
+                GizmoTarget::Operand { .. } => doc.cancel_solid_drag(),
+            }
+        }
+        if self.drag_slice.take().is_some() {
             doc.cancel_placement_drag();
         }
         if self.face_drag_3d.take().is_some() || self.face_drag_slice.take().is_some() {
@@ -324,7 +412,7 @@ impl PlacementGizmo {
             }
             return false;
         }
-        let Some((p, anchor, axes, w2m)) = gizmo_frame_world(doc) else {
+        let Some((target, anchor, axes, w2m, cur_tf, _)) = gizmo_frame_world(doc) else {
             return false;
         };
         let r = handle_size(doc);
@@ -333,14 +421,18 @@ impl PlacementGizmo {
             if response.drag_stopped_by(egui::PointerButton::Primary)
                 || !response.ctx.input(|i| i.pointer.primary_down())
             {
-                self.drag_3d = None;
-                doc.commit_placement_drag();
+                let finished = self.drag_3d.take().unwrap();
+                match finished.target {
+                    GizmoTarget::Placement(_) => doc.commit_placement_drag(),
+                    GizmoTarget::Operand { .. } => doc.commit_solid_drag(),
+                }
                 return true;
             }
             if let Some(pos) = response.interact_pointer_pos() {
                 let free = response
                     .ctx
                     .input(|i| i.modifiers.shift || i.modifiers.alt);
+                let mut next_tf = None;
                 match drag.grip {
                     Grip::Center => {
                         let view_n = normalize(sub(proj.cam.target, proj.cam.eye));
@@ -351,7 +443,7 @@ impl PlacementGizmo {
                                 .start_tf
                                 .with_mother_translation(add(drag.start_origin_mother, dm));
                             drag.hud = format!("Δ {:.2} mm", norm(dm));
-                            doc.step_placement_drag(tf);
+                            next_tf = Some(tf);
                         }
                     }
                     Grip::Axis(a) => {
@@ -365,7 +457,7 @@ impl PlacementGizmo {
                                 .with_mother_translation(add(drag.start_origin_mother, dm));
                             let name = ["x", "y", "z"][a];
                             drag.hud = format!("Δ{name} {dist:+.2} mm");
-                            doc.step_placement_drag(tf);
+                            next_tf = Some(tf);
                         }
                     }
                     Grip::Ring(a) => {
@@ -389,9 +481,17 @@ impl PlacementGizmo {
                                 let tf = drag.start_tf.rotate_around_axis(axis_m, deg.to_radians());
                                 let name = ["x", "y", "z"][a];
                                 drag.hud = format!("Δr{name} {deg:+.1}°");
-                                doc.step_placement_drag(tf);
+                                next_tf = Some(tf);
                             }
                         }
+                    }
+                }
+                if let Some(tf) = next_tf {
+                    match &drag.target {
+                        GizmoTarget::Placement(_) => doc.step_placement_drag(tf),
+                        GizmoTarget::Operand {
+                            side, orig_solid, ..
+                        } => doc.step_solid_drag(with_operand_tf(orig_solid, *side, tf)),
                     }
                 }
             }
@@ -408,15 +508,18 @@ impl PlacementGizmo {
                 Grip::Axis(a) | Grip::Ring(a) => axes[a],
             };
             let pressed_world = hit_plane(proj, pos, anchor, axis_world).unwrap_or(anchor);
-            let start_tf = doc.g.placements[p as usize].transform;
-            let start_origin_mother = start_tf.local_to_parent_origin();
-            doc.begin_placement_drag(p);
+            let start_origin_mother = cur_tf.local_to_parent_origin();
+            match &target {
+                GizmoTarget::Placement(p) => doc.begin_placement_drag(*p),
+                GizmoTarget::Operand { bool_solid, .. } => doc.begin_solid_drag(*bool_solid),
+            }
             self.drag_3d = Some(Drag3d {
+                target,
                 grip,
                 anchor,
                 axis_world,
                 world_to_mother: w2m,
-                start_tf,
+                start_tf: cur_tf,
                 start_origin_mother,
                 from: pos,
                 pressed_world,
@@ -445,9 +548,32 @@ impl PlacementGizmo {
         if doc.tool != Tool::Move {
             return;
         }
-        let Some((_, anchor, axes, _)) = gizmo_frame_world(doc) else {
+        let Some((_, anchor, axes, _, _, op_box)) = gizmo_frame_world(doc) else {
             return;
         };
+        if let Some(b) = op_box {
+            let corner = |k: usize| {
+                [
+                    if k & 1 == 0 { b.lo[0] } else { b.hi[0] },
+                    if k & 2 == 0 { b.lo[1] } else { b.hi[1] },
+                    if k & 4 == 0 { b.lo[2] } else { b.hi[2] },
+                ]
+            };
+            let c = egui::Color32::from_rgb(80, 220, 255);
+            for a in 0..8usize {
+                for bit in [1usize, 2, 4] {
+                    let bb = a | bit;
+                    if bb == a {
+                        continue;
+                    }
+                    if let (Some(p), Some(q)) =
+                        (proj.to_screen(corner(a)), proj.to_screen(corner(bb)))
+                    {
+                        painter.line_segment([p, q], egui::Stroke::new(1.5, c));
+                    }
+                }
+            }
+        }
         let r = handle_size(doc);
         let hovered = if let Some(d) = &self.drag_3d {
             Some(d.grip)

@@ -903,6 +903,81 @@ fn apply_set_solid(src: &str, solid_name: &str, value: &Solid) -> Result<String,
                 )?;
             }
         }
+        Solid::Boolean { ta, tb, .. } => {
+            let mut inserts = Vec::new();
+            patch_pos_rot_pair(
+                src,
+                el,
+                "position",
+                "positionref",
+                "rotation",
+                "rotationref",
+                tb.local_to_parent_origin(),
+                tb.to_boolean_euler_deg(),
+                &mut patches,
+                &mut inserts,
+            )?;
+            patch_pos_rot_pair(
+                src,
+                el,
+                "firstposition",
+                "firstpositionref",
+                "firstrotation",
+                "firstrotationref",
+                ta.local_to_parent_origin(),
+                ta.to_boolean_euler_deg(),
+                &mut patches,
+                &mut inserts,
+            )?;
+            if !inserts.is_empty() {
+                let close_tag = format!("</{}>", el.name);
+                let el_text = &src[el.span.clone()];
+                let close_rel = el_text
+                    .rfind(&close_tag)
+                    .ok_or_else(|| format!("solid '{solid_name}' has no {close_tag}"))?;
+                let close_pos = el.span.start + close_rel;
+                let parent_indent = line_indent(src, el.span.start);
+                let child_indent = el
+                    .children
+                    .first()
+                    .map(|c| line_indent(src, c.span.start).to_string())
+                    .unwrap_or_else(|| format!("{parent_indent}  "));
+                let line_start = src[..close_pos].rfind('\n').map_or(close_pos, |i| i + 1);
+                let before_close = &src[line_start..close_pos];
+                let mut snippet = String::new();
+                if before_close.trim().is_empty() {
+                    for line in &inserts {
+                        snippet.push_str(&child_indent);
+                        snippet.push_str(line);
+                        snippet.push('\n');
+                    }
+                    patches.push((line_start..line_start, snippet));
+                } else {
+                    for line in &inserts {
+                        snippet.push_str(line);
+                    }
+                    patches.push((close_pos..close_pos, snippet));
+                }
+            }
+        }
+        Solid::Transformed { transform, .. } => {
+            if let Some(sc_el) = el.child("scale") {
+                let m = transform.lin_inv();
+                let sx = (m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0]).sqrt();
+                let sy = (m[0][1] * m[0][1] + m[1][1] * m[1][1] + m[2][1] * m[2][1]).sqrt();
+                let sz = (m[0][2] * m[0][2] + m[1][2] * m[1][2] + m[2][2] * m[2][2]).sqrt();
+                patch_attrs(
+                    src,
+                    sc_el,
+                    &[("x", sx, false), ("y", sy, false), ("z", sz, false)],
+                    &mut patches,
+                )?;
+            } else {
+                return Err(format!(
+                    "GDML write-back for transformed solid '{solid_name}' requires <scale>"
+                ));
+            }
+        }
         other => {
             return Err(format!(
                 "GDML write-back not yet supported for {} solid '{solid_name}'",
@@ -912,6 +987,75 @@ fn apply_set_solid(src: &str, solid_name: &str, value: &Solid) -> Result<String,
     }
 
     Ok(apply_patches(src, patches))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_pos_rot_pair(
+    src: &str,
+    el: &Element<'_>,
+    pos_tag: &str,
+    pos_ref_tag: &str,
+    rot_tag: &str,
+    rot_ref_tag: &str,
+    pos_mm: Vec3,
+    rot_deg: Vec3,
+    patches: &mut Vec<(Range<usize>, String)>,
+    inserts: &mut Vec<String>,
+) -> Result<(), String> {
+    if let Some(pos_el) = el.child(pos_tag) {
+        let unit_name = pos_el.value("unit").unwrap_or("mm");
+        let scale = eval::unit(unit_name, Dim::Length)
+            .map_err(|e| format!("{pos_tag} unit '{unit_name}': {e}"))?;
+        let vals = [pos_mm[0] / scale, pos_mm[1] / scale, pos_mm[2] / scale];
+        patch_xyz_element(src, pos_el, vals, patches)?;
+    } else if let Some(ref_el) = el.child(pos_ref_tag) {
+        let repl = format!(
+            "<{pos_tag} x=\"{}\" y=\"{}\" z=\"{}\" unit=\"mm\"/>",
+            format_num(pos_mm[0]),
+            format_num(pos_mm[1]),
+            format_num(pos_mm[2]),
+        );
+        patches.push((ref_el.span.clone(), repl));
+    } else if !is_zero_vec(pos_mm) {
+        inserts.push(format!(
+            "<{pos_tag} x=\"{}\" y=\"{}\" z=\"{}\" unit=\"mm\"/>",
+            format_num(pos_mm[0]),
+            format_num(pos_mm[1]),
+            format_num(pos_mm[2]),
+        ));
+    }
+
+    if let Some(rot_el) = el.child(rot_tag) {
+        let unit_name = rot_el.value("unit").unwrap_or("rad");
+        let vals = if unit_name == "deg" || unit_name == "degree" {
+            rot_deg
+        } else {
+            let scale = eval::unit(unit_name, Dim::Angle)
+                .map_err(|e| format!("{rot_tag} unit '{unit_name}': {e}"))?;
+            [
+                rot_deg[0].to_radians() / scale,
+                rot_deg[1].to_radians() / scale,
+                rot_deg[2].to_radians() / scale,
+            ]
+        };
+        patch_xyz_element(src, rot_el, vals, patches)?;
+    } else if let Some(ref_el) = el.child(rot_ref_tag) {
+        let repl = format!(
+            "<{rot_tag} x=\"{}\" y=\"{}\" z=\"{}\" unit=\"deg\"/>",
+            format_num(rot_deg[0]),
+            format_num(rot_deg[1]),
+            format_num(rot_deg[2]),
+        );
+        patches.push((ref_el.span.clone(), repl));
+    } else if !is_zero_vec(rot_deg) {
+        inserts.push(format!(
+            "<{rot_tag} x=\"{}\" y=\"{}\" z=\"{}\" unit=\"deg\"/>",
+            format_num(rot_deg[0]),
+            format_num(rot_deg[1]),
+            format_num(rot_deg[2]),
+        ));
+    }
+    Ok(())
 }
 
 /// Patch `x`, `y`, `z` attribute values on an inline `<position>` or `<rotation>` element.
@@ -1312,5 +1456,85 @@ mod tests {
         assert_eq!(find("Skew"), new_para);
         assert_eq!(find("Trapezoid"), new_trap);
         assert_eq!(find("Pcon"), new_pcon);
+    }
+
+    #[test]
+    fn boolean_operand_transform_write_back_round_trip() {
+        let src = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <define>
+    <position name="cut_pos" x="0" y="0" z="0" unit="mm"/>
+    <rotation name="cut_rot" x="0" y="0" z="0" unit="deg"/>
+  </define>
+  <materials>
+    <material name="Air" Z="7"><D value="0.0012"/><atom value="14.0"/></material>
+    <material name="Iron" Z="26"><D value="7.87"/><atom value="55.85"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="200" y="200" z="200" lunit="mm"/>
+    <box name="Base" x="60" y="60" z="60" lunit="mm"/>
+    <box name="Cut" x="20" y="10" z="80" lunit="mm"/>
+    <subtraction name="Plate">
+      <first ref="Base"/>
+      <second ref="Cut"/>
+      <positionref ref="cut_pos"/>
+      <rotationref ref="cut_rot"/>
+    </subtraction>
+  </solids>
+  <structure>
+    <volume name="PlateV">
+      <materialref ref="Iron"/>
+      <solidref ref="Plate"/>
+    </volume>
+    <volume name="World">
+      <materialref ref="Air"/>
+      <solidref ref="WorldBox"/>
+      <physvol name="Plate_0"><volumeref ref="PlateV"/></physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>
+"#;
+        let doc0 = read_str(src).unwrap();
+        let (g0, _) = build(&doc0).unwrap();
+        let s_plate = g0.solids.iter().position(|s| s.name == "Plate").unwrap();
+        let Solid::Boolean { op, a, b, ta, .. } = g0.solids[s_plate].solid else {
+            panic!("expected boolean");
+        };
+        let new_tb = Affine::IDENTITY
+            .with_mother_translation([12.0, -5.0, 0.0])
+            .with_boolean_euler_deg([10.0, 20.0, 30.0]);
+        let new_solid = Solid::Boolean {
+            op,
+            a,
+            b,
+            ta,
+            tb: new_tb,
+        };
+        let out = apply_edits(
+            src,
+            &[GdmlEdit::SetSolid {
+                solid: "Plate".into(),
+                value: new_solid,
+            }],
+        )
+        .unwrap();
+        // `<define>` untouched, refs replaced inline.
+        assert!(out.contains("<position name=\"cut_pos\""));
+        assert!(!out.contains("<positionref ref=\"cut_pos\""));
+
+        let doc1 = read_str(&out).unwrap();
+        let (g1, _) = build(&doc1).unwrap();
+        let Solid::Boolean { tb: got_tb, .. } = g1.solids[s_plate].solid else {
+            panic!("expected boolean");
+        };
+        let p_exp = new_tb.local_to_parent_origin();
+        let p_got = got_tb.local_to_parent_origin();
+        let r_exp = new_tb.to_boolean_euler_deg();
+        let r_got = got_tb.to_boolean_euler_deg();
+        for k in 0..3 {
+            assert!((p_exp[k] - p_got[k]).abs() < 1e-6);
+            assert!((r_exp[k] - r_got[k]).abs() < 1e-6);
+        }
     }
 }

@@ -288,15 +288,30 @@ impl Affine {
     /// rotation part of this transform (`R = Rz(rz) · Ry(ry) · Rx(rx)` for a rigid
     /// placement, matching `design.md` §5).
     pub fn to_xyz_euler_deg(&self) -> Vec3 {
-        let r = self.rotation_part();
-        let sb = (-r[2][0]).clamp(-1.0, 1.0);
-        let b = sb.asin();
-        let (a, c) = if b.cos().abs() > 1e-12 {
-            (r[2][1].atan2(r[2][2]), r[1][0].atan2(r[0][0]))
-        } else {
-            ((-r[1][2]).atan2(r[1][1]), 0.0)
-        };
-        [a.to_degrees(), b.to_degrees(), c.to_degrees()]
+        euler_xyz_from_matrix(&self.rotation_part())
+    }
+
+    /// Extract GDML **boolean operand** XYZ Euler angles `(rx, ry, rz)` in degrees
+    /// (`design.md` §5: a boolean operand uses `p = R·q + pos`, so the engine transform
+    /// `parent → operand` has linear part `Rᵀ`, the transpose of a physvol).
+    pub fn to_boolean_euler_deg(&self) -> Vec3 {
+        euler_xyz_from_matrix(&transpose(&self.rotation_part()))
+    }
+
+    /// Replace the rotation part of a GDML **boolean operand** transform (`parent →
+    /// operand`, `lin = Rᵀ`) with XYZ Euler angles `(rx, ry, rz)` in degrees while
+    /// keeping the operand's origin in the parent frame intact.
+    pub fn with_boolean_euler_deg(&self, euler_deg: Vec3) -> Affine {
+        let pos = self.local_to_parent_origin();
+        let r_new = euler_xyz_matrix(euler_deg);
+        let lin = transpose(&r_new);
+        let disp = [-dot(lin[0], pos), -dot(lin[1], pos), -dot(lin[2], pos)];
+        Affine {
+            lin,
+            disp,
+            inv: r_new,
+            kind: Kind::Rigid,
+        }
     }
 
     /// Replace the rotation part with GDML-convention XYZ Euler angles `(rx, ry, rz)` in
@@ -343,6 +358,18 @@ impl Affine {
             }
         }
     }
+}
+
+/// Extract GDML XYZ Euler angles `(rx, ry, rz)` in degrees from `R = Rz·Ry·Rx`.
+fn euler_xyz_from_matrix(r: &[Vec3; 3]) -> Vec3 {
+    let sb = (-r[2][0]).clamp(-1.0, 1.0);
+    let b = sb.asin();
+    let (a, c) = if b.cos().abs() > 1e-12 {
+        (r[2][1].atan2(r[2][2]), r[1][0].atan2(r[0][0]))
+    } else {
+        ((-r[1][2]).atan2(r[1][1]), 0.0)
+    };
+    [a.to_degrees(), b.to_degrees(), c.to_degrees()]
 }
 
 /// GDML rotation matrix `R = Rz(rz) · Ry(ry) · Rx(rx)` for angles in degrees.

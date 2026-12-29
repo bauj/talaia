@@ -133,6 +133,26 @@ pub enum GizmoFrame {
     Local,
 }
 
+/// Which operand of a [`Solid::Boolean`] is currently selected for editing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperandSide {
+    Left,
+    Right,
+}
+
+/// Active boolean operand target in the inspector and 3D gizmo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperandTarget {
+    /// Top-level solid of the picked volume.
+    pub root_solid: u32,
+    /// Parent [`Solid::Boolean`] holding the operand transform (`ta` or `tb`).
+    pub bool_solid: u32,
+    /// Whether editing operand A (`ta`) or operand B (`tb`).
+    pub side: OperandSide,
+    /// Solid index of the selected operand (`a` or `b`).
+    pub operand_solid: u32,
+}
+
 /// One step in a recorded `MakeUnique` edit (used for GDML & ROOT write-back).
 #[derive(Clone)]
 pub struct UniqueStepRecord {
@@ -753,6 +773,8 @@ pub struct Document {
     face_draft: Option<FaceDraftSession>,
     /// Shown when the user Alt-drags a placement-shifting face on a shared volume/solid.
     pub shared_face_prompt: Option<String>,
+    /// Selected operand inside a `Solid::Boolean` for inspector / 3D gizmo editing.
+    pub edit_operand: Option<OperandTarget>,
     pub gizmo_frame: GizmoFrame,
     backend_choice: BackendChoice,
     adapter: Option<wgpu::Adapter>,
@@ -888,6 +910,7 @@ impl Document {
             solid_draft: None,
             face_draft: None,
             shared_face_prompt: None,
+            edit_operand: None,
             gizmo_frame: GizmoFrame::Mother,
             backend_choice: choice,
             adapter,
@@ -2872,6 +2895,7 @@ impl Document {
             normal: None,
             face: None,
         });
+        self.edit_operand = None;
         self.refresh_local_check(true);
     }
 

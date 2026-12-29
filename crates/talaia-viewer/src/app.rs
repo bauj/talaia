@@ -1177,6 +1177,7 @@ impl ViewerApp {
                     doc.gizmo_frame,
                     doc.is_dragging_placement(),
                     doc.is_dragging_solid(),
+                    doc.edit_operand,
                     doc.local_check.as_ref(),
                     &doc.local_fixes,
                 ) {
@@ -1219,6 +1220,7 @@ impl ViewerApp {
                         inspector::Asked::StepSolidDrag(val) => doc.step_solid_drag(val),
                         inspector::Asked::CommitSolidDrag => doc.commit_solid_drag(),
                         inspector::Asked::SetSolid(s, val) => doc.set_solid(s, val),
+                        inspector::Asked::SelectOperand(op) => doc.edit_operand = op,
                     }
                 }
             });

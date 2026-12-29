@@ -1390,3 +1390,130 @@ fn face_edit_atomic_undo_and_save_round_trip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn boolean_tree_operand_edit_undo_and_save_round_trip() {
+    let _one = serial();
+    let dir = std::env::temp_dir().join(format!("talaia_bool_edit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gdml_path = dir.join("bool.gdml");
+    let gdml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <materials>
+    <material name="G4_AIR" Z="7"><D value="0.0012"/><atom value="14.0"/></material>
+    <material name="Iron" Z="26"><D value="7.87"/><atom value="55.85"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="200" y="200" z="200" lunit="mm"/>
+    <box name="Base" x="60" y="60" z="60" lunit="mm"/>
+    <box name="Hole" x="16" y="16" z="80" lunit="mm"/>
+    <subtraction name="Plate">
+      <first ref="Base"/>
+      <second ref="Hole"/>
+      <position name="p0" x="0" y="0" z="0" unit="mm"/>
+    </subtraction>
+  </solids>
+  <structure>
+    <volume name="PlateV">
+      <materialref ref="Iron"/>
+      <solidref ref="Plate"/>
+    </volume>
+    <volume name="World">
+      <materialref ref="G4_AIR"/>
+      <solidref ref="WorldBox"/>
+      <physvol name="Plate_0"><volumeref ref="PlateV"/></physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>
+"#;
+    std::fs::write(&gdml_path, gdml).unwrap();
+
+    let p_clone = gdml_path.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 650.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(cc, Some(p_clone.clone()), BackendChoice::Cpu, DevOptions::default())
+        });
+    step_until(&mut h, "geometry to open", |a| {
+        a.document().is_some() || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    let (s_plate, s_hole, orig_plate) = {
+        let doc = h.state().document().unwrap();
+        let sp = doc.g.solids.iter().position(|s| s.name == "Plate").unwrap() as u32;
+        let sh = doc.g.solids.iter().position(|s| s.name == "Hole").unwrap() as u32;
+        (sp, sh, doc.g.solids[sp as usize].solid.clone())
+    };
+    // Originally origin (0,0,0) is inside the Hole cutout -> Air (World).
+    let world_v = h.state().document().unwrap().g.world;
+    let plate_v = h
+        .state()
+        .document()
+        .unwrap()
+        .g
+        .volumes
+        .iter()
+        .position(|v| v.name == "PlateV")
+        .unwrap() as u32;
+    assert_eq!(
+        h.state().document().unwrap().g.locate_point([0.0, 0.0, 0.0]).volume(&h.state().document().unwrap().g),
+        Some(world_v)
+    );
+
+    // Move operand B (Hole) to x = +20 mm -> origin becomes PlateV, (20,0,0) becomes World!
+    let talaia::solid::Solid::Boolean { op, a, b, ta, .. } = orig_plate else {
+        panic!("expected boolean");
+    };
+    let shifted_plate = talaia::solid::Solid::Boolean {
+        op,
+        a,
+        b,
+        ta,
+        tb: talaia::Affine::IDENTITY.with_mother_translation([20.0, 0.0, 0.0]),
+    };
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .set_solid(s_plate, shifted_plate);
+    h.run_steps(2);
+    {
+        let doc = h.state().document().unwrap();
+        assert_eq!(doc.g.locate_point([0.0, 0.0, 0.0]).volume(&doc.g), Some(plate_v));
+        assert_eq!(doc.g.locate_point([20.0, 0.0, 0.0]).volume(&doc.g), Some(world_v));
+    }
+
+    // Also resize operand primitive Hole (dx: 8 -> 4 mm) -> (26,0,0) becomes PlateV!
+    h.state_mut().document_mut().unwrap().set_solid(
+        s_hole,
+        talaia::solid::Solid::Box {
+            dx: 4.0,
+            dy: 8.0,
+            dz: 40.0,
+        },
+    );
+    h.run_steps(2);
+    {
+        let doc = h.state().document().unwrap();
+        assert_eq!(doc.g.locate_point([26.0, 0.0, 0.0]).volume(&doc.g), Some(plate_v));
+    }
+
+    // Undo restores Hole dx = 8, Save writes shifted Plate to GDML, re-read matches.
+    h.state_mut().document_mut().unwrap().undo();
+    h.run_steps(1);
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .save_geometry(None)
+        .unwrap();
+    let (loaded, _) =
+        talaia_scene::open::open(&gdml_path, &talaia_scene::Store::none()).unwrap();
+    let g2 = loaded.geometry;
+    let pv2 = g2.volumes.iter().position(|v| v.name == "PlateV").unwrap() as u32;
+    assert_eq!(g2.locate_point([0.0, 0.0, 0.0]).volume(&g2), Some(pv2));
+    assert_eq!(g2.locate_point([20.0, 0.0, 0.0]).volume(&g2), Some(g2.world));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

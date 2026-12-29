@@ -9,7 +9,7 @@ use talaia::view::short_name;
 use talaia::{Affine, Geometry, Status};
 use talaia_scene::CompiledHiding;
 
-use crate::document::GizmoFrame;
+use crate::document::{GizmoFrame, OperandSide, OperandTarget};
 use crate::pick::{Picked, instance_box, placements_of};
 
 /// What the inspector asks for.
@@ -61,6 +61,8 @@ pub enum Asked {
     CommitSolidDrag,
     /// Apply a discrete typed solid parameter edit.
     SetSolid(u32, Solid),
+    /// Select (or deselect) an operand inside a boolean solid tree.
+    SelectOperand(Option<OperandTarget>),
 }
 
 fn row(ui: &mut egui::Ui, key: &str, value: impl Into<egui::WidgetText>) {
@@ -90,6 +92,7 @@ pub fn ui(
     gizmo_frame: GizmoFrame,
     dragging: bool,
     dragging_solid: bool,
+    edit_operand: Option<OperandTarget>,
     local_check: Option<&LocalCheck>,
     local_fixes: &[FixSuggestion],
 ) -> Option<Asked> {
@@ -277,7 +280,7 @@ pub fn ui(
                             format!("{} .. {} mm", point(b.lo), point(b.hi)),
                         );
                     }
-                    if let Some(a) = solid_section(ui, g, solid, dragging_solid) {
+                    if let Some(a) = solid_section(ui, g, solid, dragging_solid, edit_operand) {
                         asked = Some(a);
                     }
                     let m = &g.materials[material as usize];
@@ -691,6 +694,7 @@ fn solid_section(
     g: &Geometry,
     solid_id: u32,
     dragging_solid: bool,
+    edit_operand: Option<OperandTarget>,
 ) -> Option<Asked> {
     let info = &g.solids[solid_id as usize];
     ui.separator();
@@ -1057,12 +1061,15 @@ fn solid_section(
                 },
             );
         }
-        Solid::Boolean { a, b, .. } => {
-            row(ui, "left", short_name(&g.solids[*a as usize].name));
-            row(ui, "right", short_name(&g.solids[*b as usize].name));
+        Solid::Boolean { .. } => {
+            return boolean_tree_ui(ui, g, solid_id, dragging_solid, edit_operand);
         }
-        Solid::Transformed { solid, .. } => {
-            row(ui, "base", short_name(&g.solids[*solid as usize].name));
+        Solid::Transformed { solid: inner, .. } => {
+            row(ui, "base", short_name(&g.solids[*inner as usize].name));
+            if let Some(a) = solid_section(ui, g, *inner, dragging_solid, edit_operand) {
+                return Some(a);
+            }
+            return None;
         }
         Solid::GenericPolycone { .. } | Solid::HalfSpace { .. } | Solid::Unsupported { .. } => {
             ui.weak("Editing not available for this solid kind.");
@@ -1081,5 +1088,185 @@ fn solid_section(
         }
     } else {
         None
+    }
+}
+
+fn boolean_tree_ui(
+    ui: &mut egui::Ui,
+    g: &Geometry,
+    root_solid: u32,
+    dragging_solid: bool,
+    edit_operand: Option<OperandTarget>,
+) -> Option<Asked> {
+    let mut asked = None;
+    let active = edit_operand.filter(|o| o.root_solid == root_solid);
+    ui.label(egui::RichText::new("Boolean tree (click operand to edit):").small().weak());
+    render_bool_node(ui, g, root_solid, root_solid, 0, active, &mut asked);
+
+    if let Some(op) = active {
+        ui.add_space(4.0);
+        ui.separator();
+        let side_lbl = match op.side {
+            OperandSide::Left => "A (left)",
+            OperandSide::Right => "B (right)",
+        };
+        let op_name = short_name(&g.solids[op.operand_solid as usize].name);
+        ui.horizontal(|ui| {
+            ui.strong(format!("Operand {side_lbl}: {op_name}"));
+            if ui.small_button("×").on_hover_text("Deselect operand").clicked() {
+                asked = Some(Asked::SelectOperand(None));
+            }
+        });
+
+        // Edit operand transform (`ta` or `tb`) on `op.bool_solid`.
+        if let Solid::Boolean {
+            op: bool_op,
+            a,
+            b,
+            ta,
+            tb,
+        } = g.solids[op.bool_solid as usize].solid
+        {
+            let cur_tf = match op.side {
+                OperandSide::Left => ta,
+                OperandSide::Right => tb,
+            };
+            let mut pos = cur_tf.local_to_parent_origin();
+            let mut rot = cur_tf.to_boolean_euler_deg();
+            let mut pos_agg = DragAgg::default();
+            let mut rot_agg = DragAgg::default();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("pos (mm)").weak());
+                for (i, prefix) in ["x ", "y ", "z "].iter().enumerate() {
+                    let r = ui.add(
+                        egui::DragValue::new(&mut pos[i])
+                            .prefix(*prefix)
+                            .speed(0.5)
+                            .max_decimals(3),
+                    );
+                    pos_agg.track(&r);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("rot (°)").weak());
+                for (i, prefix) in ["x ", "y ", "z "].iter().enumerate() {
+                    let r = ui.add(
+                        egui::DragValue::new(&mut rot[i])
+                            .prefix(*prefix)
+                            .speed(0.5)
+                            .max_decimals(2),
+                    );
+                    rot_agg.track(&r);
+                }
+            });
+            let started = pos_agg.started || rot_agg.started;
+            let stopped = pos_agg.stopped || rot_agg.stopped;
+            let changed = pos_agg.changed || rot_agg.changed;
+            let dragged = pos_agg.dragged || rot_agg.dragged;
+            if started {
+                asked = Some(Asked::BeginSolidDrag(op.bool_solid));
+            } else if stopped {
+                asked = Some(Asked::CommitSolidDrag);
+            } else if changed {
+                let mut next_tf = cur_tf;
+                if pos_agg.changed {
+                    next_tf = next_tf.with_mother_translation(pos);
+                }
+                if rot_agg.changed {
+                    next_tf = next_tf.with_boolean_euler_deg(rot);
+                }
+                let next_solid = match op.side {
+                    OperandSide::Left => Solid::Boolean {
+                        op: bool_op,
+                        a,
+                        b,
+                        ta: next_tf,
+                        tb,
+                    },
+                    OperandSide::Right => Solid::Boolean {
+                        op: bool_op,
+                        a,
+                        b,
+                        ta,
+                        tb: next_tf,
+                    },
+                };
+                if dragged || dragging_solid {
+                    asked = Some(Asked::StepSolidDrag(next_solid));
+                } else {
+                    asked = Some(Asked::SetSolid(op.bool_solid, next_solid));
+                }
+            }
+        }
+
+        // Inline primitive parameter editor for the selected operand (when primitive).
+        if !matches!(
+            g.solids[op.operand_solid as usize].solid,
+            Solid::Boolean { .. } | Solid::Transformed { .. }
+        ) {
+            ui.push_id(("operand_solid", op.operand_solid), |ui| {
+                if let Some(a) = solid_section(ui, g, op.operand_solid, dragging_solid, None) {
+                    asked = Some(a);
+                }
+            });
+        }
+    }
+    asked
+}
+
+fn render_bool_node(
+    ui: &mut egui::Ui,
+    g: &Geometry,
+    root_solid: u32,
+    sid: u32,
+    depth: usize,
+    active: Option<OperandTarget>,
+    asked: &mut Option<Asked>,
+) {
+    if depth > 12 {
+        return;
+    }
+    match g.solids[sid as usize].solid {
+        Solid::Boolean { op, a, b, .. } => {
+            let op_str = match op {
+                talaia::solid::BoolOp::Union => "Union (+)",
+                talaia::solid::BoolOp::Subtraction => "Subtraction (−)",
+                talaia::solid::BoolOp::Intersection => "Intersection (∩)",
+            };
+            ui.label(egui::RichText::new(op_str).small().strong());
+            ui.indent(("bool_node", sid, depth), |ui| {
+                for (side, tag, child) in [
+                    (OperandSide::Left, "A", a),
+                    (OperandSide::Right, "B", b),
+                ] {
+                    let tgt = OperandTarget {
+                        root_solid,
+                        bool_solid: sid,
+                        side,
+                        operand_solid: child,
+                    };
+                    let sel = active == Some(tgt);
+                    let cname = short_name(&g.solids[child as usize].name);
+                    let ckind = g.solids[child as usize].solid.kind_name();
+                    if ui
+                        .selectable_label(sel, format!("{tag}: {cname} ({ckind})"))
+                        .on_hover_text("Click to edit operand transform (and parameters); press T for 3D gizmo")
+                        .clicked()
+                    {
+                        *asked = Some(Asked::SelectOperand(if sel { None } else { Some(tgt) }));
+                    }
+                    if matches!(
+                        g.solids[child as usize].solid,
+                        Solid::Boolean { .. } | Solid::Transformed { .. }
+                    ) {
+                        render_bool_node(ui, g, root_solid, child, depth + 1, active, asked);
+                    }
+                }
+            });
+        }
+        Solid::Transformed { solid: inner, .. } => {
+            render_bool_node(ui, g, root_solid, inner, depth + 1, active, asked);
+        }
+        _ => {}
     }
 }
