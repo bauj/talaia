@@ -2002,7 +2002,6 @@ fn view3d_ui(
             r,
             u,
             out_n,
-            false,
             &mut doc.axes_offset_3d,
         );
     }
@@ -2148,7 +2147,6 @@ fn slice_ui(
             fr.u,
             fr.v,
             fr.n,
-            true,
             &mut doc.axes_offset_slice,
         )
     } else {

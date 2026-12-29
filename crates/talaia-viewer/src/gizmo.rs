@@ -125,10 +125,9 @@ pub fn triad_rect(view: egui::Rect, offset: egui::Vec2) -> Option<egui::Rect> {
 }
 
 /// Draw a moveable 3D XYZ triad widget anchored at the bottom-left of `view` (offset by
-/// `offset`, updated when dragged). Projects world `(X, Y, Z)` onto the view's `(right,
-/// up, out_normal)` basis; when `tilt_depth` is true (used in the 2D slice view), adds a
-/// subtle depth tilt so the out-of-plane axis stays legible on axis-aligned and radial
-/// slices alike. Returns `true` when the pointer is over or dragging the widget.
+/// `offset`, updated when dragged). Projects world `(X, Y, Z)` orthographically onto the
+/// view's `(right, up, out_normal)` basis. Returns `true` when the pointer is over or
+/// dragging the widget.
 #[allow(clippy::too_many_arguments)]
 pub fn triad_widget(
     ui: &mut egui::Ui,
@@ -137,7 +136,6 @@ pub fn triad_widget(
     right: talaia::Vec3,
     up: talaia::Vec3,
     out_normal: talaia::Vec3,
-    tilt_depth: bool,
     offset: &mut egui::Vec2,
 ) -> bool {
     const W: f32 = 72.0;
@@ -194,15 +192,9 @@ pub fn triad_widget(
         .iter()
         .enumerate()
         .map(|(k, (_, d, _))| {
-            let mut sx = dot3(*d, right) as f32;
-            let mut sy = dot3(*d, up) as f32;
+            let sx = dot3(*d, right) as f32;
+            let sy = dot3(*d, up) as f32;
             let sz = dot3(*d, out_normal) as f32;
-            if tilt_depth {
-                // Subtle isometric depth hint so out-of-plane axes stay visible on
-                // axis-aligned and radial slices.
-                sx += 0.30 * sz;
-                sy += 0.24 * sz;
-            }
             (k, egui::vec2(sx, -sy) * ARM, sz)
         })
         .collect();
@@ -234,10 +226,13 @@ pub fn triad_widget(
                 col,
             );
         } else {
-            // Nearly perpendicular to the screen: draw a dot + offset label.
-            painter.circle_filled(centre, 3.5, col);
+            // Perpendicular to the screen: draw a clean out-of-plane ring/dot + label.
+            painter.circle_stroke(centre, 4.5, egui::Stroke::new(1.5, col));
+            if sz >= 0.0 {
+                painter.circle_filled(centre, 2.0, col);
+            }
             painter.text(
-                centre + egui::vec2(9.0, -9.0),
+                centre + egui::vec2(10.0, -10.0),
                 egui::Align2::CENTER_CENTER,
                 label,
                 egui::FontId::proportional(10.5),
@@ -245,8 +240,8 @@ pub fn triad_widget(
             );
         }
     }
-    painter.circle_filled(centre, 2.4, egui::Color32::WHITE);
-    painter.circle_stroke(centre, 2.4, egui::Stroke::new(0.8, egui::Color32::BLACK));
+    painter.circle_filled(centre, 2.0, egui::Color32::WHITE);
+    painter.circle_stroke(centre, 2.0, egui::Stroke::new(0.8, egui::Color32::BLACK));
 
     resp.hovered() || resp.dragged()
 }
