@@ -507,9 +507,36 @@ pub fn draw_overlay(proj: &Proj<'_>, doc: &Document, painter: &egui::Painter) {
         }
     };
 
-    // Always highlight the edited/picked placement's live local-check problems.
+    // Always highlight the edited/picked placement's live local-check problems:
+    // cyan wireframe for the conflicting partner volume(s), magenta/orange for the
+    // overlap/protrusion region itself.
+    const PARTNER_COLOUR: egui::Color32 = egui::Color32::from_rgb(70, 210, 240);
     if let Some(chk) = &doc.local_check {
+        let edit_path = doc.picked.as_ref().map(|pk| pk.edit_path());
         for prob in &chk.problems {
+            if let Some(ep) = &edit_path {
+                let partner_path = match prob.kind {
+                    LocalProblemKind::Overlap {
+                        other_placement, ..
+                    } => prefix_to_vol(&doc.g, ep, prob.mother).and_then(|mut base| {
+                        base.extend_from_slice(&doc.g.entry_chain(prob.mother, other_placement)?);
+                        Some(base)
+                    }),
+                    LocalProblemKind::Protrusion => prefix_to_vol(&doc.g, ep, prob.mother),
+                    LocalProblemKind::DaughterProtrusion {
+                        daughter_placement, ..
+                    } => doc.g.entry_chain(prob.mother, daughter_placement).map(|c| {
+                        let mut base = ep.clone();
+                        base.extend_from_slice(&c);
+                        base
+                    }),
+                };
+                if let Some(pp) = partner_path
+                    && let Some(pb) = crate::pick::instance_box(&doc.g, &pp)
+                {
+                    draw_box(pb, PARTNER_COLOUR, 1.8);
+                }
+            }
             let Some(b) = prob.world_bbox else {
                 continue;
             };
@@ -565,4 +592,16 @@ pub fn draw_overlay(proj: &Proj<'_>, doc: &Document, painter: &egui::Painter) {
             );
         }
     }
+}
+
+fn prefix_to_vol(g: &Geometry, path: &[u32], target_v: u32) -> Option<Vec<u32>> {
+    if g.world == target_v {
+        return Some(Vec::new());
+    }
+    for (k, &p) in path.iter().enumerate() {
+        if g.placements[p as usize].volume == target_v {
+            return Some(path[..=k].to_vec());
+        }
+    }
+    None
 }

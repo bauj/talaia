@@ -22,8 +22,11 @@ pub enum Asked {
     HideVolume(String),
     /// Isolate this volume and everything inside it.
     IsolateVolume(String),
-    /// Isolate a set of volumes together (e.g. an overlapping pair or local problem).
-    IsolateVolumes(Vec<String>),
+    /// Isolate a set of volumes together, keeping `solid` opaque and ghosting the rest.
+    IsolateProblem {
+        all: Vec<String>,
+        solid: Option<String>,
+    },
     /// Make this volume a semi-transparent ghost shell.
     GhostVolume(String),
     /// Stop drawing this volume as a ghost shell.
@@ -134,10 +137,16 @@ pub fn ui(
                     if !all_names.is_empty()
                         && ui
                             .small_button("Isolate overlap")
-                            .on_hover_text("Show only the overlapping volumes in 3D and slice")
+                            .on_hover_text(
+                                "Isolate the overlapping volumes, ghosting the other volume(s) so both are visible",
+                            )
                             .clicked()
                     {
-                        asked = Some(Asked::IsolateVolumes(all_names));
+                        let solid = all_names.first().cloned();
+                        asked = Some(Asked::IsolateProblem {
+                            all: all_names,
+                            solid,
+                        });
                     }
                 });
             }
@@ -463,11 +472,14 @@ pub fn ui(
                         if ui
                             .small_button("Isolate problem")
                             .on_hover_text(
-                                "Show only the volumes involved in these local problems",
+                                "Isolate the conflicting volumes, ghosting the partner(s) so both are visible",
                             )
                             .clicked()
                         {
-                            asked = Some(Asked::IsolateVolumes(all_prob_vols));
+                            asked = Some(Asked::IsolateProblem {
+                                all: all_prob_vols,
+                                solid: Some(self_vol_name.clone()),
+                            });
                         }
                     });
                     for prob in chk.problems.iter().take(4) {
@@ -538,13 +550,16 @@ pub fn ui(
                                     asked = Some(Asked::PickPath(tp, prob.world_point));
                                 }
                             }
-                            if n > 1 && ui.small_button("Iso").on_hover_text("Isolate just these two volumes").clicked() {
+                            if n > 1 && ui.small_button("Iso").on_hover_text("Isolate just these two volumes (ghosting partner)").clicked() {
                                 let mut pair = vec![self_vol_name.clone()];
                                 let pn = g.volumes[partner_v as usize].name.clone();
                                 if !pair.contains(&pn) {
                                     pair.push(pn);
                                 }
-                                asked = Some(Asked::IsolateVolumes(pair));
+                                asked = Some(Asked::IsolateProblem {
+                                    all: pair,
+                                    solid: Some(self_vol_name.clone()),
+                                });
                             }
                         });
                     }

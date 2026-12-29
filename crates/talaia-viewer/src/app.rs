@@ -1137,8 +1137,8 @@ impl ViewerApp {
                         inspector::Asked::IsolateVolume(name) => {
                             doc.apply(Edit::Isolate(Some(Rule::Volumes(vec![name]))));
                         }
-                        inspector::Asked::IsolateVolumes(names) => {
-                            doc.apply(Edit::Isolate(Some(Rule::Volumes(names))));
+                        inspector::Asked::IsolateProblem { all, solid } => {
+                            doc.isolate_problem(all, solid);
                         }
                         inspector::Asked::GhostVolume(name) => {
                             doc.apply(Edit::GhostRule(Rule::Volumes(vec![name])));

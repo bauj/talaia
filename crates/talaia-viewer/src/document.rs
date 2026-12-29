@@ -2258,8 +2258,25 @@ impl Document {
     }
 
     /// Pick a specific placement path (e.g. clicking an overlapping sibling or daughter in
-    /// the inspector).
+    /// the inspector). If an overlap-isolation view is active (multiple isolated volumes
+    /// with ghosts), swap which volume is solid and which is ghosted.
     pub fn pick_path(&mut self, path: Vec<u32>, point: Option<Vec3>) {
+        if let Some(Rule::Volumes(iso)) = self.scene.hiding.isolate.clone()
+            && iso.len() > 1
+            && !self.scene.hiding.ghost.is_empty()
+            && let Some(new_v) = path.last().map(|&p| self.g.placements[p as usize].volume)
+        {
+            let new_name = self.g.volumes[new_v as usize].name.clone();
+            if iso.contains(&new_name) {
+                let others: Vec<String> = iso.into_iter().filter(|n| n != &new_name).collect();
+                self.scene.hiding.ghost = if others.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Rule::Volumes(others)]
+                };
+                self.sync_hiding();
+            }
+        }
         let world_box = pick::instance_box(&self.g, &path);
         let pt = point
             .or_else(|| world_box.map(|b| b.center()))
@@ -2276,6 +2293,32 @@ impl Document {
             normal: None,
         });
         self.refresh_local_check(true);
+    }
+
+    /// Isolate `all_vols` (e.g. an overlapping pair or mother + protruding daughter),
+    /// ghosting the partner volume(s) other than `solid_vol` so both can be seen clearly
+    /// in 3D, and frame them.
+    pub fn isolate_problem(&mut self, all_vols: Vec<String>, solid_vol: Option<String>) {
+        if all_vols.is_empty() {
+            return;
+        }
+        let mut next = self.scene.clone();
+        let rule = Rule::Volumes(all_vols.clone());
+        next.hiding.isolate = Some(rule.clone());
+        if let Some(sv) = solid_vol
+            && all_vols.len() > 1
+        {
+            let others: Vec<String> = all_vols.into_iter().filter(|n| n != &sv).collect();
+            if !others.is_empty() {
+                next.hiding.ghost = vec![Rule::Volumes(others)];
+            }
+        }
+        self.apply(Edit::ApplyScene {
+            name: "isolate problem".into(),
+            scene: Box::new(next),
+            keep_pins: true,
+        });
+        self.frame_rule(&rule);
     }
 
     /// Frame the region in the 3D view for an image of `aspect`.
