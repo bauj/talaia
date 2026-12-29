@@ -1708,8 +1708,26 @@ fn section_menu_ui(ui: &mut egui::Ui, doc: &mut Document) {
                         }
                     }
                     CutState::Wedge {
-                        point, from, to, ..
+                        point,
+                        axis,
+                        zero,
+                        from,
+                        to,
                     } => {
+                        let cur_ax = cuts::along_axis(talaia::vec3::normalize(*axis));
+                        ui.horizontal(|ui| {
+                            ui.weak("axis");
+                            for (name, k) in [("x", 0), ("y", 1), ("z", 2)] {
+                                if ui.selectable_label(cur_ax == Some(k), name).clicked()
+                                    && cur_ax != Some(k)
+                                {
+                                    let (ax, z0) = cuts::RADIAL[k];
+                                    *axis = ax;
+                                    *zero = z0;
+                                    changed = true;
+                                }
+                            }
+                        });
                         ui.horizontal(|ui| {
                             changed |= drag(ui, from, "from ", 0.5);
                             changed |= drag(ui, to, "to ", 0.5);
@@ -1719,6 +1737,7 @@ fn section_menu_ui(ui: &mut egui::Ui, doc: &mut Document) {
                             ui.weak("axis through");
                             changed |= drag(ui, &mut point[0], "x ", speed);
                             changed |= drag(ui, &mut point[1], "y ", speed);
+                            changed |= drag(ui, &mut point[2], "z ", speed);
                         });
                     }
                     CutState::Box { lo, hi, keep } => {

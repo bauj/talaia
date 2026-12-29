@@ -267,6 +267,9 @@ fn handles(doc: &Document) -> Vec<Handle> {
             }
             CutState::Wedge { .. } => {
                 let base = wedge_centre(doc, c);
+                if doc.cut_selected == Some(k) {
+                    rings(&mut out, k, false, base, r);
+                }
                 out.push(Handle {
                     cut: k,
                     grip: Grip::WedgeCenter,
@@ -452,6 +455,36 @@ fn dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Option<Cut
                 point: add(point, shift),
                 axis,
                 zero,
+                from,
+                to,
+            }
+        }
+        (
+            CutState::Wedge {
+                point,
+                axis,
+                zero,
+                from,
+                to,
+            },
+            Grip::Ring(k),
+        ) => {
+            let c = d.handle.base;
+            let rho = norm(sub(d.handle.at, c));
+            let mut angle = ring_angle(proj, c, k, rho, d.pressed, d.from, pos)?;
+            if !free {
+                let step = STEP_DEG.to_radians();
+                angle = (angle / step).round() * step;
+            }
+            let mut rot_ax = [0.0; 3];
+            rot_ax[k] = 1.0;
+            let new_axis = normalize(turn(normalize(axis), rot_ax, angle));
+            let raw_zero = turn(normalize(zero), rot_ax, angle);
+            let new_zero = normalize(sub(raw_zero, scale(new_axis, dot(raw_zero, new_axis))));
+            CutState::Wedge {
+                point,
+                axis: new_axis,
+                zero: new_zero,
                 from,
                 to,
             }
