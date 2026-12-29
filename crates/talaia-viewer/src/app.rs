@@ -999,9 +999,13 @@ impl ViewerApp {
                         doc.view3d.preview_scale_cpu
                     );
                     // Right-to-left layout: GPU on the far right, then CPU, then detail text.
+                    let gpu_tip = match doc.gpu_fallback_reason() {
+                        Some(why) => format!("GPU fallback active: {why}\n{stats_tip}"),
+                        None => format!("Fast f32 GPU ray tracer\n{stats_tip}"),
+                    };
                     if ui
                         .selectable_label(on_gpu, "GPU")
-                        .on_hover_text(format!("Fast f32 GPU ray tracer\n{stats_tip}"))
+                        .on_hover_text(gpu_tip)
                         .clicked()
                         && (!on_gpu || doc.backend_choice() == BackendChoice::Cpu)
                     {
@@ -1022,6 +1026,9 @@ impl ViewerApp {
                     if compiling {
                         ui.weak("GPU compiling…");
                         ui.spinner();
+                    } else if let Some(why) = doc.gpu_fallback_reason() {
+                        ui.colored_label(ui.visuals().warn_fg_color, "CPU (fallback)")
+                            .on_hover_text(why);
                     } else {
                         ui.weak(doc.view3d.backend_name())
                             .on_hover_text(stats_tip);

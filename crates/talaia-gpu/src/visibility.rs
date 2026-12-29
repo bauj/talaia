@@ -100,6 +100,10 @@ pub struct GpuVisibility {
     enters_x: Vec<bool>,
     shown_out: Vec<bool>,
     shown_in: Vec<bool>,
+    /// Per entry and state: entering this entry enters a hidden subtree (`in H`), so
+    /// nothing at or below it is worth entering.
+    dead_out: Vec<bool>,
+    dead_in: Vec<bool>,
     ghost: Vec<bool>,
     pub has_ghosts: bool,
     pub level: Option<u32>,
@@ -151,6 +155,8 @@ impl GpuVisibility {
             enters_x: vec![false; n],
             shown_out: vec![true; n],
             shown_in: vec![true; n],
+            dead_out: vec![false; n],
+            dead_in: vec![false; n],
             ghost,
             has_ghosts,
             level: vis.level,
@@ -191,6 +197,8 @@ impl GpuVisibility {
             out.shown_in[k] = t.shown[k][1];
             out.drawn_out[k] = own && t.shown[k][0];
             out.drawn_in[k] = own && t.shown[k][1];
+            out.dead_out[k] = t.dead[k][0];
+            out.dead_in[k] = t.dead[k][1];
         }
         Ok(out)
     }
@@ -216,6 +224,11 @@ impl GpuVisibility {
                 1 | 3 => return true,
                 2 => return false,
                 _ => {}
+            }
+            let dead = if inside { v.dead_in[k] } else { v.dead_out[k] };
+            if dead {
+                memo[k][s] = 2;
+                return false;
             }
             // Below the level shown nothing is seen, but the entry itself may be at it.
             let drawn = if inside {
@@ -286,6 +299,8 @@ struct Transitions {
     enters: Vec<bool>,
     /// Its instance drawn, outside X and inside it.
     shown: Vec<[bool; 2]>,
+    /// Entering the entry enters a hidden subtree (`in H`), outside X and inside it.
+    dead: Vec<[bool; 2]>,
 }
 
 /// The rules' states walked from the world down, level by level (a level once per depth
@@ -310,6 +325,7 @@ fn transitions(
     // Per entry: the state entering it leads to, from each state (None: not met).
     let mut to: Vec<[Option<u8>; 2]> = vec![[None; 2]; n];
     let mut shown: Vec<[Option<bool>; 2]> = vec![[None; 2]; n];
+    let mut dead: Vec<[bool; 2]> = vec![[false; 2]; n];
     let world_level = e.volumes[e.world as usize].level;
     let mut todo: Vec<(u32, usize, u8)> = Vec::new();
     let mut done: HashMap<(u32, usize, u8), ()> = HashMap::new();
@@ -339,6 +355,26 @@ fn transitions(
                     *s = cur;
                 }
             }
+            let from = bit as usize;
+            // Entering a `hide: in H` subtree is a terminal dead end (nothing at or below
+            // it can ever be drawn), so it does not need its own state bit on the GPU.
+            let hidden_subtree = rules
+                .hide
+                .iter()
+                .zip(&states)
+                .any(|(m, s)| m.selects_subtree(s));
+            if hidden_subtree {
+                if to[k][from].is_some_and(|t| t != bit) {
+                    return Err(too_much());
+                }
+                to[k][from] = Some(bit);
+                if shown[k][from].is_some_and(|d| d) {
+                    return Err(too_much());
+                }
+                shown[k][from] = Some(false);
+                dead[k][from] = true;
+                continue;
+            }
             let next = match seen.iter().position(|s| *s == states) {
                 Some(i) => i as u8,
                 None if seen.len() < 2 => {
@@ -351,7 +387,6 @@ fn transitions(
             if bit == 1 && next == 0 {
                 return Err(too_much());
             }
-            let from = bit as usize;
             if to[k][from].is_some_and(|t| t != next) {
                 return Err(too_much());
             }
@@ -376,6 +411,7 @@ fn transitions(
             .iter()
             .map(|s| [s[0].unwrap_or(false), s[1].unwrap_or(false)])
             .collect(),
+        dead,
     })
 }
 

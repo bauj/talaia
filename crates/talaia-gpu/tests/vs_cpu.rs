@@ -826,4 +826,35 @@ fn hidden_overlapping_sibling_does_not_mask_isolated_volume() {
         hits_second_g > 500,
         "expected Second to be visible when First is ghosted, got {hits_second_g} hits"
     );
+
+    // Hide `in lv First` AND Isolate `in lv Second` together must fit on the GPU (no CPU fallback)!
+    let hide_m = talaia_scene::Rule::Inside(Box::new(talaia_scene::Rule::Volumes(vec![
+        "First".into(),
+    ])))
+    .compile(&g)
+    .unwrap();
+    let iso_m = talaia_scene::Rule::Inside(Box::new(talaia_scene::Rule::Volumes(vec![
+        "Second".into(),
+    ])))
+    .compile(&g)
+    .unwrap();
+    let mut vis_both = Visibility::all(&g);
+    vis_both.drawn[v_world as usize] = false;
+    let rules = talaia_gpu::InstanceRules {
+        hide: &[hide_m],
+        only: Some(&iso_m),
+    };
+    let gvis = GpuVisibility::with_rules(&g, &e, &vis_both, &rules)
+        .expect("hide + isolate together must fit on GPU");
+    gg.set_visibility(gpu, &e, &gvis).expect("set vis both");
+    let frame_b = gg.render(gpu, &cam).expect("render both");
+    let hits_second_b = frame_b
+        .hits
+        .iter()
+        .filter(|h| gg.hit_volume(h) == Some(v_second))
+        .count();
+    assert!(
+        hits_second_b > 500,
+        "expected Second visible under hide First + isolate Second on GPU, got {hits_second_b}"
+    );
 }

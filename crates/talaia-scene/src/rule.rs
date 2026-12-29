@@ -395,6 +395,12 @@ impl Matcher {
         self.eval(self.root, node, cur)
     }
 
+    /// Whether the rule selects `node` **and every descendant below it** (true when the
+    /// root is `in (...)` and its slot is active in `cur`).
+    pub fn selects_subtree(&self, cur: &[bool]) -> bool {
+        matches!(self.ops[self.root], Op::Inside(s) if cur[s])
+    }
+
     fn eval(&self, op: usize, node: &Node, cur: &[bool]) -> bool {
         match &self.ops[op] {
             Op::Placement(m, _) => node.placement.is_some_and(|p| m[p as usize]),

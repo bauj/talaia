@@ -560,6 +560,7 @@ pub struct Document {
     /// Whether the 3D view is currently using the CPU only because the active hiding
     /// rules or cuts exceed the GPU's limits (switches back automatically once they fit).
     gpu_fallback: bool,
+    gpu_fallback_reason: Option<String>,
     /// Show cut outlines and handles in the 3D view (selected cut is always shown).
     pub show_cuts: bool,
     /// Show the 2D slice plane rectangle and handles in the 3D view.
@@ -684,6 +685,7 @@ impl Document {
             gpu,
             gpu_ready: None,
             gpu_fallback: false,
+            gpu_fallback_reason: None,
             show_cuts: true,
             slice_in_3d: false,
             slice_moving: false,
@@ -1919,6 +1921,7 @@ impl Document {
                         ));
                     }
                     self.gpu_fallback = false;
+                    self.gpu_fallback_reason = None;
                     self.view3d
                         .set_backend(Box::new(GpuBackend::new(ready, Some(ctx.clone()))));
                 }
@@ -1929,6 +1932,7 @@ impl Document {
                         .push(format!("tracing on the CPU: {why}"));
                 }
                 self.gpu_fallback = true;
+                self.gpu_fallback_reason = Some(why);
                 if self.view3d.on_gpu() {
                     self.view3d.set_backend(Box::new(CpuBackend::new(
                         self.g.clone(),
@@ -1943,6 +1947,10 @@ impl Document {
         self.backend_choice
     }
 
+    pub fn gpu_fallback_reason(&self) -> Option<&str> {
+        self.gpu_fallback_reason.as_deref()
+    }
+
     /// Switch the 3D tracing backend live between GPU and exact CPU.
     pub fn set_backend_choice(&mut self, choice: BackendChoice) {
         self.backend_choice = choice;
@@ -1951,6 +1959,7 @@ impl Document {
             BackendChoice::Cpu => {
                 self.gpu = None;
                 self.gpu_fallback = false;
+                self.gpu_fallback_reason = None;
                 if self.view3d.on_gpu() {
                     self.view3d.set_backend(Box::new(CpuBackend::new(
                         self.g.clone(),
@@ -2333,6 +2342,7 @@ impl Document {
         }
         let mut next = self.scene.clone();
         let rule = Rule::Volumes(all_vols.clone());
+        next.hiding.hide.clear();
         next.hiding.isolate = Some(rule.clone());
         if let Some(sv) = solid_vol
             && all_vols.len() > 1
