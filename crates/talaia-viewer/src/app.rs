@@ -1820,9 +1820,15 @@ fn view3d_ui(
         ((rect.width() * ppp).round() as usize).max(1),
         ((rect.height() * ppp).round() as usize).max(1),
     );
-    if fit || doc.fit_pending {
+    if doc.fit_pending {
         doc.fit_3d(w as f64 / h as f64);
         doc.fit_pending = false;
+    } else if fit {
+        if let Some(iso) = doc.scene.hiding.isolate.clone() {
+            doc.frame_rule(&iso);
+        } else {
+            doc.fit_3d(w as f64 / h as f64);
+        }
     }
     let over_gizmo = gizmo::ui(ui, rect, &mut doc.orbit);
     if !over_gizmo {
@@ -2066,7 +2072,11 @@ fn slice_ui(
             moving = resp.dragged() || resp.has_focus();
         }
         if ui.small_button("Fit").clicked() {
-            doc.slice.fit(aspect);
+            if let Some(iso) = doc.scene.hiding.isolate.clone() {
+                doc.frame_rule(&iso);
+            } else {
+                doc.slice.fit(aspect);
+            }
         }
         settings_button(ui, "Display", |ui| {
             let mut on = doc.slice.outlines.is_some();
