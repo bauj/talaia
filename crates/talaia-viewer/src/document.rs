@@ -818,6 +818,9 @@ pub struct Document {
     pub view3d_height: f32,
     /// What the 3D view's middle drag turns about.
     pub drag_pivot: Option<Vec3>,
+    /// Depth (mm along view forward) snapshotted at the start of a 3D pan drag so the
+    /// grabbed surface follows the cursor 1:1.
+    pub pan_depth: Option<f64>,
     /// Last completed overlap/protrusion check, if any.
     pub check_run: Option<CheckRun>,
     check_task: Option<Task<Result<Option<CheckRun>, String>>>,
@@ -940,6 +943,7 @@ impl Document {
             slice_selected: false,
             view3d_height: 600.0,
             drag_pivot: None,
+            pan_depth: None,
             check_run: None,
             check_task: None,
             local_check: None,

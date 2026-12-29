@@ -118,13 +118,19 @@ impl Orbit {
     }
 
     /// Move the target with a drag of `(dx, dy)` pixels in an image `height` pixels
-    /// tall, so that the point under the cursor at the target's depth follows it.
-    pub fn pan(&mut self, dx: f64, dy: f64, height: f64) {
+    /// tall, so that a point at `depth` mm in front of the eye follows the cursor 1:1.
+    pub fn pan_at(&mut self, dx: f64, dy: f64, height: f64, depth: f64) {
         let (right, up) = self.right_up();
-        let per_pixel = 2.0 * self.state.distance * (0.5 * self.state.fov_deg).to_radians().tan()
+        let per_pixel = 2.0 * depth.max(1e-3) * (0.5 * self.state.fov_deg).to_radians().tan()
             / height.max(1.0);
         let shift = add(scale(right, -dx * per_pixel), scale(up, dy * per_pixel));
         self.state.target = add(self.state.target, shift);
+    }
+
+    /// Move the target with a drag of `(dx, dy)` pixels in an image `height` pixels
+    /// tall, so that the point under the cursor at the target's depth follows it.
+    pub fn pan(&mut self, dx: f64, dy: f64, height: f64) {
+        self.pan_at(dx, dy, height, self.state.distance);
     }
 
     /// Move eye and target together by `(right, up, forward)` mm along the image's axes.
@@ -237,5 +243,23 @@ mod tests {
         let depth = (0..3).map(|i| (p[i] - eye[i]) * fw[i]).sum::<f64>();
         assert!(o.state.distance >= 1e-3);
         assert!(depth >= 0.0, "eye passed p: depth = {depth}");
+    }
+
+    #[test]
+    fn pan_at_moves_camera_proportionally_to_grabbed_depth() {
+        let b = Aabb {
+            lo: [-1000.0; 3],
+            hi: [1000.0; 3],
+        };
+        let mut o = Orbit::fit(&b, 1.0);
+        let t0 = o.state.target;
+        // Target is far away (~3500 mm), but grabbed surface is only 50 mm in front of the eye.
+        o.pan_at(100.0, 0.0, 1000.0, 50.0);
+        let moved = (0..3)
+            .map(|i| (o.state.target[i] - t0[i]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let expected = 100.0 * 2.0 * 50.0 * (0.5 * o.state.fov_deg).to_radians().tan() / 1000.0;
+        assert!((moved - expected).abs() < 1e-9, "moved={moved} expected={expected}");
     }
 }

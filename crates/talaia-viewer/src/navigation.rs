@@ -31,9 +31,29 @@ pub fn navigate_3d(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect, d
             doc.orbit.orbit_about(pivot, d.x as f64, d.y as f64);
         }
     }
-    if (middle && mods.shift) || response.dragged_by(egui::PointerButton::Secondary) {
+    let panning = (middle && mods.shift) || response.dragged_by(egui::PointerButton::Secondary);
+    if panning {
+        let depth = *doc.pan_depth.get_or_insert_with(|| {
+            let eye = doc.orbit.eye();
+            let fw = doc.orbit.forward();
+            let depth_of = |p: talaia::Vec3| -> Option<f64> {
+                let d = (0..3).map(|i| (p[i] - eye[i]) * fw[i]).sum::<f64>();
+                (d > 1e-3 && d.is_finite()).then_some(d)
+            };
+            under()
+                .and_then(depth_of)
+                .or_else(|| {
+                    doc.picked
+                        .as_ref()
+                        .and_then(|pk| pk.world_box)
+                        .and_then(|b| depth_of(b.center()))
+                })
+                .unwrap_or(doc.orbit.state.distance)
+        });
         let d = response.drag_delta();
-        doc.orbit.pan(d.x as f64, d.y as f64, rect.height() as f64);
+        doc.orbit.pan_at(d.x as f64, d.y as f64, rect.height() as f64, depth);
+    } else {
+        doc.pan_depth = None;
     }
     if !response.hovered() {
         return;
