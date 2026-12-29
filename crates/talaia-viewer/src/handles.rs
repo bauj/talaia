@@ -72,6 +72,7 @@ enum Grip {
     SliceRing(usize),
     Ring(usize),
     Side(bool),
+    WedgeCenter,
     Face(usize, bool),
     BoxCenter,
 }
@@ -266,6 +267,12 @@ fn handles(doc: &Document) -> Vec<Handle> {
             }
             CutState::Wedge { .. } => {
                 let base = wedge_centre(doc, c);
+                out.push(Handle {
+                    cut: k,
+                    grip: Grip::WedgeCenter,
+                    at: base,
+                    base,
+                });
                 for side in [false, true] {
                     out.push(Handle {
                         cut: k,
@@ -396,6 +403,53 @@ fn dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Option<Cut
             };
             CutState::Wedge {
                 point,
+                axis,
+                zero,
+                from,
+                to,
+            }
+        }
+        (
+            CutState::Wedge {
+                point,
+                axis,
+                zero,
+                from,
+                to,
+            },
+            Grip::WedgeCenter,
+        ) => {
+            let a = normalize(axis);
+            // Project cursor onto the plane perpendicular to the wedge axis (falling back
+            // to screen-plane motion projected perpendicular to `a` when viewed edge-on).
+            let shift = {
+                let ray_plane = (|| {
+                    let (i0, j0) = proj.pixel(d.from)?;
+                    let (i1, j1) = proj.pixel(pos)?;
+                    let (o0, dir0) = (proj.cam.origin(i0, j0), proj.cam.direction(i0, j0));
+                    let (o1, dir1) = (proj.cam.origin(i1, j1), proj.cam.direction(i1, j1));
+                    let ds0 = dot(dir0, a);
+                    let ds1 = dot(dir1, a);
+                    if ds0.abs() < 0.15 || ds1.abs() < 0.15 {
+                        return None;
+                    }
+                    let p0 = add(o0, scale(dir0, dot(sub(h.base, o0), a) / ds0));
+                    let p1 = add(o1, scale(dir1, dot(sub(h.base, o1), a) / ds1));
+                    Some(sub(p1, p0))
+                })();
+                match ray_plane {
+                    Some(s) => s,
+                    None => {
+                        let [_, right, up] = proj.cam.basis();
+                        let tx = move_along(right).unwrap_or(0.0);
+                        let ty = move_along(up).unwrap_or(0.0);
+                        let raw = add(scale(right, tx), scale(up, ty));
+                        sub(raw, scale(a, dot(raw, a)))
+                    }
+                }
+            };
+            CutState::Wedge {
+                point: add(point, shift),
                 axis,
                 zero,
                 from,
@@ -870,8 +924,8 @@ impl CutHandles {
             if let Some(s) = proj.to_screen(h.at) {
                 let colour = if hot { COLOUR_SELECTION } else { ink };
                 let radius = match (h.grip, hot) {
-                    (Grip::BoxCenter, true) => 8.0,
-                    (Grip::BoxCenter, false) => 6.5,
+                    (Grip::BoxCenter | Grip::WedgeCenter, true) => 8.0,
+                    (Grip::BoxCenter | Grip::WedgeCenter, false) => 6.5,
                     (_, true) => 7.0,
                     (_, false) => 5.5,
                 };
@@ -881,7 +935,7 @@ impl CutHandles {
                     colour,
                     egui::Stroke::new(1.5, egui::Color32::from_black_alpha(160)),
                 );
-                if h.grip == Grip::BoxCenter {
+                if matches!(h.grip, Grip::BoxCenter | Grip::WedgeCenter) {
                     painter.circle_filled(s, 2.2, egui::Color32::WHITE);
                 }
             }
