@@ -26,6 +26,8 @@ pub const TOLERANCE: f64 = 1e-7;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SolidInfo {
     pub name: String,
+    /// Structured solid parameters as built (used by the inspector and live solid edits).
+    pub solid: Solid,
     /// Its program in [`Geometry::code`]; empty when unsupported.
     pub code: Range<u32>,
     /// Conservative, in the solid's frame.
@@ -201,6 +203,39 @@ impl Geometry {
         }
         total
     }
+
+    /// How many logical volumes directly reference `solid` (or a Boolean/Transformed
+    /// solid depending on it), and how many total physical instances those volumes have.
+    pub fn solid_usage(&self, solid: u32) -> (usize, u64) {
+        let mut affected = vec![false; self.solids.len()];
+        if (solid as usize) < affected.len() {
+            affected[solid as usize] = true;
+        }
+        for i in 0..self.solids.len() {
+            if affected[i] {
+                continue;
+            }
+            let dep = match self.solids[i].solid {
+                Solid::Transformed { solid: s, .. } => affected[s as usize],
+                Solid::Boolean { a, b, .. } => affected[a as usize] || affected[b as usize],
+                _ => false,
+            };
+            if dep {
+                affected[i] = true;
+            }
+        }
+        let mut vols = 0usize;
+        let mut insts = 0u64;
+        for (v, vol) in self.volumes.iter().enumerate() {
+            if let VolumeKind::Solid { solid: s, .. } = vol.kind
+                && affected[s as usize]
+            {
+                vols += 1;
+                insts = insts.saturating_add(self.instance_count(v as u32));
+            }
+        }
+        (vols, insts)
+    }
 }
 
 /// Builds a [`Geometry`]. Solids, volumes and materials are numbered in the order they
@@ -254,7 +289,7 @@ impl Builder {
             Ok(v) => v,
             Err(e) => {
                 let bbox = self.bbox(s);
-                self.push_solid(name.into(), None, bbox, Some(e));
+                self.push_solid(name.into(), s.clone(), None, bbox, Some(e));
                 return (self.solids.len() - 1) as u32;
             }
         };
@@ -263,7 +298,7 @@ impl Builder {
         let end = self.code.len() as u32;
         match res {
             Ok(()) => {
-                self.push_solid(name.into(), Some((expr, start..end)), bbox, None);
+                self.push_solid(name.into(), s.clone(), Some((expr, start..end)), bbox, None);
                 let hull = self.hull(s);
                 let edges = self.edges(s);
                 let last = self.solids.last_mut().expect("just pushed");
@@ -272,7 +307,7 @@ impl Builder {
             }
             Err(e) => {
                 self.code.truncate(start as usize);
-                self.push_solid(name.into(), None, bbox, Some(e));
+                self.push_solid(name.into(), s.clone(), None, bbox, Some(e));
             }
         }
         (self.solids.len() - 1) as u32
@@ -281,6 +316,7 @@ impl Builder {
     fn push_solid(
         &mut self,
         name: String,
+        solid: Solid,
         lowered: Option<(Expr, Range<u32>)>,
         bbox: Aabb,
         unsupported: Option<String>,
@@ -292,6 +328,7 @@ impl Builder {
         self.exprs.push(expr);
         self.solids.push(SolidInfo {
             name,
+            solid,
             code,
             bbox,
             unsupported,

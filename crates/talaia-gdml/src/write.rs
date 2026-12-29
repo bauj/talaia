@@ -7,6 +7,7 @@
 
 use std::ops::Range;
 
+use talaia::solid::Solid;
 use talaia::{Affine, Vec3};
 
 use crate::eval::{self, Dim};
@@ -16,14 +17,21 @@ use crate::xml::{self, Element};
 #[derive(Clone, Debug)]
 pub enum GdmlEdit {
     /// Clone a chain of volumes along a placement path so the final placement's mother is
-    /// placed once.
+    /// placed once (or the target volume itself + its solid for solid editing).
     MakeUnique {
         /// `(mother_volume_name, physvol_index_in_mother)` for each step from the first
-        /// non-cloned ancestor down to the cloned mother's parent.
+        /// non-cloned ancestor down to the last cloned volume's parent.
         /// `steps.len() == cloned.len()`.
         steps: Vec<(String, usize)>,
         /// `(original_volume_name, new_volume_name)` in top-to-bottom order.
         cloned: Vec<(String, String)>,
+        /// `(original_solid_name, new_solid_name)` when the target volume's solid was also
+        /// cloned. `target_volume` is either `cloned.last().1` or `solid_owner` when no
+        /// volume was cloned.
+        cloned_solid: Option<(String, String)>,
+        /// Volume whose `<solidref>` should be updated to `cloned_solid.1` when `cloned`
+        /// is empty (solid cloned on a volume that was already placed once).
+        solid_owner: Option<String>,
     },
     /// Set the transform of a `<physvol>` (identified by its mother volume name and
     /// 0-based index among that mother's `<physvol>` children).
@@ -32,6 +40,11 @@ pub enum GdmlEdit {
         physvol_index: usize,
         /// New engine transform (mother → daughter), in mm.
         transform: Affine,
+    },
+    /// Set the parameters of a solid in `<solids>` (identified by its `name` attribute).
+    SetSolid {
+        solid: String,
+        value: Solid,
     },
 }
 
@@ -44,8 +57,19 @@ pub fn apply_edits(src: &str, edits: &[GdmlEdit]) -> Result<String, String> {
     let mut text = src.to_string();
     for edit in &coalesced {
         match edit {
-            GdmlEdit::MakeUnique { steps, cloned } => {
-                text = apply_make_unique(&text, steps, cloned)?;
+            GdmlEdit::MakeUnique {
+                steps,
+                cloned,
+                cloned_solid,
+                solid_owner,
+            } => {
+                text = apply_make_unique(
+                    &text,
+                    steps,
+                    cloned,
+                    cloned_solid.as_ref(),
+                    solid_owner.as_deref(),
+                )?;
             }
             GdmlEdit::SetPlacement {
                 mother,
@@ -54,13 +78,16 @@ pub fn apply_edits(src: &str, edits: &[GdmlEdit]) -> Result<String, String> {
             } => {
                 text = apply_set_placement(&text, mother, *physvol_index, *transform)?;
             }
+            GdmlEdit::SetSolid { solid, value } => {
+                text = apply_set_solid(&text, solid, value)?;
+            }
         }
     }
     Ok(text)
 }
 
-/// Collapse duplicate `SetPlacement` edits targeting the same `(mother, physvol_index)`
-/// within each run between `MakeUnique` barriers, keeping the last transform.
+/// Collapse duplicate `SetPlacement` or `SetSolid` edits targeting the same item
+/// within each run between `MakeUnique` barriers, keeping the last value.
 fn coalesce_edits(edits: &[GdmlEdit]) -> Vec<GdmlEdit> {
     let mut out: Vec<GdmlEdit> = Vec::with_capacity(edits.len());
     for edit in edits {
@@ -71,7 +98,6 @@ fn coalesce_edits(edits: &[GdmlEdit]) -> Vec<GdmlEdit> {
                 physvol_index,
                 transform,
             } => {
-                // Only coalesce with a SetPlacement after the last MakeUnique.
                 let last_mu = out
                     .iter()
                     .rposition(|e| matches!(e, GdmlEdit::MakeUnique { .. }));
@@ -90,6 +116,22 @@ fn coalesce_edits(edits: &[GdmlEdit]) -> Vec<GdmlEdit> {
                         mother: mother.clone(),
                         physvol_index: *physvol_index,
                         transform: *transform,
+                    };
+                } else {
+                    out.push(edit.clone());
+                }
+            }
+            GdmlEdit::SetSolid { solid, value } => {
+                let last_mu = out
+                    .iter()
+                    .rposition(|e| matches!(e, GdmlEdit::MakeUnique { .. }));
+                let start = last_mu.map_or(0, |i| i + 1);
+                if let Some(existing) = out[start..].iter_mut().find(|e| {
+                    matches!(e, GdmlEdit::SetSolid { solid: s, .. } if s == solid)
+                }) {
+                    *existing = GdmlEdit::SetSolid {
+                        solid: solid.clone(),
+                        value: value.clone(),
                     };
                 } else {
                     out.push(edit.clone());
@@ -160,12 +202,29 @@ fn find_physvol<'a>(
         })
 }
 
+/// Find `<solids>` in the parsed GDML root.
+fn solids_el<'a>(root: &'a Element<'a>) -> Result<&'a Element<'a>, String> {
+    root.child("solids")
+        .ok_or_else(|| "GDML document has no <solids> element".to_string())
+}
+
+/// Find a solid element by its `name` attribute inside `<solids>`.
+fn find_solid<'a>(solids: &'a Element<'a>, name: &str) -> Result<&'a Element<'a>, String> {
+    solids
+        .children
+        .iter()
+        .find(|c| c.value("name") == Some(name))
+        .ok_or_else(|| format!("GDML <solids> has no solid named '{name}'"))
+}
+
 fn apply_make_unique(
     src: &str,
     steps: &[(String, usize)],
     cloned: &[(String, String)],
+    cloned_solid: Option<&(String, String)>,
+    solid_owner: Option<&str>,
 ) -> Result<String, String> {
-    if cloned.is_empty() {
+    if cloned.is_empty() && cloned_solid.is_none() {
         return Ok(src.to_string());
     }
     if steps.len() != cloned.len() {
@@ -177,64 +236,106 @@ fn apply_make_unique(
     }
     let root = xml::parse(src).map_err(|e| format!("GDML XML parse error: {}", e.message))?;
     let struc = structure(&root)?;
+    let mut patches: Vec<(Range<usize>, String)> = Vec::new();
 
-    let (top_mother, top_pv_idx) = &steps[0];
-    let top_vol = find_volume(struc, top_mother)?;
-    let top_pv = find_physvol(top_vol, top_mother, *top_pv_idx)?;
-    let top_vref = top_pv
-        .child("volumeref")
-        .and_then(|c| c.attr("ref"))
-        .ok_or_else(|| {
-            format!("physvol {top_pv_idx} in '{top_mother}' has no <volumeref ref=\"...\"/>")
-        })?;
-
-    let indent = line_indent(src, top_vol.span.start);
-    let mut inserted = String::new();
-
-    // Emit cloned volumes in bottom-to-top order immediately before `top_vol` so every
-    // volume is defined before any volume that references it (valid GDML order).
-    for k in (0..cloned.len()).rev() {
-        let (orig_name, new_name) = &cloned[k];
-        let orig_vol = find_volume(struc, orig_name)?;
-        let base = orig_vol.span.start;
-        let orig_text = &src[orig_vol.span.clone()];
-
-        let mut local_patches: Vec<(Range<usize>, String)> = Vec::new();
-        let name_attr = orig_vol
+    // 1. If a solid was cloned, duplicate its XML element right after the original in <solids>.
+    if let Some((orig_s, new_s)) = cloned_solid {
+        let sol_sec = solids_el(&root)?;
+        let orig_el = find_solid(sol_sec, orig_s)?;
+        let base = orig_el.span.start;
+        let name_attr = orig_el
             .attr("name")
-            .ok_or_else(|| format!("volume '{orig_name}' has no name attribute"))?;
-        local_patches.push((
-            (name_attr.span.start - base)..(name_attr.span.end - base),
-            new_name.clone(),
+            .ok_or_else(|| format!("solid '{orig_s}' has no name attribute"))?;
+        let cloned_xml = apply_patches(
+            &src[orig_el.span.clone()],
+            vec![(
+                (name_attr.span.start - base)..(name_attr.span.end - base),
+                new_s.clone(),
+            )],
+        );
+        let indent = line_indent(src, orig_el.span.start);
+        patches.push((
+            orig_el.span.end..orig_el.span.end,
+            format!("\n{indent}{cloned_xml}"),
         ));
-
-        if k + 1 < cloned.len() {
-            let next_pv_idx = steps[k + 1].1;
-            let pv = find_physvol(orig_vol, orig_name, next_pv_idx)?;
-            let vref = pv
-                .child("volumeref")
-                .and_then(|c| c.attr("ref"))
-                .ok_or_else(|| {
-                    format!(
-                        "physvol {next_pv_idx} in '{orig_name}' has no <volumeref ref=\"...\"/>"
-                    )
-                })?;
-            local_patches.push((
-                (vref.span.start - base)..(vref.span.end - base),
-                cloned[k + 1].1.clone(),
-            ));
-        }
-
-        let cloned_xml = apply_patches(orig_text, local_patches);
-        inserted.push_str(&cloned_xml);
-        inserted.push('\n');
-        inserted.push_str(indent);
     }
 
-    let patches = vec![
-        (top_vol.span.start..top_vol.span.start, inserted),
-        (top_vref.span.clone(), cloned[0].1.clone()),
-    ];
+    // 2. Clone volume chain (if any), updating the last cloned volume's <solidref> if solid was cloned.
+    if !cloned.is_empty() {
+        let (top_mother, top_pv_idx) = &steps[0];
+        let top_vol = find_volume(struc, top_mother)?;
+        let top_pv = find_physvol(top_vol, top_mother, *top_pv_idx)?;
+        let top_vref = top_pv
+            .child("volumeref")
+            .and_then(|c| c.attr("ref"))
+            .ok_or_else(|| {
+                format!("physvol {top_pv_idx} in '{top_mother}' has no <volumeref ref=\"...\"/>")
+            })?;
+
+        let indent = line_indent(src, top_vol.span.start);
+        let mut inserted = String::new();
+
+        for k in (0..cloned.len()).rev() {
+            let (orig_name, new_name) = &cloned[k];
+            let orig_vol = find_volume(struc, orig_name)?;
+            let base = orig_vol.span.start;
+            let orig_text = &src[orig_vol.span.clone()];
+
+            let mut local_patches: Vec<(Range<usize>, String)> = Vec::new();
+            let name_attr = orig_vol
+                .attr("name")
+                .ok_or_else(|| format!("volume '{orig_name}' has no name attribute"))?;
+            local_patches.push((
+                (name_attr.span.start - base)..(name_attr.span.end - base),
+                new_name.clone(),
+            ));
+
+            if k + 1 < cloned.len() {
+                let next_pv_idx = steps[k + 1].1;
+                let pv = find_physvol(orig_vol, orig_name, next_pv_idx)?;
+                let vref = pv
+                    .child("volumeref")
+                    .and_then(|c| c.attr("ref"))
+                    .ok_or_else(|| {
+                        format!(
+                            "physvol {next_pv_idx} in '{orig_name}' has no <volumeref ref=\"...\"/>"
+                        )
+                    })?;
+                local_patches.push((
+                    (vref.span.start - base)..(vref.span.end - base),
+                    cloned[k + 1].1.clone(),
+                ));
+            } else if let Some((_, new_s)) = cloned_solid {
+                let sref = orig_vol
+                    .child("solidref")
+                    .and_then(|c| c.attr("ref"))
+                    .ok_or_else(|| {
+                        format!("volume '{orig_name}' has no <solidref ref=\"...\"/>")
+                    })?;
+                local_patches.push((
+                    (sref.span.start - base)..(sref.span.end - base),
+                    new_s.clone(),
+                ));
+            }
+
+            let cloned_xml = apply_patches(orig_text, local_patches);
+            inserted.push_str(&cloned_xml);
+            inserted.push('\n');
+            inserted.push_str(indent);
+        }
+
+        patches.push((top_vol.span.start..top_vol.span.start, inserted));
+        patches.push((top_vref.span.clone(), cloned[0].1.clone()));
+    } else if let (Some((_, new_s)), Some(owner)) = (cloned_solid, solid_owner) {
+        // Solid cloned on a volume that was already placed once: update its <solidref>.
+        let vol = find_volume(struc, owner)?;
+        let sref = vol
+            .child("solidref")
+            .and_then(|c| c.attr("ref"))
+            .ok_or_else(|| format!("volume '{owner}' has no <solidref ref=\"...\"/>"))?;
+        patches.push((sref.span.clone(), new_s.clone()));
+    }
+
     Ok(apply_patches(src, patches))
 }
 
@@ -346,20 +447,21 @@ fn apply_set_placement(
     Ok(apply_patches(src, patches))
 }
 
-/// Patch `x`, `y`, `z` attribute values on an inline `<position>` or `<rotation>` element.
-/// Missing attributes with non-zero values are inserted right before `/>` or `>`.
-fn patch_xyz_element(
+/// Patch a list of `(attr_name, value, skip_if_missing_and_default)` attributes on an XML
+/// element. Existing attributes are patched in place; missing attributes that are not
+/// skipped are inserted right before `/>` or `>`.
+fn patch_attrs(
     src: &str,
     el: &Element<'_>,
-    vals: Vec3,
+    attrs: &[(&str, f64, bool)],
     patches: &mut Vec<(Range<usize>, String)>,
 ) -> Result<(), String> {
     let mut missing = String::new();
-    for (axis, val) in [("x", vals[0]), ("y", vals[1]), ("z", vals[2])] {
-        if let Some(attr) = el.attr(axis) {
+    for &(name, val, skip_if_missing) in attrs {
+        if let Some(attr) = el.attr(name) {
             patches.push((attr.span.clone(), format_num(val)));
-        } else if val.abs() >= 1e-12 {
-            missing.push_str(&format!(" {axis}=\"{}\"", format_num(val)));
+        } else if !skip_if_missing {
+            missing.push_str(&format!(" {name}=\"{}\"", format_num(val)));
         }
     }
     if !missing.is_empty() {
@@ -372,6 +474,464 @@ fn patch_xyz_element(
         patches.push((pos..pos, missing));
     }
     Ok(())
+}
+
+fn apply_set_solid(src: &str, solid_name: &str, value: &Solid) -> Result<String, String> {
+    let root = xml::parse(src).map_err(|e| format!("GDML XML parse error: {}", e.message))?;
+    let sol_sec = solids_el(&root)?;
+    let el = find_solid(sol_sec, solid_name)?;
+
+    let lunit_name = el.value("lunit").unwrap_or("mm");
+    let aunit_name = el.value("aunit").unwrap_or("rad");
+    let lscale = eval::unit(lunit_name, Dim::Length)
+        .map_err(|e| format!("solid '{solid_name}' lunit '{lunit_name}': {e}"))?;
+    let ascale = eval::unit(aunit_name, Dim::Angle)
+        .map_err(|e| format!("solid '{solid_name}' aunit '{aunit_name}': {e}"))?;
+    let len = |mm: f64| mm / lscale;
+    let ang = |rad: f64| rad / ascale;
+
+    let mut patches: Vec<(Range<usize>, String)> = Vec::new();
+    match value {
+        Solid::Box { dx, dy, dz } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("x", len(2.0 * dx), false),
+                    ("y", len(2.0 * dy), false),
+                    ("z", len(2.0 * dz), false),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::Tube {
+            rmin,
+            rmax,
+            dz,
+            phi,
+        } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("rmin", len(*rmin), *rmin == 0.0),
+                    ("rmax", len(*rmax), false),
+                    ("z", len(2.0 * dz), false),
+                    ("startphi", ang(phi.start), phi.start.abs() < 1e-12),
+                    ("deltaphi", ang(phi.delta), phi.is_full()),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::Cone {
+            rmin1,
+            rmax1,
+            rmin2,
+            rmax2,
+            dz,
+            phi,
+        } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("rmin1", len(*rmin1), *rmin1 == 0.0),
+                    ("rmax1", len(*rmax1), false),
+                    ("rmin2", len(*rmin2), *rmin2 == 0.0),
+                    ("rmax2", len(*rmax2), false),
+                    ("z", len(2.0 * dz), false),
+                    ("startphi", ang(phi.start), phi.start.abs() < 1e-12),
+                    ("deltaphi", ang(phi.delta), phi.is_full()),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::CutTube {
+            rmin,
+            rmax,
+            dz,
+            phi,
+            low,
+            high,
+        } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("rmin", len(*rmin), *rmin == 0.0),
+                    ("rmax", len(*rmax), false),
+                    ("z", len(2.0 * dz), false),
+                    ("startphi", ang(phi.start), phi.start.abs() < 1e-12),
+                    ("deltaphi", ang(phi.delta), phi.is_full()),
+                    ("lowX", low[0], false),
+                    ("lowY", low[1], false),
+                    ("lowZ", low[2], false),
+                    ("highX", high[0], false),
+                    ("highY", high[1], false),
+                    ("highZ", high[2], false),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::Sphere {
+            rmin,
+            rmax,
+            phi,
+            theta_start,
+            theta_delta,
+        } => {
+            if el.name == "orb" {
+                patch_attrs(src, el, &[("r", len(*rmax), false)], &mut patches)?;
+            } else {
+                patch_attrs(
+                    src,
+                    el,
+                    &[
+                        ("rmin", len(*rmin), *rmin == 0.0),
+                        ("rmax", len(*rmax), false),
+                        ("startphi", ang(phi.start), phi.start.abs() < 1e-12),
+                        ("deltaphi", ang(phi.delta), phi.is_full()),
+                        ("starttheta", ang(*theta_start), theta_start.abs() < 1e-12),
+                        (
+                            "deltatheta",
+                            ang(*theta_delta),
+                            (*theta_delta - std::f64::consts::PI).abs() < 1e-12,
+                        ),
+                    ],
+                    &mut patches,
+                )?;
+            }
+        }
+        Solid::Torus {
+            rmin,
+            rmax,
+            rtor,
+            phi,
+        } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("rmin", len(*rmin), *rmin == 0.0),
+                    ("rmax", len(*rmax), false),
+                    ("rtor", len(*rtor), false),
+                    ("startphi", ang(phi.start), phi.start.abs() < 1e-12),
+                    ("deltaphi", ang(phi.delta), phi.is_full()),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::Eltube { dx, dy, dz } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("dx", len(*dx), false),
+                    ("dy", len(*dy), false),
+                    ("dz", len(*dz), false),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::Ellipsoid {
+            ax,
+            by,
+            cz,
+            zlo,
+            zhi,
+        } => {
+            let mut attrs = vec![
+                ("ax", len(*ax), false),
+                ("by", len(*by), false),
+                ("cz", len(*cz), false),
+            ];
+            if let Some(z) = zlo {
+                attrs.push(("zcut1", len(*z), false));
+            }
+            if let Some(z) = zhi {
+                attrs.push(("zcut2", len(*z), false));
+            }
+            patch_attrs(src, el, &attrs, &mut patches)?;
+        }
+        Solid::Trd {
+            dx1,
+            dx2,
+            dy1,
+            dy2,
+            dz,
+        } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("x1", len(2.0 * dx1), false),
+                    ("x2", len(2.0 * dx2), false),
+                    ("y1", len(2.0 * dy1), false),
+                    ("y2", len(2.0 * dy2), false),
+                    ("z", len(2.0 * dz), false),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::Para {
+            dx,
+            dy,
+            dz,
+            alpha,
+            theta,
+            phi,
+        } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("x", len(2.0 * dx), false),
+                    ("y", len(2.0 * dy), false),
+                    ("z", len(2.0 * dz), false),
+                    ("alpha", ang(*alpha), false),
+                    ("theta", ang(*theta), false),
+                    ("phi", ang(*phi), false),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::Trap {
+            dz,
+            theta,
+            phi,
+            dy1,
+            dx1,
+            dx2,
+            alpha1,
+            dy2,
+            dx3,
+            dx4,
+            alpha2,
+        } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("z", len(2.0 * dz), false),
+                    ("theta", ang(*theta), false),
+                    ("phi", ang(*phi), false),
+                    ("y1", len(2.0 * dy1), false),
+                    ("x1", len(2.0 * dx1), false),
+                    ("x2", len(2.0 * dx2), false),
+                    ("alpha1", ang(*alpha1), false),
+                    ("y2", len(2.0 * dy2), false),
+                    ("x3", len(2.0 * dx3), false),
+                    ("x4", len(2.0 * dx4), false),
+                    ("alpha2", ang(*alpha2), false),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::Arb8 { vertices, dz } => {
+            let mut attrs = Vec::with_capacity(17);
+            attrs.push(("dz", len(*dz), false));
+            const VN: [(&str, &str); 8] = [
+                ("v1x", "v1y"),
+                ("v2x", "v2y"),
+                ("v3x", "v3y"),
+                ("v4x", "v4y"),
+                ("v5x", "v5y"),
+                ("v6x", "v6y"),
+                ("v7x", "v7y"),
+                ("v8x", "v8y"),
+            ];
+            for (v, &(nx, ny)) in vertices.iter().zip(&VN) {
+                attrs.push((nx, len(v[0]), false));
+                attrs.push((ny, len(v[1]), false));
+            }
+            patch_attrs(src, el, &attrs, &mut patches)?;
+        }
+        Solid::Hype {
+            rmin,
+            rmax,
+            inst,
+            outst,
+            dz,
+        } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("rmin", len(*rmin), *rmin == 0.0),
+                    ("rmax", len(*rmax), false),
+                    ("inst", ang(*inst), false),
+                    ("outst", ang(*outst), false),
+                    ("z", len(2.0 * dz), false),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::Paraboloid { rlo, rhi, dz } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("rlo", len(*rlo), false),
+                    ("rhi", len(*rhi), false),
+                    ("dz", len(*dz), false),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::Elcone { dx, dy, zmax, zcut } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("dx", *dx, false),
+                    ("dy", *dy, false),
+                    ("zmax", len(*zmax), false),
+                    ("zcut", len(*zcut), false),
+                ],
+                &mut patches,
+            )?;
+        }
+        Solid::Polycone { phi, planes } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("startphi", ang(phi.start), phi.start.abs() < 1e-12),
+                    ("deltaphi", ang(phi.delta), phi.is_full()),
+                ],
+                &mut patches,
+            )?;
+            let zps: Vec<&Element<'_>> =
+                el.children.iter().filter(|c| c.name == "zplane").collect();
+            if zps.len() != planes.len() {
+                return Err(format!(
+                    "polycone '{solid_name}': zplane count changed ({} vs {})",
+                    zps.len(),
+                    planes.len()
+                ));
+            }
+            for (zp, pl) in zps.iter().zip(planes) {
+                patch_attrs(
+                    src,
+                    zp,
+                    &[
+                        ("rmin", len(pl.rmin), pl.rmin == 0.0),
+                        ("rmax", len(pl.rmax), false),
+                        ("z", len(pl.z), false),
+                    ],
+                    &mut patches,
+                )?;
+            }
+        }
+        Solid::Polyhedra { phi, sides, planes } => {
+            patch_attrs(
+                src,
+                el,
+                &[
+                    ("startphi", ang(phi.start), phi.start.abs() < 1e-12),
+                    ("deltaphi", ang(phi.delta), phi.is_full()),
+                    ("numsides", *sides as f64, false),
+                ],
+                &mut patches,
+            )?;
+            let zps: Vec<&Element<'_>> =
+                el.children.iter().filter(|c| c.name == "zplane").collect();
+            if zps.len() != planes.len() {
+                return Err(format!(
+                    "polyhedra '{solid_name}': zplane count changed ({} vs {})",
+                    zps.len(),
+                    planes.len()
+                ));
+            }
+            for (zp, pl) in zps.iter().zip(planes) {
+                patch_attrs(
+                    src,
+                    zp,
+                    &[
+                        ("rmin", len(pl.rmin), pl.rmin == 0.0),
+                        ("rmax", len(pl.rmax), false),
+                        ("z", len(pl.z), false),
+                    ],
+                    &mut patches,
+                )?;
+            }
+        }
+        Solid::Xtru { polygon, sections } => {
+            let verts: Vec<&Element<'_>> = el
+                .children
+                .iter()
+                .filter(|c| c.name == "twoDimVertex")
+                .collect();
+            if verts.len() != polygon.len() {
+                return Err(format!(
+                    "xtru '{solid_name}': vertex count changed ({} vs {})",
+                    verts.len(),
+                    polygon.len()
+                ));
+            }
+            for (ve, pt) in verts.iter().zip(polygon) {
+                patch_attrs(
+                    src,
+                    ve,
+                    &[("x", len(pt[0]), false), ("y", len(pt[1]), false)],
+                    &mut patches,
+                )?;
+            }
+            let secs: Vec<&Element<'_>> = el
+                .children
+                .iter()
+                .filter(|c| c.name == "section")
+                .collect();
+            if secs.len() != sections.len() {
+                return Err(format!(
+                    "xtru '{solid_name}': section count changed ({} vs {})",
+                    secs.len(),
+                    sections.len()
+                ));
+            }
+            for (se, sc) in secs.iter().zip(sections) {
+                patch_attrs(
+                    src,
+                    se,
+                    &[
+                        ("zPosition", len(sc.z), false),
+                        ("xOffset", len(sc.offset[0]), sc.offset[0] == 0.0),
+                        ("yOffset", len(sc.offset[1]), sc.offset[1] == 0.0),
+                        ("scalingFactor", sc.scale, (sc.scale - 1.0).abs() < 1e-12),
+                    ],
+                    &mut patches,
+                )?;
+            }
+        }
+        other => {
+            return Err(format!(
+                "GDML write-back not yet supported for {} solid '{solid_name}'",
+                other.kind_name()
+            ));
+        }
+    }
+
+    Ok(apply_patches(src, patches))
+}
+
+/// Patch `x`, `y`, `z` attribute values on an inline `<position>` or `<rotation>` element.
+/// Missing attributes with non-zero values are inserted right before `/>` or `>`.
+fn patch_xyz_element(
+    src: &str,
+    el: &Element<'_>,
+    vals: Vec3,
+    patches: &mut Vec<(Range<usize>, String)>,
+) -> Result<(), String> {
+    patch_attrs(
+        src,
+        el,
+        &[
+            ("x", vals[0], vals[0].abs() < 1e-12),
+            ("y", vals[1], vals[1].abs() < 1e-12),
+            ("z", vals[2], vals[2].abs() < 1e-12),
+        ],
+        patches,
+    )
 }
 
 fn is_zero_vec(v: Vec3) -> bool {
@@ -558,6 +1118,8 @@ mod tests {
                 GdmlEdit::MakeUnique {
                     steps: vec![("World".into(), 1)],
                     cloned: vec![("Module".into(), "Module_u1".into())],
+                    cloned_solid: None,
+                    solid_owner: None,
                 },
                 GdmlEdit::SetPlacement {
                     mother: "Module_u1".into(),
@@ -614,5 +1176,141 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("divided/replicated"), "err={err}");
+    }
+
+    #[test]
+    fn set_solid_and_make_unique_solid_round_trip_gdml() {
+        use std::f64::consts::PI;
+        use talaia::solid::{Phi, ZPlane};
+
+        let gdml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!-- keep comment -->
+<gdml>
+  <materials>
+    <material name="Air" Z="7"><D value="0.0012"/><atom value="14"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="100" y="100" z="100" lunit="cm"/>
+    <tube name="Pipe" rmax="20" z="40" lunit="mm" aunit="deg"/>
+    <trd name="Wedge" x1="10" x2="20" y1="30" y2="40" z="50" lunit="mm"/>
+    <para name="Skew" x="10" y="20" z="30" alpha="5" theta="10" phi="15" lunit="mm" aunit="deg"/>
+    <trap name="Trapezoid" z="40" theta="5" phi="10" y1="10" x1="12" x2="14" alpha1="2" y2="16" x3="18" x4="20" alpha2="3" lunit="mm" aunit="deg"/>
+    <polycone name="Pcon" startphi="0" deltaphi="360" lunit="mm" aunit="deg">
+      <zplane rmin="0" rmax="10" z="-20"/>
+      <zplane rmin="2" rmax="15" z="20"/>
+    </polycone>
+  </solids>
+  <structure>
+    <volume name="PipeVol"><materialref ref="Air"/><solidref ref="Pipe"/></volume>
+    <volume name="World">
+      <materialref ref="Air"/>
+      <solidref ref="WorldBox"/>
+      <physvol name="P0"><volumeref ref="PipeVol"/></physvol>
+      <physvol name="P1"><volumeref ref="PipeVol"/><position x="100" y="0" z="0" unit="mm"/></physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>"#;
+
+        let new_pipe = Solid::Tube {
+            rmin: 5.0,
+            rmax: 25.0,
+            dz: 30.0,
+            phi: Phi {
+                start: 15.0_f64.to_radians(),
+                delta: 180.0_f64.to_radians(),
+            },
+        };
+        let new_trd = Solid::Trd {
+            dx1: 8.0,
+            dx2: 14.0,
+            dy1: 12.0,
+            dy2: 18.0,
+            dz: 22.0,
+        };
+        let new_para = Solid::Para {
+            dx: 7.0,
+            dy: 9.0,
+            dz: 11.0,
+            alpha: 8.0_f64.to_radians(),
+            theta: 12.0_f64.to_radians(),
+            phi: 20.0_f64.to_radians(),
+        };
+        let new_trap = Solid::Trap {
+            dz: 25.0,
+            theta: 6.0_f64.to_radians(),
+            phi: 12.0_f64.to_radians(),
+            dy1: 6.0,
+            dx1: 7.0,
+            dx2: 8.0,
+            alpha1: 1.0_f64.to_radians(),
+            dy2: 9.0,
+            dx3: 10.0,
+            dx4: 11.0,
+            alpha2: 2.0_f64.to_radians(),
+        };
+        let new_pcon = Solid::Polycone {
+            phi: Phi {
+                start: 0.0,
+                delta: PI,
+            },
+            planes: vec![
+                ZPlane { z: -25.0, rmin: 1.0, rmax: 12.0 },
+                ZPlane { z: 25.0, rmin: 3.0, rmax: 18.0 },
+            ],
+        };
+
+        let out = apply_edits(
+            gdml,
+            &[
+                GdmlEdit::MakeUnique {
+                    steps: vec![("World".into(), 1)],
+                    cloned: vec![("PipeVol".into(), "PipeVol_u1".into())],
+                    cloned_solid: Some(("Pipe".into(), "Pipe_u1".into())),
+                    solid_owner: None,
+                },
+                GdmlEdit::SetSolid {
+                    solid: "Pipe_u1".into(),
+                    value: new_pipe.clone(),
+                },
+                GdmlEdit::SetSolid {
+                    solid: "Wedge".into(),
+                    value: new_trd.clone(),
+                },
+                GdmlEdit::SetSolid {
+                    solid: "Skew".into(),
+                    value: new_para.clone(),
+                },
+                GdmlEdit::SetSolid {
+                    solid: "Trapezoid".into(),
+                    value: new_trap.clone(),
+                },
+                GdmlEdit::SetSolid {
+                    solid: "Pcon".into(),
+                    value: new_pcon.clone(),
+                },
+            ],
+        )
+        .unwrap();
+
+        assert!(out.contains("<!-- keep comment -->"));
+        let doc = read_str(&out).unwrap();
+        let (g, _) = build(&doc).unwrap();
+        let find = |name: &str| g.solids.iter().find(|s| s.name == name).unwrap().solid.clone();
+        // Original Pipe untouched; Pipe_u1 updated.
+        assert_eq!(
+            find("Pipe"),
+            Solid::Tube {
+                rmin: 0.0,
+                rmax: 20.0,
+                dz: 20.0,
+                phi: Phi::FULL,
+            }
+        );
+        assert_eq!(find("Pipe_u1"), new_pipe);
+        assert_eq!(find("Wedge"), new_trd);
+        assert_eq!(find("Skew"), new_para);
+        assert_eq!(find("Trapezoid"), new_trap);
+        assert_eq!(find("Pcon"), new_pcon);
     }
 }

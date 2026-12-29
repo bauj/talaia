@@ -224,7 +224,7 @@ impl View3d {
     pub fn set_geometry(
         &mut self,
         g: Arc<Geometry>,
-        patch: Option<talaia::draft::DraftPatch>,
+        patch: Option<backend::GpuPatch>,
         preview_only: bool,
     ) {
         self.g = g.clone();

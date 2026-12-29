@@ -4,6 +4,7 @@
 
 use talaia::check::{FixSuggestion, LocalCheck, LocalProblemKind};
 use talaia::geometry::VolumeKind;
+use talaia::solid::{Phi, Solid};
 use talaia::view::short_name;
 use talaia::{Affine, Geometry, Status};
 use talaia_scene::CompiledHiding;
@@ -43,6 +44,16 @@ pub enum Asked {
     SetPlacementTransform(u32, Affine),
     /// Switch the 3D placement gizmo reference frame.
     SetGizmoFrame(GizmoFrame),
+    /// Clone the minimal shared volume chain + solid so solid edits affect only this instance.
+    MakeUniqueSolid,
+    /// Begin a live draft drag on solid `s` from an inspector DragValue.
+    BeginSolidDrag(u32),
+    /// Update the active inspector DragValue drag on the solid.
+    StepSolidDrag(Solid),
+    /// Commit the active inspector solid DragValue drag.
+    CommitSolidDrag,
+    /// Apply a discrete typed solid parameter edit.
+    SetSolid(u32, Solid),
 }
 
 fn row(ui: &mut egui::Ui, key: &str, value: impl Into<egui::WidgetText>) {
@@ -71,6 +82,7 @@ pub fn ui(
     hiding: &CompiledHiding,
     gizmo_frame: GizmoFrame,
     dragging: bool,
+    dragging_solid: bool,
     local_check: Option<&LocalCheck>,
     local_fixes: &[FixSuggestion],
 ) -> Option<Asked> {
@@ -216,6 +228,9 @@ pub fn ui(
                             "solid box",
                             format!("{} .. {} mm", point(b.lo), point(b.hi)),
                         );
+                    }
+                    if let Some(a) = solid_section(ui, g, solid, dragging_solid) {
+                        asked = Some(a);
                     }
                     let m = &g.materials[material as usize];
                     ui.separator();
@@ -404,6 +419,16 @@ pub fn ui(
                                 format!("protrudes mother ({:.2} mm)", prob.depth),
                                 crate::problems::PROTRUSION_COLOUR,
                             ),
+                            LocalProblemKind::DaughterProtrusion {
+                                daughter_volume, ..
+                            } => (
+                                format!(
+                                    "daughter {} protrudes ({:.2} mm)",
+                                    short_name(&g.volumes[daughter_volume as usize].name),
+                                    prob.depth
+                                ),
+                                crate::problems::PROTRUSION_COLOUR,
+                            ),
                         };
                         ui.label(egui::RichText::new(format!("  • {desc}")).small().color(col));
                     }
@@ -451,4 +476,463 @@ pub fn ui(
         );
     });
     asked
+}
+
+/// Interactive drag state accumulated across DragValues in the Solid section.
+#[derive(Default)]
+struct DragAgg {
+    started: bool,
+    dragged: bool,
+    stopped: bool,
+    changed: bool,
+}
+
+impl DragAgg {
+    fn track(&mut self, r: &egui::Response) {
+        if r.drag_started() {
+            self.started = true;
+        }
+        if r.dragged() {
+            self.dragged = true;
+        }
+        if r.drag_stopped() {
+            self.stopped = true;
+        }
+        if r.changed() {
+            self.changed = true;
+        }
+    }
+
+    fn dv_len(&mut self, ui: &mut egui::Ui, lbl: &str, val: &mut f64, lo: f64, hi: f64) {
+        let r = ui.add(
+            egui::DragValue::new(val)
+                .prefix(format!("{lbl}: "))
+                .speed(0.5)
+                .range(lo..=hi)
+                .fixed_decimals(2),
+        );
+        self.track(&r);
+    }
+
+    fn dv_deg(&mut self, ui: &mut egui::Ui, lbl: &str, rad: &mut f64, lo_deg: f64, hi_deg: f64) {
+        let mut deg = rad.to_degrees();
+        let r = ui.add(
+            egui::DragValue::new(&mut deg)
+                .prefix(format!("{lbl}: "))
+                .suffix("°")
+                .speed(0.5)
+                .range(lo_deg..=hi_deg)
+                .fixed_decimals(2),
+        );
+        if r.changed() {
+            *rad = deg.to_radians();
+        }
+        self.track(&r);
+    }
+
+    fn dv_phi(&mut self, ui: &mut egui::Ui, phi: &mut Phi) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("φ (°)").weak());
+            self.dv_deg(ui, "start", &mut phi.start, -360.0, 360.0);
+            self.dv_deg(ui, "Δ", &mut phi.delta, 0.1, 360.0);
+        });
+    }
+}
+
+fn solid_section(
+    ui: &mut egui::Ui,
+    g: &Geometry,
+    solid_id: u32,
+    dragging_solid: bool,
+) -> Option<Asked> {
+    let info = &g.solids[solid_id as usize];
+    ui.separator();
+    ui.strong(format!("Solid ({})", info.solid.kind_name()));
+
+    let (n_vols, n_insts) = g.solid_usage(solid_id);
+    let mut asked = None;
+    ui.horizontal_wrapped(|ui| {
+        if n_vols > 1 || n_insts > 1 {
+            let msg = if n_vols > 1 {
+                format!("Affects {n_insts} instances ({n_vols} volumes)")
+            } else {
+                format!("Affects {n_insts} instances")
+            };
+            ui.colored_label(ui.visuals().warn_fg_color, msg);
+            if ui
+                .small_button("Make solid unique")
+                .on_hover_text(
+                    "Clone the shared volume chain and solid so solid edits affect only this instance",
+                )
+                .clicked()
+            {
+                asked = Some(Asked::MakeUniqueSolid);
+            }
+        } else {
+            ui.weak("Affects 1 instance");
+        }
+    });
+    if asked.is_some() {
+        return asked;
+    }
+
+    let mut s = info.solid.clone();
+    let mut agg = DragAgg::default();
+    const EPS: f64 = 0.01;
+    const BIG: f64 = 1e6;
+
+    match &mut s {
+        Solid::Box { dx, dy, dz } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("half (mm)").weak());
+                agg.dv_len(ui, "dx", dx, EPS, BIG);
+                agg.dv_len(ui, "dy", dy, EPS, BIG);
+                agg.dv_len(ui, "dz", dz, EPS, BIG);
+            });
+        }
+        Solid::Tube {
+            rmin,
+            rmax,
+            dz,
+            phi,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("mm").weak());
+                agg.dv_len(ui, "rmin", rmin, 0.0, (*rmax - EPS).max(0.0));
+                agg.dv_len(ui, "rmax", rmax, *rmin + EPS, BIG);
+                agg.dv_len(ui, "dz", dz, EPS, BIG);
+            });
+            agg.dv_phi(ui, phi);
+        }
+        Solid::Cone {
+            rmin1,
+            rmax1,
+            rmin2,
+            rmax2,
+            dz,
+            phi,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("-z (mm)").weak());
+                agg.dv_len(ui, "rmin1", rmin1, 0.0, *rmax1);
+                agg.dv_len(ui, "rmax1", rmax1, *rmin1, BIG);
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("+z (mm)").weak());
+                agg.dv_len(ui, "rmin2", rmin2, 0.0, *rmax2);
+                agg.dv_len(ui, "rmax2", rmax2, *rmin2, BIG);
+                agg.dv_len(ui, "dz", dz, EPS, BIG);
+            });
+            if *rmax1 <= 0.0 && *rmax2 <= 0.0 {
+                *rmax1 = EPS;
+            }
+            agg.dv_phi(ui, phi);
+        }
+        Solid::CutTube {
+            rmin,
+            rmax,
+            dz,
+            phi,
+            low,
+            high,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("mm").weak());
+                agg.dv_len(ui, "rmin", rmin, 0.0, (*rmax - EPS).max(0.0));
+                agg.dv_len(ui, "rmax", rmax, *rmin + EPS, BIG);
+                agg.dv_len(ui, "dz", dz, EPS, BIG);
+            });
+            agg.dv_phi(ui, phi);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("low n").weak());
+                agg.dv_len(ui, "x", &mut low[0], -1.0, 1.0);
+                agg.dv_len(ui, "y", &mut low[1], -1.0, 1.0);
+                agg.dv_len(ui, "z", &mut low[2], -1.0, -0.05);
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("high n").weak());
+                agg.dv_len(ui, "x", &mut high[0], -1.0, 1.0);
+                agg.dv_len(ui, "y", &mut high[1], -1.0, 1.0);
+                agg.dv_len(ui, "z", &mut high[2], 0.05, 1.0);
+            });
+        }
+        Solid::Sphere {
+            rmin,
+            rmax,
+            phi,
+            theta_start,
+            theta_delta,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("r (mm)").weak());
+                agg.dv_len(ui, "rmin", rmin, 0.0, (*rmax - EPS).max(0.0));
+                agg.dv_len(ui, "rmax", rmax, *rmin + EPS, BIG);
+            });
+            agg.dv_phi(ui, phi);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("θ (°)").weak());
+                agg.dv_deg(ui, "start", theta_start, 0.0, 179.9);
+                let max_d = (180.0 - theta_start.to_degrees()).max(0.1);
+                agg.dv_deg(ui, "Δ", theta_delta, 0.1, max_d);
+            });
+        }
+        Solid::Torus {
+            rmin,
+            rmax,
+            rtor,
+            phi,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("mm").weak());
+                agg.dv_len(ui, "rmin", rmin, 0.0, (*rmax - EPS).max(0.0));
+                agg.dv_len(ui, "rmax", rmax, *rmin + EPS, BIG);
+                agg.dv_len(ui, "rtor", rtor, *rmax + EPS, BIG);
+            });
+            agg.dv_phi(ui, phi);
+        }
+        Solid::Eltube { dx, dy, dz } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("half (mm)").weak());
+                agg.dv_len(ui, "dx", dx, EPS, BIG);
+                agg.dv_len(ui, "dy", dy, EPS, BIG);
+                agg.dv_len(ui, "dz", dz, EPS, BIG);
+            });
+        }
+        Solid::Ellipsoid {
+            ax,
+            by,
+            cz,
+            zlo,
+            zhi,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("semi (mm)").weak());
+                agg.dv_len(ui, "ax", ax, EPS, BIG);
+                agg.dv_len(ui, "by", by, EPS, BIG);
+                agg.dv_len(ui, "cz", cz, EPS, BIG);
+            });
+            ui.horizontal(|ui| {
+                let mut has_lo = zlo.is_some();
+                if ui.checkbox(&mut has_lo, "zlo").changed() {
+                    *zlo = has_lo.then_some(-*cz);
+                    agg.changed = true;
+                }
+                if let Some(z) = zlo {
+                    let max_lo = zhi.unwrap_or(*cz) - EPS;
+                    agg.dv_len(ui, "", z, -*cz, max_lo.max(-*cz));
+                }
+                let mut has_hi = zhi.is_some();
+                if ui.checkbox(&mut has_hi, "zhi").changed() {
+                    *zhi = has_hi.then_some(*cz);
+                    agg.changed = true;
+                }
+                if let Some(z) = zhi {
+                    let min_hi = zlo.unwrap_or(-*cz) + EPS;
+                    agg.dv_len(ui, "", z, min_hi.min(*cz), *cz);
+                }
+            });
+        }
+        Solid::Trd {
+            dx1,
+            dx2,
+            dy1,
+            dy2,
+            dz,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("-z (mm)").weak());
+                agg.dv_len(ui, "dx1", dx1, EPS, BIG);
+                agg.dv_len(ui, "dy1", dy1, EPS, BIG);
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("+z (mm)").weak());
+                agg.dv_len(ui, "dx2", dx2, EPS, BIG);
+                agg.dv_len(ui, "dy2", dy2, EPS, BIG);
+                agg.dv_len(ui, "dz", dz, EPS, BIG);
+            });
+        }
+        Solid::Para {
+            dx,
+            dy,
+            dz,
+            alpha,
+            theta,
+            phi,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("half (mm)").weak());
+                agg.dv_len(ui, "dx", dx, EPS, BIG);
+                agg.dv_len(ui, "dy", dy, EPS, BIG);
+                agg.dv_len(ui, "dz", dz, EPS, BIG);
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("angles").weak());
+                agg.dv_deg(ui, "α", alpha, -85.0, 85.0);
+                agg.dv_deg(ui, "θ", theta, 0.0, 85.0);
+                agg.dv_deg(ui, "φ", phi, -360.0, 360.0);
+            });
+        }
+        Solid::Trap {
+            dz,
+            theta,
+            phi,
+            dy1,
+            dx1,
+            dx2,
+            alpha1,
+            dy2,
+            dx3,
+            dx4,
+            alpha2,
+        } => {
+            ui.horizontal(|ui| {
+                agg.dv_len(ui, "dz", dz, EPS, BIG);
+                agg.dv_deg(ui, "θ", theta, 0.0, 85.0);
+                agg.dv_deg(ui, "φ", phi, -360.0, 360.0);
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("-z").weak());
+                agg.dv_len(ui, "dy1", dy1, EPS, BIG);
+                agg.dv_len(ui, "dx1", dx1, EPS, BIG);
+                agg.dv_len(ui, "dx2", dx2, EPS, BIG);
+                agg.dv_deg(ui, "α1", alpha1, -85.0, 85.0);
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("+z").weak());
+                agg.dv_len(ui, "dy2", dy2, EPS, BIG);
+                agg.dv_len(ui, "dx3", dx3, EPS, BIG);
+                agg.dv_len(ui, "dx4", dx4, EPS, BIG);
+                agg.dv_deg(ui, "α2", alpha2, -85.0, 85.0);
+            });
+        }
+        Solid::Arb8 { vertices, dz } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("half (mm)").weak());
+                agg.dv_len(ui, "dz", dz, EPS, BIG);
+            });
+            egui::CollapsingHeader::new("Vertices (8)").show(ui, |ui| {
+                for (i, v) in vertices.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("v{}", i + 1)).weak());
+                        agg.dv_len(ui, "x", &mut v[0], -BIG, BIG);
+                        agg.dv_len(ui, "y", &mut v[1], -BIG, BIG);
+                    });
+                }
+            });
+        }
+        Solid::Hype {
+            rmin,
+            rmax,
+            inst,
+            outst,
+            dz,
+        } => {
+            ui.horizontal(|ui| {
+                agg.dv_len(ui, "rmin", rmin, 0.0, (*rmax - EPS).max(0.0));
+                agg.dv_len(ui, "rmax", rmax, *rmin + EPS, BIG);
+                agg.dv_len(ui, "dz", dz, EPS, BIG);
+            });
+            ui.horizontal(|ui| {
+                agg.dv_deg(ui, "inst", inst, 0.0, 85.0);
+                agg.dv_deg(ui, "outst", outst, 0.0, 85.0);
+            });
+        }
+        Solid::Paraboloid { rlo, rhi, dz } => {
+            ui.horizontal(|ui| {
+                agg.dv_len(ui, "rlo", rlo, 0.0, BIG);
+                agg.dv_len(ui, "rhi", rhi, 0.0, BIG);
+                agg.dv_len(ui, "dz", dz, EPS, BIG);
+            });
+        }
+        Solid::Elcone { dx, dy, zmax, zcut } => {
+            ui.horizontal(|ui| {
+                agg.dv_len(ui, "dx", dx, EPS, BIG);
+                agg.dv_len(ui, "dy", dy, EPS, BIG);
+            });
+            ui.horizontal(|ui| {
+                agg.dv_len(ui, "zmax", zmax, EPS, BIG);
+                agg.dv_len(ui, "zcut", zcut, EPS, *zmax);
+            });
+        }
+        Solid::Polycone { phi, planes } => {
+            agg.dv_phi(ui, phi);
+            egui::CollapsingHeader::new(format!("Z planes ({})", planes.len())).show(ui, |ui| {
+                for (i, pl) in planes.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("#{i}")).weak());
+                        agg.dv_len(ui, "z", &mut pl.z, -BIG, BIG);
+                        agg.dv_len(ui, "rmin", &mut pl.rmin, 0.0, pl.rmax);
+                        agg.dv_len(ui, "rmax", &mut pl.rmax, pl.rmin, BIG);
+                    });
+                }
+            });
+        }
+        Solid::Polyhedra { phi, sides, planes } => {
+            agg.dv_phi(ui, phi);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("sides").weak());
+                let r = ui.add(egui::DragValue::new(sides).range(3..=1024));
+                agg.track(&r);
+            });
+            egui::CollapsingHeader::new(format!("Z planes ({})", planes.len())).show(ui, |ui| {
+                for (i, pl) in planes.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("#{i}")).weak());
+                        agg.dv_len(ui, "z", &mut pl.z, -BIG, BIG);
+                        agg.dv_len(ui, "rmin", &mut pl.rmin, 0.0, pl.rmax);
+                        agg.dv_len(ui, "rmax", &mut pl.rmax, pl.rmin, BIG);
+                    });
+                }
+            });
+        }
+        Solid::Xtru { polygon, sections } => {
+            egui::CollapsingHeader::new(format!("Sections ({})", sections.len())).show(ui, |ui| {
+                for (i, sc) in sections.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("#{i}")).weak());
+                        agg.dv_len(ui, "z", &mut sc.z, -BIG, BIG);
+                        agg.dv_len(ui, "x0", &mut sc.offset[0], -BIG, BIG);
+                        agg.dv_len(ui, "y0", &mut sc.offset[1], -BIG, BIG);
+                        agg.dv_len(ui, "s", &mut sc.scale, EPS, BIG);
+                    });
+                }
+            });
+            egui::CollapsingHeader::new(format!("Polygon ({} vertices)", polygon.len())).show(
+                ui,
+                |ui| {
+                    for (i, pt) in polygon.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("v{i}")).weak());
+                            agg.dv_len(ui, "x", &mut pt[0], -BIG, BIG);
+                            agg.dv_len(ui, "y", &mut pt[1], -BIG, BIG);
+                        });
+                    }
+                },
+            );
+        }
+        Solid::Boolean { a, b, .. } => {
+            row(ui, "left", short_name(&g.solids[*a as usize].name));
+            row(ui, "right", short_name(&g.solids[*b as usize].name));
+        }
+        Solid::Transformed { solid, .. } => {
+            row(ui, "base", short_name(&g.solids[*solid as usize].name));
+        }
+        Solid::GenericPolycone { .. } | Solid::HalfSpace { .. } | Solid::Unsupported { .. } => {
+            ui.weak("Editing not available for this solid kind.");
+        }
+    }
+
+    if agg.started {
+        Some(Asked::BeginSolidDrag(solid_id))
+    } else if agg.stopped {
+        Some(Asked::CommitSolidDrag)
+    } else if agg.changed {
+        if agg.dragged || dragging_solid {
+            Some(Asked::StepSolidDrag(s))
+        } else {
+            Some(Asked::SetSolid(solid_id, s))
+        }
+    } else {
+        None
+    }
 }

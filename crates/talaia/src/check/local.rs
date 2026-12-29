@@ -33,6 +33,12 @@ pub enum LocalProblemKind {
     },
     /// Protrusion outside the mother volume's own solid.
     Protrusion,
+    /// A daughter of the checked volume protrudes outside the volume's own solid
+    /// (e.g. after shrinking the volume's solid).
+    DaughterProtrusion {
+        daughter_volume: u32,
+        daughter_placement: u32,
+    },
 }
 
 /// One overlap or protrusion found on the checked placement.
@@ -209,6 +215,99 @@ impl Geometry {
             problems,
             seconds: t0.elapsed().as_secs_f64(),
         }
+    }
+
+    /// Check placement `placement` against its siblings and mother (as
+    /// [`Geometry::check_placement`]) **and** check whether any daughter of `placement`'s
+    /// volume protrudes outside that volume's own solid (used during live solid editing).
+    pub fn check_placement_and_daughters(
+        &self,
+        placement: u32,
+        path: Option<&[u32]>,
+        min_depth: f64,
+    ) -> LocalCheck {
+        let t0 = std::time::Instant::now();
+        let mut chk = self.check_placement(placement, path, min_depth);
+        if (placement as usize) < self.placements.len() {
+            let vol = self.placements[placement as usize].volume;
+            let daughter_probs = self.check_volume_daughters(vol, path, min_depth);
+            chk.problems.extend(daughter_probs);
+            chk.problems.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+        }
+        chk.seconds = t0.elapsed().as_secs_f64();
+        chk
+    }
+
+    /// Check whether any ONLY daughter of `volume` protrudes outside `volume`'s own solid.
+    pub fn check_volume_daughters(
+        &self,
+        volume: u32,
+        path: Option<&[u32]>,
+        min_depth: f64,
+    ) -> Vec<LocalProblem> {
+        let VolumeKind::Solid { solid: mother_solid, .. } = self.volumes[volume as usize].kind else {
+            return Vec::new();
+        };
+        let Some(lvl_idx) = self.search.level_index(volume) else {
+            return Vec::new();
+        };
+        let lvl = &self.search.levels[lvl_idx as usize];
+        if lvl.entries.is_empty() {
+            return Vec::new();
+        }
+        // World → volume transform from `path` (when `path` ends at `volume`).
+        let vol_world_tf = path.map(|p| {
+            let mut tf = Affine::IDENTITY;
+            for &pl in p {
+                tf = self.placements[pl as usize].transform.compose(&tf);
+            }
+            tf.inverse()
+        });
+
+        let mut tr = Tracer::new(self, false, Depth::All);
+        let mut buf = Buf::default();
+        let mut problems = Vec::new();
+
+        for (ei, ed) in lvl.entries.iter().enumerate() {
+            if ed.many {
+                continue;
+            }
+            let box_d = lvl.boxes[ei];
+            if box_d.is_empty() || !box_d.is_finite() {
+                continue;
+            }
+            let tf_d = self.entry_to_local(lvl, ed);
+            if let Some(hit) = self.check_pair_local(
+                ed.solid,
+                &tf_d,
+                mother_solid,
+                &Affine::IDENTITY,
+                box_d,
+                true,
+                min_depth,
+                &mut tr,
+                &mut buf,
+            ) {
+                let d_p = *lvl.chain(ed).last().unwrap_or(&0);
+                let d_v = self.placements[d_p as usize].volume;
+                let (world_point, world_bbox) =
+                    to_world(vol_world_tf.as_ref(), hit.point, hit.bbox);
+                problems.push(LocalProblem {
+                    kind: LocalProblemKind::DaughterProtrusion {
+                        daughter_volume: d_v,
+                        daughter_placement: d_p,
+                    },
+                    mother: volume,
+                    depth: hit.depth,
+                    point: hit.point,
+                    world_point,
+                    normal: hit.normal,
+                    bbox: hit.bbox,
+                    world_bbox,
+                });
+            }
+        }
+        problems
     }
 
     /// Compute up to [`MAX_SUGGESTIONS`] pre-verified translations in the placement's direct

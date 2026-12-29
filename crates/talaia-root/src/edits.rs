@@ -5,6 +5,7 @@
 //! original `.root` file by `tools/root-export/apply.py`.
 
 use serde::{Deserialize, Serialize};
+use talaia::solid::{Phi, Solid, XSection, ZPlane};
 use talaia::Affine;
 
 pub const EDITS_FORMAT: &str = "talaia-edits";
@@ -59,6 +60,353 @@ pub struct ClonedVolume {
     pub to: String,
 }
 
+/// One cloned solid in a `make_unique` edit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClonedSolid {
+    pub from: String,
+    pub to: String,
+    /// Volume whose shape is reassigned to `to` when `cloned` volumes is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// Solid parameters in ROOT conventions (half-lengths in **cm**, angles in **degrees**).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum RootSolid {
+    Box {
+        dx: f64,
+        dy: f64,
+        dz: f64,
+    },
+    Tube {
+        rmin: f64,
+        rmax: f64,
+        dz: f64,
+        phi1: f64,
+        phi2: f64,
+    },
+    Ctub {
+        rmin: f64,
+        rmax: f64,
+        dz: f64,
+        phi1: f64,
+        phi2: f64,
+        nlow: [f64; 3],
+        nhigh: [f64; 3],
+    },
+    Cone {
+        dz: f64,
+        rmin1: f64,
+        rmax1: f64,
+        rmin2: f64,
+        rmax2: f64,
+        phi1: f64,
+        phi2: f64,
+    },
+    Sphere {
+        rmin: f64,
+        rmax: f64,
+        theta1: f64,
+        theta2: f64,
+        phi1: f64,
+        phi2: f64,
+    },
+    Torus {
+        r: f64,
+        rmin: f64,
+        rmax: f64,
+        phi1: f64,
+        dphi: f64,
+    },
+    Eltu {
+        a: f64,
+        b: f64,
+        dz: f64,
+    },
+    Trd2 {
+        dx1: f64,
+        dx2: f64,
+        dy1: f64,
+        dy2: f64,
+        dz: f64,
+    },
+    Para {
+        x: f64,
+        y: f64,
+        z: f64,
+        alpha: f64,
+        theta: f64,
+        phi: f64,
+    },
+    Trap {
+        dz: f64,
+        theta: f64,
+        phi: f64,
+        h1: f64,
+        bl1: f64,
+        tl1: f64,
+        alpha1: f64,
+        h2: f64,
+        bl2: f64,
+        tl2: f64,
+        alpha2: f64,
+    },
+    Arb8 {
+        dz: f64,
+        vertices: [[f64; 2]; 8],
+    },
+    Pcon {
+        phi1: f64,
+        dphi: f64,
+        z: Vec<f64>,
+        rmin: Vec<f64>,
+        rmax: Vec<f64>,
+    },
+    Pgon {
+        phi1: f64,
+        dphi: f64,
+        nedges: u32,
+        z: Vec<f64>,
+        rmin: Vec<f64>,
+        rmax: Vec<f64>,
+    },
+    Xtru {
+        x: Vec<f64>,
+        y: Vec<f64>,
+        z: Vec<f64>,
+        x0: Vec<f64>,
+        y0: Vec<f64>,
+        scale: Vec<f64>,
+    },
+    Hype {
+        rmin: f64,
+        rmax: f64,
+        stin: f64,
+        stout: f64,
+        dz: f64,
+    },
+    Paraboloid {
+        rlo: f64,
+        rhi: f64,
+        dz: f64,
+    },
+}
+
+impl RootSolid {
+    /// Convert an engine [`Solid`] (mm, rad) to ROOT conventions (cm, deg).
+    pub fn from_solid(s: &Solid) -> Result<RootSolid, String> {
+        let cm = |mm: f64| mm / 10.0;
+        let deg = |rad: f64| rad.to_degrees();
+        let phi_pair = |p: Phi| -> (f64, f64) {
+            if p.is_full() {
+                (0.0, 360.0)
+            } else {
+                let p1 = deg(p.start);
+                (p1, p1 + deg(p.delta))
+            }
+        };
+        Ok(match s {
+            Solid::Box { dx, dy, dz } => RootSolid::Box {
+                dx: cm(*dx),
+                dy: cm(*dy),
+                dz: cm(*dz),
+            },
+            Solid::Tube {
+                rmin,
+                rmax,
+                dz,
+                phi,
+            } => {
+                let (phi1, phi2) = phi_pair(*phi);
+                RootSolid::Tube {
+                    rmin: cm(*rmin),
+                    rmax: cm(*rmax),
+                    dz: cm(*dz),
+                    phi1,
+                    phi2,
+                }
+            }
+            Solid::CutTube {
+                rmin,
+                rmax,
+                dz,
+                phi,
+                low,
+                high,
+            } => {
+                let (phi1, phi2) = phi_pair(*phi);
+                RootSolid::Ctub {
+                    rmin: cm(*rmin),
+                    rmax: cm(*rmax),
+                    dz: cm(*dz),
+                    phi1,
+                    phi2,
+                    nlow: *low,
+                    nhigh: *high,
+                }
+            }
+            Solid::Cone {
+                rmin1,
+                rmax1,
+                rmin2,
+                rmax2,
+                dz,
+                phi,
+            } => {
+                let (phi1, phi2) = phi_pair(*phi);
+                RootSolid::Cone {
+                    dz: cm(*dz),
+                    rmin1: cm(*rmin1),
+                    rmax1: cm(*rmax1),
+                    rmin2: cm(*rmin2),
+                    rmax2: cm(*rmax2),
+                    phi1,
+                    phi2,
+                }
+            }
+            Solid::Sphere {
+                rmin,
+                rmax,
+                phi,
+                theta_start,
+                theta_delta,
+            } => {
+                let (phi1, phi2) = phi_pair(*phi);
+                RootSolid::Sphere {
+                    rmin: cm(*rmin),
+                    rmax: cm(*rmax),
+                    theta1: deg(*theta_start),
+                    theta2: deg(*theta_start + *theta_delta),
+                    phi1,
+                    phi2,
+                }
+            }
+            Solid::Torus {
+                rmin,
+                rmax,
+                rtor,
+                phi,
+            } => RootSolid::Torus {
+                r: cm(*rtor),
+                rmin: cm(*rmin),
+                rmax: cm(*rmax),
+                phi1: deg(phi.start),
+                dphi: if phi.is_full() { 360.0 } else { deg(phi.delta) },
+            },
+            Solid::Eltube { dx, dy, dz } => RootSolid::Eltu {
+                a: cm(*dx),
+                b: cm(*dy),
+                dz: cm(*dz),
+            },
+            Solid::Trd {
+                dx1,
+                dx2,
+                dy1,
+                dy2,
+                dz,
+            } => RootSolid::Trd2 {
+                dx1: cm(*dx1),
+                dx2: cm(*dx2),
+                dy1: cm(*dy1),
+                dy2: cm(*dy2),
+                dz: cm(*dz),
+            },
+            Solid::Para {
+                dx,
+                dy,
+                dz,
+                alpha,
+                theta,
+                phi,
+            } => RootSolid::Para {
+                x: cm(*dx),
+                y: cm(*dy),
+                z: cm(*dz),
+                alpha: deg(*alpha),
+                theta: deg(*theta),
+                phi: deg(*phi),
+            },
+            Solid::Trap {
+                dz,
+                theta,
+                phi,
+                dy1,
+                dx1,
+                dx2,
+                alpha1,
+                dy2,
+                dx3,
+                dx4,
+                alpha2,
+            } => RootSolid::Trap {
+                dz: cm(*dz),
+                theta: deg(*theta),
+                phi: deg(*phi),
+                h1: cm(*dy1),
+                bl1: cm(*dx1),
+                tl1: cm(*dx2),
+                alpha1: deg(*alpha1),
+                h2: cm(*dy2),
+                bl2: cm(*dx3),
+                tl2: cm(*dx4),
+                alpha2: deg(*alpha2),
+            },
+            Solid::Arb8 { vertices, dz } => RootSolid::Arb8 {
+                dz: cm(*dz),
+                vertices: vertices.map(|v| [cm(v[0]), cm(v[1])]),
+            },
+            Solid::Polycone { phi, planes } => RootSolid::Pcon {
+                phi1: deg(phi.start),
+                dphi: if phi.is_full() { 360.0 } else { deg(phi.delta) },
+                z: planes.iter().map(|p: &ZPlane| cm(p.z)).collect(),
+                rmin: planes.iter().map(|p: &ZPlane| cm(p.rmin)).collect(),
+                rmax: planes.iter().map(|p: &ZPlane| cm(p.rmax)).collect(),
+            },
+            Solid::Polyhedra { phi, sides, planes } => RootSolid::Pgon {
+                phi1: deg(phi.start),
+                dphi: if phi.is_full() { 360.0 } else { deg(phi.delta) },
+                nedges: *sides,
+                z: planes.iter().map(|p: &ZPlane| cm(p.z)).collect(),
+                rmin: planes.iter().map(|p: &ZPlane| cm(p.rmin)).collect(),
+                rmax: planes.iter().map(|p: &ZPlane| cm(p.rmax)).collect(),
+            },
+            Solid::Xtru { polygon, sections } => RootSolid::Xtru {
+                x: polygon.iter().map(|v| cm(v[0])).collect(),
+                y: polygon.iter().map(|v| cm(v[1])).collect(),
+                z: sections.iter().map(|s: &XSection| cm(s.z)).collect(),
+                x0: sections.iter().map(|s: &XSection| cm(s.offset[0])).collect(),
+                y0: sections.iter().map(|s: &XSection| cm(s.offset[1])).collect(),
+                scale: sections.iter().map(|s: &XSection| s.scale).collect(),
+            },
+            Solid::Hype {
+                rmin,
+                rmax,
+                inst,
+                outst,
+                dz,
+            } => RootSolid::Hype {
+                rmin: cm(*rmin),
+                rmax: cm(*rmax),
+                stin: deg(*inst),
+                stout: deg(*outst),
+                dz: cm(*dz),
+            },
+            Solid::Paraboloid { rlo, rhi, dz } => RootSolid::Paraboloid {
+                rlo: cm(*rlo),
+                rhi: cm(*rhi),
+                dz: cm(*dz),
+            },
+            other => {
+                return Err(format!(
+                    "ROOT .edits.json does not support {} solids",
+                    other.kind_name()
+                ));
+            }
+        })
+    }
+}
+
 /// One geometry edit in a `.edits.json` file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -66,6 +414,8 @@ pub enum RootEdit {
     MakeUnique {
         steps: Vec<UniqueStep>,
         cloned: Vec<ClonedVolume>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloned_solid: Option<ClonedSolid>,
     },
     MovePlacement {
         mother: String,
@@ -73,6 +423,11 @@ pub enum RootEdit {
         copy: i64,
         old_matrix: RootMatrix,
         new_matrix: RootMatrix,
+    },
+    SetSolid {
+        solid: String,
+        old_solid: RootSolid,
+        new_solid: RootSolid,
     },
 }
 
@@ -154,6 +509,30 @@ fn coalesce_edits(edits: &[RootEdit]) -> Vec<RootEdit> {
                         copy: *copy,
                         old_matrix: old_matrix.clone(),
                         new_matrix: new_matrix.clone(),
+                    });
+                }
+            }
+            RootEdit::SetSolid {
+                solid,
+                old_solid,
+                new_solid,
+            } => {
+                let last_mu = out
+                    .iter()
+                    .rposition(|e| matches!(e, RootEdit::MakeUnique { .. }));
+                let start = last_mu.map_or(0, |i| i + 1);
+                if let Some(RootEdit::SetSolid {
+                    new_solid: existing_new,
+                    ..
+                }) = out[start..].iter_mut().find(|e| {
+                    matches!(e, RootEdit::SetSolid { solid: s, .. } if s == solid)
+                }) {
+                    *existing_new = new_solid.clone();
+                } else {
+                    out.push(RootEdit::SetSolid {
+                        solid: solid.clone(),
+                        old_solid: old_solid.clone(),
+                        new_solid: new_solid.clone(),
                     });
                 }
             }

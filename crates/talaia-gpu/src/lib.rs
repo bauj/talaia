@@ -67,12 +67,15 @@ pub enum Error {
     Unsupported(String),
     /// A bad argument.
     Invalid(String),
+    /// Reserved pool slack for live solid patching is full; caller should re-upload.
+    SlackFull,
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Gpu(m) | Error::Unsupported(m) | Error::Invalid(m) => f.write_str(m),
+            Error::SlackFull => f.write_str("GPU solid-edit slack is full"),
         }
     }
 }
@@ -92,6 +95,7 @@ pub struct GpuGeometry {
     pub(crate) level_bvh_nodes_start: Vec<u32>,
     pub(crate) level_bvh_items_start: Vec<u32>,
     pub(crate) level_grid_root: Vec<u32>,
+    pub(crate) slack: std::sync::Mutex<pack::SlackState>,
     pub(crate) world_box: std::sync::Mutex<talaia::Aabb>,
     pub(crate) pool: Vec<wgpu::Buffer>,
     /// A word bound to each pool binding the geometry leaves unused.

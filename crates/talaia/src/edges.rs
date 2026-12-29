@@ -162,12 +162,13 @@ pub fn of(s: &Solid) -> Option<Vec<Segment>> {
                 }
             }
         }
-        Solid::Arb8 { vertices, dz } => {
+        Solid::Arb8 { .. } | Solid::Trd { .. } | Solid::Para { .. } | Solid::Trap { .. } => {
+            let (vertices, dz) = s.arb8_vertices().expect("arb8-like");
             let v = |k: usize| {
                 [
                     vertices[k][0],
                     vertices[k][1],
-                    if k < 4 { -dz } else { *dz },
+                    if k < 4 { -dz } else { dz },
                 ]
             };
             for i in 0..4 {

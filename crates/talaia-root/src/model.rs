@@ -135,7 +135,21 @@ pub enum ShapeKind {
         dy2: f64,
         dz: f64,
     },
-    /// TGeoArb8, TGeoTrap, TGeoGtra: vertices 0–3 at −dz, 4–7 at +dz.
+    /// TGeoTrap (half lengths in cm, angles in degrees).
+    Trap {
+        dz: f64,
+        theta: f64,
+        phi: f64,
+        h1: f64,
+        bl1: f64,
+        tl1: f64,
+        alpha1: f64,
+        h2: f64,
+        bl2: f64,
+        tl2: f64,
+        alpha2: f64,
+    },
+    /// TGeoArb8, TGeoGtra (and older TGeoTrap exports): vertices 0–3 at −dz, 4–7 at +dz.
     Arb8 {
         dz: f64,
         vertices: [[f64; 2]; 8],

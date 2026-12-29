@@ -66,13 +66,16 @@ impl Hull {
             ),
             // A twisted face is ruled between its edges, so it stays within the corners'
             // hull too.
-            Solid::Arb8 { vertices, dz } => points(
-                vertices
-                    .iter()
-                    .enumerate()
-                    .map(|(k, v)| [v[0], v[1], if k < 4 { -dz } else { *dz }])
-                    .collect(),
-            ),
+            Solid::Arb8 { .. } | Solid::Trd { .. } | Solid::Para { .. } | Solid::Trap { .. } => {
+                let (vertices, dz) = s.arb8_vertices().expect("arb8-like");
+                points(
+                    vertices
+                        .iter()
+                        .enumerate()
+                        .map(|(k, v)| [v[0], v[1], if k < 4 { -dz } else { dz }])
+                        .collect(),
+                )
+            }
             Solid::Tube { rmax, dz, .. } => circles(vec![circle(-dz, *rmax), circle(*dz, *rmax)]),
             Solid::Cone {
                 rmax1, rmax2, dz, ..

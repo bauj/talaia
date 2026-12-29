@@ -581,3 +581,138 @@ fn draft_patch_matches_fresh_upload() {
         );
     }
 }
+
+#[test]
+fn solid_patch_matches_fresh_upload() {
+    use std::f64::consts::PI;
+    use talaia::geometry::{Builder, Placement, Volume, VolumeKind};
+    use talaia::solid::{BoolOp, Phi, Solid};
+    use talaia::Affine;
+
+    let Some(gpu) = gpu() else {
+        return;
+    };
+
+    let mut b = Builder::new();
+    let air = b.add_material("Air");
+    let steel = b.add_material("Steel");
+    let s_world = b.add_solid(
+        "World",
+        &Solid::Box {
+            dx: 200.0,
+            dy: 200.0,
+            dz: 200.0,
+        },
+    );
+    let s_tube = b.add_solid(
+        "Tube",
+        &Solid::Tube {
+            rmin: 0.0,
+            rmax: 40.0,
+            dz: 50.0,
+            phi: Phi::FULL,
+        },
+    );
+    let s_hole = b.add_solid(
+        "Hole",
+        &Solid::Box {
+            dx: 12.0,
+            dy: 12.0,
+            dz: 60.0,
+        },
+    );
+    let s_sub = b.add_solid(
+        "Sub",
+        &Solid::Boolean {
+            op: BoolOp::Subtraction,
+            a: s_tube,
+            b: s_hole,
+            ta: Affine::IDENTITY,
+            tb: Affine::IDENTITY.with_mother_translation([18.0, 0.0, 0.0]),
+        },
+    );
+    let v_sub = b.add_volume(Volume {
+        name: "Part".into(),
+        kind: VolumeKind::Solid {
+            solid: s_sub,
+            material: steel,
+        },
+        placements: 0..0,
+    });
+    let r = b.add_placements([Placement {
+        name: "Part_0".into(),
+        copy_number: 0,
+        volume: v_sub,
+        transform: Affine::IDENTITY,
+        many: false,
+    }]);
+    let v_world = b.add_volume(Volume {
+        name: "World".into(),
+        kind: VolumeKind::Solid {
+            solid: s_world,
+            material: air,
+        },
+        placements: r,
+    });
+    let g = b.build(v_world).unwrap();
+    let mut vis = Visibility::all(&g);
+    vis.drawn[v_world as usize] = false;
+
+    let cam = talaia::Camera::fit(&g.solids[s_sub as usize].bbox, [-0.6, -0.7, 0.5], 64, 64);
+
+    let e_orig = g.export();
+    let gg = GpuGeometry::new(gpu, &e_orig).expect("upload orig");
+    gg.set_visibility(gpu, &e_orig, &GpuVisibility::new(&g, &e_orig, &vis).expect("vis"))
+        .expect("set vis");
+    let frame_orig = gg.render(gpu, &cam).expect("render orig");
+
+    // Edit `s_tube` across structural boundaries (rmin 0 -> 14, deltaphi 360° -> 210°).
+    let mut draft = talaia::draft::SolidDraft::begin(&g, s_tube);
+    let patch = draft
+        .set(Solid::Tube {
+            rmin: 14.0,
+            rmax: 48.0,
+            dz: 42.0,
+            phi: Phi {
+                start: 0.3,
+                delta: 7.0 * PI / 6.0,
+            },
+        })
+        .expect("solid draft set");
+    gg.patch_solid(gpu, &patch, false).expect("patch_solid");
+    let frame_patched = gg.render(gpu, &cam).expect("render patched");
+
+    let e_fresh = draft.geometry().export();
+    let gg_fresh = GpuGeometry::new(gpu, &e_fresh).expect("upload fresh");
+    gg_fresh
+        .set_visibility(
+            gpu,
+            &e_fresh,
+            &GpuVisibility::new(draft.geometry(), &e_fresh, &vis).expect("vis fresh"),
+        )
+        .expect("set vis fresh");
+    let frame_fresh = gg_fresh.render(gpu, &cam).expect("render fresh");
+
+    let mut hits = 0;
+    for (k, (a, b)) in frame_patched.hits.iter().zip(&frame_fresh.hits).enumerate() {
+        assert_eq!(a.status, b.status, "pixel {k} status");
+        assert_eq!(a.entry, b.entry, "pixel {k} entry");
+        if a.status == Status::Inside {
+            hits += 1;
+            assert!((a.t - b.t).abs() < 1e-3, "pixel {k} t: {} vs {}", a.t, b.t);
+        }
+    }
+    assert!(hits > 500, "expected solid hits, got {hits}");
+
+    // Revert restores original render.
+    let rev = draft.revert().expect("revert");
+    gg.patch_solid(gpu, &rev, false).expect("patch revert");
+    let frame_rev = gg.render(gpu, &cam).expect("render rev");
+    for (k, (a, b)) in frame_rev.hits.iter().zip(&frame_orig.hits).enumerate() {
+        assert_eq!(a.status, b.status, "rev pixel {k} status");
+        assert_eq!(a.entry, b.entry, "rev pixel {k} entry");
+        if a.status == Status::Inside {
+            assert!((a.t - b.t).abs() < 1e-3, "rev pixel {k} t: {} vs {}", a.t, b.t);
+        }
+    }
+}

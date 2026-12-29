@@ -8,14 +8,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use talaia::check::{Check, CheckOptions, FixSuggestion, LocalCheck, REPORT_DEPTH};
-use talaia::draft::{DraftPatch, PlacementDraft};
+use talaia::draft::{DraftPatch, PlacementDraft, SolidDraft, SolidPatch};
+use talaia::solid::Solid;
 use talaia::vec3::{dot, scale, sub};
 use talaia::view::short_name;
 use talaia::{Aabb, Affine, Camera, Clip, Cutaway, Geometry, Vec3};
 use talaia_render::colours::ColourBy;
 use talaia_scene::gdml_write::{self, GdmlEdit};
 use talaia_scene::open::Reader;
-use talaia_scene::root_edits::{ClonedVolume, EditFile, RootEdit, RootMatrix, UniqueStep};
+use talaia_scene::root_edits::{
+    ClonedSolid, ClonedVolume, EditFile, RootEdit, RootMatrix, RootSolid, UniqueStep,
+};
 use talaia_scene::rule::Matcher;
 use talaia_scene::{CompiledHiding, Rule};
 
@@ -27,7 +30,7 @@ use crate::scene::{Edit, History, Pin, Scene};
 use crate::slice::{SliceLook, SliceState, SliceView};
 use crate::state::{self, DisplayState, SavedView, SceneData, SliceFileState, ViewState};
 use crate::tasks::{Latest, Task};
-use crate::view3d::backend::{self, CpuBackend, GpuBackend, GpuReady};
+use crate::view3d::backend::{self, CpuBackend, GpuBackend, GpuPatch, GpuReady};
 use crate::view3d::{Look, View3d};
 
 /// Where the 3D view traces (design §7.2): `auto` takes the GPU on a hardware adapter.
@@ -158,6 +161,14 @@ pub enum GeomEdit {
         after_path: Vec<u32>,
         steps: Vec<UniqueStepRecord>,
         cloned: Vec<(String, String)>,
+        cloned_solid: Option<(String, String)>,
+        solid_owner: Option<String>,
+    },
+    EditSolid {
+        solid: u32,
+        solid_name: String,
+        before: Box<Solid>,
+        after: Box<Solid>,
     },
 }
 
@@ -333,6 +344,168 @@ impl DraftSession {
     }
 }
 
+#[derive(Default)]
+struct SolidDraftSlot {
+    target: Option<Solid>,
+    commit: bool,
+    cancel: bool,
+}
+
+enum SolidDraftMsg {
+    Step {
+        g: Arc<Geometry>,
+        patch: SolidPatch,
+        solid: Solid,
+    },
+    Committed {
+        g: Arc<Geometry>,
+        patch: Option<SolidPatch>,
+        solid: Solid,
+    },
+    Reverted {
+        patch: SolidPatch,
+    },
+}
+
+/// Active background live-drag session owning a [`SolidDraft`].
+struct SolidDraftSession {
+    solid: u32,
+    original_g: Arc<Geometry>,
+    original_solid: Solid,
+    latest_solid: Solid,
+    slot: Arc<(Mutex<SolidDraftSlot>, Condvar)>,
+    rx: mpsc::Receiver<SolidDraftMsg>,
+}
+
+impl SolidDraftSession {
+    fn start(g: Arc<Geometry>, solid: u32, ctx: egui::Context) -> SolidDraftSession {
+        let original_solid = g.solids[solid as usize].solid.clone();
+        let slot = Arc::new((Mutex::new(SolidDraftSlot::default()), Condvar::new()));
+        let s = slot.clone();
+        let (tx, rx) = mpsc::channel();
+        let g_bg = g.clone();
+        let orig_bg = original_solid.clone();
+        std::thread::Builder::new()
+            .name("talaia-solid-draft".into())
+            .spawn(move || {
+                let mut draft = SolidDraft::begin(&g_bg, solid);
+                let mut cur_solid = orig_bg;
+                loop {
+                    let (target, commit, cancel) = {
+                        let (lock, cv) = &*s;
+                        let mut st = lock.lock().expect("solid draft slot");
+                        loop {
+                            if st.cancel || st.commit || st.target.is_some() {
+                                let t = st.target.take();
+                                break (t, st.commit, st.cancel);
+                            }
+                            st = cv.wait(st).expect("solid draft slot");
+                        }
+                    };
+                    if cancel {
+                        if let Ok(patch) = draft.revert() {
+                            let _ = tx.send(SolidDraftMsg::Reverted { patch });
+                        }
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let mut last_patch = None;
+                    if let Some(val) = target
+                        && let Ok(patch) = draft.set(val.clone())
+                    {
+                        cur_solid = val;
+                        last_patch = Some(patch);
+                    }
+                    if commit {
+                        let g_final = Arc::new(draft.into_geometry());
+                        let _ = tx.send(SolidDraftMsg::Committed {
+                            g: g_final,
+                            patch: last_patch,
+                            solid: cur_solid,
+                        });
+                        ctx.request_repaint();
+                        return;
+                    }
+                    if let Some(patch) = last_patch {
+                        let g_snap = Arc::new(draft.geometry().clone());
+                        if tx
+                            .send(SolidDraftMsg::Step {
+                                g: g_snap,
+                                patch,
+                                solid: cur_solid.clone(),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            })
+            .expect("solid draft thread");
+        SolidDraftSession {
+            solid,
+            original_g: g,
+            original_solid: original_solid.clone(),
+            latest_solid: original_solid,
+            slot,
+            rx,
+        }
+    }
+
+    fn set(&mut self, val: Solid) {
+        self.latest_solid = val.clone();
+        let (lock, cv) = &*self.slot;
+        lock.lock().expect("solid draft slot").target = Some(val);
+        cv.notify_one();
+    }
+
+    fn poll_steps(&mut self) -> Option<(Arc<Geometry>, SolidPatch, Solid)> {
+        let mut latest = None;
+        while let Ok(msg) = self.rx.try_recv() {
+            if let SolidDraftMsg::Step { g, patch, solid } = msg {
+                latest = Some((g, patch, solid));
+            }
+        }
+        latest
+    }
+
+    fn commit(self) -> Option<(Arc<Geometry>, Option<SolidPatch>, Solid)> {
+        {
+            let (lock, cv) = &*self.slot;
+            lock.lock().expect("solid draft slot").commit = true;
+            cv.notify_one();
+        }
+        let mut last_step_patch = None;
+        while let Ok(msg) = self.rx.recv() {
+            match msg {
+                SolidDraftMsg::Step { patch, .. } => {
+                    last_step_patch = Some(patch);
+                }
+                SolidDraftMsg::Committed { g, patch, solid } => {
+                    return Some((g, patch.or(last_step_patch), solid));
+                }
+                SolidDraftMsg::Reverted { .. } => {}
+            }
+        }
+        None
+    }
+
+    fn cancel(self) -> Option<SolidPatch> {
+        {
+            let (lock, cv) = &*self.slot;
+            lock.lock().expect("solid draft slot").cancel = true;
+            cv.notify_one();
+        }
+        while let Ok(msg) = self.rx.recv() {
+            if let SolidDraftMsg::Reverted { patch } = msg {
+                return Some(patch);
+            }
+        }
+        None
+    }
+}
+
 pub struct Document {
     pub path: PathBuf,
     pub reader: Reader,
@@ -364,6 +537,7 @@ pub struct Document {
     undo_order: Vec<UndoEntry>,
     redo_order: Vec<UndoEntry>,
     draft: Option<DraftSession>,
+    solid_draft: Option<SolidDraftSession>,
     pub gizmo_frame: GizmoFrame,
     backend_choice: BackendChoice,
     adapter: Option<wgpu::Adapter>,
@@ -495,6 +669,7 @@ impl Document {
             undo_order: Vec::new(),
             redo_order: Vec::new(),
             draft: None,
+            solid_draft: None,
             gizmo_frame: GizmoFrame::Mother,
             backend_choice: choice,
             adapter,
@@ -547,7 +722,19 @@ impl Document {
         if let Some(d) = &mut self.draft
             && let Some((g, patch, _)) = d.poll_steps()
         {
-            self.apply_live_geometry(g, Some(patch), true);
+            self.apply_live_geometry(g, Some(GpuPatch::Placement(patch)), true);
+        }
+        if let Some(d) = &mut self.solid_draft
+            && let Some((g, patch, _)) = d.poll_steps()
+        {
+            self.apply_live_geometry(
+                g,
+                Some(GpuPatch::Solid {
+                    patch,
+                    commit: false,
+                }),
+                true,
+            );
         }
         if let Some(t) = &self.gpu
             && let Some(r) = t.poll().pop()
@@ -794,10 +981,18 @@ impl Document {
         self.draft.is_some()
     }
 
+    /// Whether a live solid-parameter drag is currently in flight.
+    pub fn is_dragging_solid(&self) -> bool {
+        self.solid_draft.is_some()
+    }
+
     /// Begin a live-drag draft for placement `p`.
     pub fn begin_placement_drag(&mut self, p: u32) {
         if self.draft.is_some() {
             self.cancel_placement_drag();
+        }
+        if self.solid_draft.is_some() {
+            self.cancel_solid_drag();
         }
         if (p as usize) >= self.g.placements.len() {
             return;
@@ -822,12 +1017,12 @@ impl Document {
         let orig_g = d.original_g.clone();
         if d.latest_tf == before {
             if let Some(patch) = d.cancel() {
-                self.apply_live_geometry(orig_g, Some(patch), false);
+                self.apply_live_geometry(orig_g, Some(GpuPatch::Placement(patch)), false);
             }
             return;
         }
         if let Some((g_final, patch, after)) = d.commit() {
-            self.apply_live_geometry(g_final, patch, false);
+            self.apply_live_geometry(g_final, patch.map(GpuPatch::Placement), false);
             let pname = short_name(&self.g.placements[p as usize].name).to_string();
             let name = format!("move {pname}");
             let (mother_name, physvol_index, node_name, copy_number) =
@@ -855,7 +1050,144 @@ impl Document {
         };
         let orig_g = d.original_g.clone();
         if let Some(patch) = d.cancel() {
-            self.apply_live_geometry(orig_g, Some(patch), false);
+            self.apply_live_geometry(orig_g, Some(GpuPatch::Placement(patch)), false);
+        }
+    }
+
+    /// Begin a live-drag draft editing solid `solid`.
+    pub fn begin_solid_drag(&mut self, solid: u32) {
+        if self.draft.is_some() {
+            self.cancel_placement_drag();
+        }
+        if self.solid_draft.is_some() {
+            self.cancel_solid_drag();
+        }
+        if (solid as usize) >= self.g.solids.len() {
+            return;
+        }
+        self.solid_draft = Some(SolidDraftSession::start(
+            self.g.clone(),
+            solid,
+            self.ctx.clone(),
+        ));
+    }
+
+    /// Update the active solid drag to `value` (coalesced on the solid draft worker).
+    pub fn step_solid_drag(&mut self, value: Solid) {
+        if let Some(d) = &mut self.solid_draft {
+            d.set(value);
+        }
+    }
+
+    /// Commit the active solid drag as one undoable edit.
+    pub fn commit_solid_drag(&mut self) {
+        let Some(d) = self.solid_draft.take() else {
+            return;
+        };
+        let s = d.solid;
+        let before = d.original_solid.clone();
+        let orig_g = d.original_g.clone();
+        if d.latest_solid == before {
+            if let Some(patch) = d.cancel() {
+                self.apply_live_geometry(
+                    orig_g,
+                    Some(GpuPatch::Solid {
+                        patch,
+                        commit: false,
+                    }),
+                    false,
+                );
+            }
+            return;
+        }
+        if let Some((g_final, patch, after)) = d.commit() {
+            let gp = patch.map(|patch| GpuPatch::Solid {
+                patch,
+                commit: true,
+            });
+            self.apply_live_geometry(g_final, gp, false);
+            let sname = self.g.solids[s as usize].name.clone();
+            let name = format!("edit {}", short_name(&sname));
+            self.push_geom_edit(
+                GeomEdit::EditSolid {
+                    solid: s,
+                    solid_name: sname,
+                    before: Box::new(before),
+                    after: Box::new(after),
+                },
+                name,
+            );
+            if let Some(p) = self
+                .picked
+                .as_ref()
+                .and_then(|pk| pk.edit_path().last().copied())
+            {
+                self.refresh_mother_for_placement(p);
+            }
+        }
+    }
+
+    /// Cancel the active solid drag and restore the original geometry & GPU octrees.
+    pub fn cancel_solid_drag(&mut self) {
+        let Some(d) = self.solid_draft.take() else {
+            return;
+        };
+        let orig_g = d.original_g.clone();
+        if let Some(patch) = d.cancel() {
+            self.apply_live_geometry(
+                orig_g,
+                Some(GpuPatch::Solid {
+                    patch,
+                    commit: false,
+                }),
+                false,
+            );
+        }
+    }
+
+    /// Apply a single discrete solid parameter edit (e.g. typed in the inspector).
+    pub fn set_solid(&mut self, solid: u32, value: Solid) {
+        if (solid as usize) >= self.g.solids.len() {
+            return;
+        }
+        let before = self.g.solids[solid as usize].solid.clone();
+        if before == value {
+            return;
+        }
+        let mut draft = SolidDraft::begin(&self.g, solid);
+        let patch = match draft.set(value.clone()) {
+            Ok(p) => p,
+            Err(why) => {
+                self.messages.push(format!("invalid solid parameter: {why}"));
+                return;
+            }
+        };
+        let new_g = Arc::new(draft.into_geometry());
+        self.apply_live_geometry(
+            new_g,
+            Some(GpuPatch::Solid {
+                patch,
+                commit: true,
+            }),
+            false,
+        );
+        let sname = self.g.solids[solid as usize].name.clone();
+        let name = format!("edit {}", short_name(&sname));
+        self.push_geom_edit(
+            GeomEdit::EditSolid {
+                solid,
+                solid_name: sname,
+                before: Box::new(before),
+                after: Box::new(value),
+            },
+            name,
+        );
+        if let Some(p) = self
+            .picked
+            .as_ref()
+            .and_then(|pk| pk.edit_path().last().copied())
+        {
+            self.refresh_mother_for_placement(p);
         }
     }
 
@@ -871,7 +1203,7 @@ impl Document {
         let mut draft = PlacementDraft::begin(&self.g, p);
         let patch = draft.set(transform);
         let new_g = Arc::new(draft.into_geometry());
-        self.apply_live_geometry(new_g, Some(patch), false);
+        self.apply_live_geometry(new_g, Some(GpuPatch::Placement(patch)), false);
         let pname = short_name(&self.g.placements[p as usize].name).to_string();
         let name = format!("move {pname}");
         let (mother_name, physvol_index, node_name, copy_number) =
@@ -925,6 +1257,8 @@ impl Document {
                         after_path,
                         steps,
                         cloned,
+                        cloned_solid: None,
+                        solid_owner: None,
                     },
                     desc,
                 );
@@ -932,6 +1266,74 @@ impl Document {
             Ok(None) => {
                 self.messages
                     .push("this placement already affects only 1 instance".into());
+            }
+            Err(why) => {
+                self.messages.push(format!("make unique failed: {why}"));
+            }
+        }
+    }
+
+    /// Clone the minimal chain of shared volumes (including the picked volume itself) and
+    /// its solid so editing the solid affects only this single physical instance.
+    pub fn make_unique_solid_picked(&mut self) {
+        if self.draft.is_some() {
+            self.cancel_placement_drag();
+        }
+        if self.solid_draft.is_some() {
+            self.cancel_solid_drag();
+        }
+        let Some(pk) = &self.picked else {
+            return;
+        };
+        let before_path = pk.edit_path();
+        let before_g = self.g.clone();
+        match self.g.make_unique_solid_along(&before_path) {
+            Ok(Some(mu)) => {
+                let after_g = Arc::new(mu.geometry);
+                let after_path = mu.new_path;
+                let steps = make_unique_solid_steps(&before_g, &before_path, mu.cloned.len());
+                let cloned = mu.cloned;
+                let cloned_solid = mu.cloned_solid;
+                let solid_owner = if cloned.is_empty() {
+                    let target_v = before_path
+                        .last()
+                        .map(|&p| before_g.placements[p as usize].volume)
+                        .unwrap_or(before_g.world);
+                    Some(before_g.volumes[target_v as usize].name.clone())
+                } else {
+                    None
+                };
+                let mut parts: Vec<String> = cloned
+                    .iter()
+                    .map(|(_, n)| short_name(n).to_string())
+                    .collect();
+                if let Some((_, ns)) = &cloned_solid {
+                    parts.push(short_name(ns).to_string());
+                }
+                let desc = if parts.is_empty() {
+                    "make solid unique".to_string()
+                } else {
+                    format!("make unique ({})", parts.join(", "))
+                };
+                self.swap_geometry_full(after_g.clone(), Some(&after_path));
+                self.messages.push(desc.clone());
+                self.push_geom_edit(
+                    GeomEdit::MakeUnique {
+                        before_g,
+                        after_g,
+                        before_path,
+                        after_path,
+                        steps,
+                        cloned,
+                        cloned_solid,
+                        solid_owner,
+                    },
+                    desc,
+                );
+            }
+            Ok(None) => {
+                self.messages
+                    .push("this solid already affects only 1 instance".into());
             }
             Err(why) => {
                 self.messages.push(format!("make unique failed: {why}"));
@@ -996,6 +1398,9 @@ impl Document {
         if self.draft.is_some() {
             self.commit_placement_drag();
         }
+        if self.solid_draft.is_some() {
+            self.commit_solid_drag();
+        }
         let target = dest.unwrap_or_else(|| self.default_save_path());
         let active: Vec<&GeomEdit> = self
             .undo_order
@@ -1017,13 +1422,21 @@ impl Document {
                 let mut gdml_edits = Vec::with_capacity(active.len());
                 for e in &active {
                     match e {
-                        GeomEdit::MakeUnique { steps, cloned, .. } => {
+                        GeomEdit::MakeUnique {
+                            steps,
+                            cloned,
+                            cloned_solid,
+                            solid_owner,
+                            ..
+                        } => {
                             gdml_edits.push(GdmlEdit::MakeUnique {
                                 steps: steps
                                     .iter()
                                     .map(|s| (s.mother.clone(), s.physvol_index))
                                     .collect(),
                                 cloned: cloned.clone(),
+                                cloned_solid: cloned_solid.clone(),
+                                solid_owner: solid_owner.clone(),
                             });
                         }
                         GeomEdit::MovePlacement {
@@ -1038,6 +1451,14 @@ impl Document {
                                 transform: **after,
                             });
                         }
+                        GeomEdit::EditSolid {
+                            solid_name, after, ..
+                        } => {
+                            gdml_edits.push(GdmlEdit::SetSolid {
+                                solid: solid_name.clone(),
+                                value: (**after).clone(),
+                            });
+                        }
                     }
                 }
                 let patched = gdml_write::apply_edits(base, &gdml_edits)?;
@@ -1050,7 +1471,13 @@ impl Document {
                 let mut root_edits = Vec::with_capacity(active.len());
                 for e in &active {
                     match e {
-                        GeomEdit::MakeUnique { steps, cloned, .. } => {
+                        GeomEdit::MakeUnique {
+                            steps,
+                            cloned,
+                            cloned_solid,
+                            solid_owner,
+                            ..
+                        } => {
                             root_edits.push(RootEdit::MakeUnique {
                                 steps: steps
                                     .iter()
@@ -1067,6 +1494,11 @@ impl Document {
                                         to: to.clone(),
                                     })
                                     .collect(),
+                                cloned_solid: cloned_solid.as_ref().map(|(from, to)| ClonedSolid {
+                                    from: from.clone(),
+                                    to: to.clone(),
+                                    owner: solid_owner.clone(),
+                                }),
                             });
                         }
                         GeomEdit::MovePlacement {
@@ -1083,6 +1515,18 @@ impl Document {
                                 copy: *copy_number,
                                 old_matrix: RootMatrix::from_affine(before),
                                 new_matrix: RootMatrix::from_affine(after),
+                            });
+                        }
+                        GeomEdit::EditSolid {
+                            solid_name,
+                            before,
+                            after,
+                            ..
+                        } => {
+                            root_edits.push(RootEdit::SetSolid {
+                                solid: solid_name.clone(),
+                                old_solid: RootSolid::from_solid(before)?,
+                                new_solid: RootSolid::from_solid(after)?,
                             });
                         }
                     }
@@ -1123,6 +1567,9 @@ impl Document {
         if self.draft.is_some() {
             self.cancel_placement_drag();
         }
+        if self.solid_draft.is_some() {
+            self.cancel_solid_drag();
+        }
         if !self.is_dirty() {
             return;
         }
@@ -1154,7 +1601,7 @@ impl Document {
                 let mut draft = PlacementDraft::begin(&self.g, *placement);
                 let patch = draft.set(tf);
                 let new_g = Arc::new(draft.into_geometry());
-                self.apply_live_geometry(new_g, Some(patch), false);
+                self.apply_live_geometry(new_g, Some(GpuPatch::Placement(patch)), false);
                 self.refresh_mother_for_placement(*placement);
             }
             GeomEdit::MakeUnique {
@@ -1171,14 +1618,45 @@ impl Document {
                 };
                 self.swap_geometry_full(g, Some(path));
             }
+            GeomEdit::EditSolid {
+                solid,
+                before,
+                after,
+                ..
+            } => {
+                let val = if forward {
+                    (**after).clone()
+                } else {
+                    (**before).clone()
+                };
+                let mut draft = SolidDraft::begin(&self.g, *solid);
+                if let Ok(patch) = draft.set(val) {
+                    let new_g = Arc::new(draft.into_geometry());
+                    self.apply_live_geometry(
+                        new_g,
+                        Some(GpuPatch::Solid {
+                            patch,
+                            commit: true,
+                        }),
+                        false,
+                    );
+                    if let Some(p) = self
+                        .picked
+                        .as_ref()
+                        .and_then(|pk| pk.edit_path().last().copied())
+                    {
+                        self.refresh_mother_for_placement(p);
+                    }
+                }
+            }
         }
     }
 
-    /// Update `self.g` after a placement move (same volumes/placements, in-place GPU patch).
+    /// Update `self.g` after a placement move or solid edit (in-place GPU patch).
     fn apply_live_geometry(
         &mut self,
         g: Arc<Geometry>,
-        patch: Option<DraftPatch>,
+        patch: Option<GpuPatch>,
         preview_only: bool,
     ) {
         self.g = g.clone();
@@ -1216,7 +1694,7 @@ impl Document {
             .as_ref()
             .map_or(REPORT_DEPTH, |r| r.min_depth);
         self.local_check_worker.send(move || {
-            let chk = g.check_placement(p, Some(&ep), min_depth);
+            let chk = g.check_placement_and_daughters(p, Some(&ep), min_depth);
             let fixes = if with_fixes && !chk.problems.is_empty() {
                 g.suggest_placement_fixes(p, &chk, min_depth)
             } else {
@@ -2074,6 +2552,39 @@ fn make_unique_steps(g: &Geometry, before_path: &[u32], cloned_len: usize) -> Ve
     let mut steps = Vec::with_capacity(cloned_len);
     for k in 0..cloned_len {
         let idx = top - 1 + k;
+        let mother_v = mothers[idx];
+        let p = before_path[idx];
+        let mv = &g.volumes[mother_v as usize];
+        let pl = &g.placements[p as usize];
+        steps.push(UniqueStepRecord {
+            mother: mv.name.clone(),
+            physvol_index: (p - mv.placements.start) as usize,
+            node: pl.name.clone(),
+            copy: pl.copy_number,
+        });
+    }
+    steps
+}
+
+/// Build the `UniqueStepRecord` chain for `Geometry::make_unique_solid_along`'s `cloned`
+/// list (which includes the target volume itself at the end of `before_path`).
+fn make_unique_solid_steps(
+    g: &Geometry,
+    before_path: &[u32],
+    cloned_len: usize,
+) -> Vec<UniqueStepRecord> {
+    if cloned_len == 0 || before_path.len() < cloned_len {
+        return Vec::new();
+    }
+    let mut mothers = Vec::with_capacity(before_path.len());
+    let mut cur = g.world;
+    for &p in before_path {
+        mothers.push(cur);
+        cur = g.placements[p as usize].volume;
+    }
+    let start = before_path.len() - cloned_len;
+    let mut steps = Vec::with_capacity(cloned_len);
+    for idx in start..before_path.len() {
         let mother_v = mothers[idx];
         let p = before_path[idx];
         let mv = &g.volumes[mother_v as usize];

@@ -60,6 +60,28 @@ pub fn lower(e: &Expr, out: &mut Vec<u32>) -> Result<(), String> {
     lower_at(e, false, None, out)
 }
 
+/// Shift every leaf shape index in a lowered program `code` by `offset` (signed).
+/// Used when relocating a solid's program into a new shape slice (live solid drafts,
+/// GPU pool slack).
+pub fn offset_shapes(code: &mut [u32], offset: i64) -> Result<(), String> {
+    let mut i = 0;
+    while i < code.len() {
+        let w = code[i];
+        if w & NODE != 0 {
+            // Skip node header and its box word.
+            i += 2;
+        } else {
+            let shape = (w & MASK) as i64 + offset;
+            if shape < 0 || shape > MASK as i64 {
+                return Err(format!("relocated shape index {shape} out of range"));
+            }
+            code[i] = (w & POS) | (shape as u32);
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Emit `e` (negated if `neg`). `parent` is the kind of the enclosing node
 /// (`Some(false)` AND, `Some(true)` OR).
 fn lower_at(e: &Expr, neg: bool, parent: Option<bool>, out: &mut Vec<u32>) -> Result<(), String> {

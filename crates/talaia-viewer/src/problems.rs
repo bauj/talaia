@@ -515,7 +515,9 @@ pub fn draw_overlay(proj: &Proj<'_>, doc: &Document, painter: &egui::Painter) {
             };
             let colour = match prob.kind {
                 LocalProblemKind::Overlap { .. } => OVERLAP_COLOUR,
-                LocalProblemKind::Protrusion => PROTRUSION_COLOUR,
+                LocalProblemKind::Protrusion | LocalProblemKind::DaughterProtrusion { .. } => {
+                    PROTRUSION_COLOUR
+                }
             };
             draw_box(b, colour, 2.2);
         }

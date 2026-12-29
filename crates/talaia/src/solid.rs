@@ -20,7 +20,7 @@ use crate::vec3::{Vec3, cross, dot, norm, sub};
 
 /// A φ range about z, from `start` over `delta` (radians). A `delta` of a full turn or
 /// more is the whole turn.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Phi {
     pub start: f64,
     pub delta: f64,
@@ -38,7 +38,7 @@ impl Phi {
 }
 
 /// A z plane of a polycone or polyhedra.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ZPlane {
     pub z: f64,
     pub rmin: f64,
@@ -47,14 +47,14 @@ pub struct ZPlane {
 
 /// A z section of an xtru: the polygon scaled by `scale` about the origin, then moved by
 /// `offset`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct XSection {
     pub z: f64,
     pub offset: [f64; 2],
     pub scale: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BoolOp {
     Union,
     Subtraction,
@@ -64,7 +64,7 @@ pub enum BoolOp {
 /// A solid's parameters. Lengths are half lengths, in mm; angles in radians. Solids
 /// referred to by index ([`Solid::Transformed`], [`Solid::Boolean`]) are entries of the
 /// same list, earlier ones.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Solid {
     Box {
         dx: f64,
@@ -132,6 +132,37 @@ pub enum Solid {
     Arb8 {
         vertices: [[f64; 2]; 8],
         dz: f64,
+    },
+    /// A trapezoid with half lengths `dx1`, `dy1` at −dz and `dx2`, `dy2` at +dz.
+    Trd {
+        dx1: f64,
+        dx2: f64,
+        dy1: f64,
+        dy2: f64,
+        dz: f64,
+    },
+    /// A parallelepiped (G4Para, TGeoPara): half lengths `dx`, `dy`, `dz`, angles in rad.
+    Para {
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        alpha: f64,
+        theta: f64,
+        phi: f64,
+    },
+    /// A general trapezoid (G4Trap, TGeoTrap): half lengths in mm, angles in rad.
+    Trap {
+        dz: f64,
+        theta: f64,
+        phi: f64,
+        dy1: f64,
+        dx1: f64,
+        dx2: f64,
+        alpha1: f64,
+        dy2: f64,
+        dx3: f64,
+        dx4: f64,
+        alpha2: f64,
     },
     /// At least two planes, z never turning back; equal consecutive z is a step.
     Polycone {
@@ -211,12 +242,25 @@ pub enum Solid {
 impl Solid {
     /// A trd: half lengths `dx1`, `dy1` at −dz and `dx2`, `dy2` at +dz.
     pub fn trd(dx1: f64, dx2: f64, dy1: f64, dy2: f64, dz: f64) -> Solid {
-        Solid::trap(dz, 0.0, 0.0, dy1, dx1, dx1, 0.0, dy2, dx2, dx2, 0.0)
+        Solid::Trd {
+            dx1,
+            dx2,
+            dy1,
+            dy2,
+            dz,
+        }
     }
 
     /// A parallelepiped (G4Para, TGeoPara).
     pub fn para(dx: f64, dy: f64, dz: f64, alpha: f64, theta: f64, phi: f64) -> Solid {
-        Solid::trap(dz, theta, phi, dy, dx, dx, alpha, dy, dx, dx, alpha)
+        Solid::Para {
+            dx,
+            dy,
+            dz,
+            alpha,
+            theta,
+            phi,
+        }
     }
 
     /// A trap with G4Trap's parameters (half lengths): `dx1` at −dy1 and `dx2` at +dy1
@@ -235,6 +279,37 @@ impl Solid {
         dx4: f64,
         alpha2: f64,
     ) -> Solid {
+        Solid::Trap {
+            dz,
+            theta,
+            phi,
+            dy1,
+            dx1,
+            dx2,
+            alpha1,
+            dy2,
+            dx3,
+            dx4,
+            alpha2,
+        }
+    }
+
+    /// Compute the 8 `(x, y)` vertices at `−dz` (0..4) and `+dz` (4..8) for a general
+    /// trapezoid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trap_vertices(
+        dz: f64,
+        theta: f64,
+        phi: f64,
+        dy1: f64,
+        dx1: f64,
+        dx2: f64,
+        alpha1: f64,
+        dy2: f64,
+        dx3: f64,
+        dx4: f64,
+        alpha2: f64,
+    ) -> [[f64; 2]; 8] {
         let (tc, ts) = (theta.tan() * phi.cos(), theta.tan() * phi.sin());
         let face = |z: f64, dy: f64, dxa: f64, dxb: f64, alpha: f64| {
             let (cx, cy, ta) = (z * tc, z * ts, alpha.tan());
@@ -247,9 +322,86 @@ impl Solid {
         };
         let lo = face(-dz, dy1, dx1, dx2, alpha1);
         let hi = face(dz, dy2, dx3, dx4, alpha2);
-        Solid::Arb8 {
-            vertices: [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]],
-            dz,
+        [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
+    }
+
+    /// If this solid is an Arb8, Trd, Para, or Trap, return its 8 `(x, y)` vertices and `dz`.
+    pub fn arb8_vertices(&self) -> Option<([[f64; 2]; 8], f64)> {
+        match *self {
+            Solid::Arb8 { vertices, dz } => Some((vertices, dz)),
+            Solid::Trd {
+                dx1,
+                dx2,
+                dy1,
+                dy2,
+                dz,
+            } => Some((
+                Self::trap_vertices(dz, 0.0, 0.0, dy1, dx1, dx1, 0.0, dy2, dx2, dx2, 0.0),
+                dz,
+            )),
+            Solid::Para {
+                dx,
+                dy,
+                dz,
+                alpha,
+                theta,
+                phi,
+            } => Some((
+                Self::trap_vertices(dz, theta, phi, dy, dx, dx, alpha, dy, dx, dx, alpha),
+                dz,
+            )),
+            Solid::Trap {
+                dz,
+                theta,
+                phi,
+                dy1,
+                dx1,
+                dx2,
+                alpha1,
+                dy2,
+                dx3,
+                dx4,
+                alpha2,
+            } => Some((
+                Self::trap_vertices(
+                    dz, theta, phi, dy1, dx1, dx2, alpha1, dy2, dx3, dx4, alpha2,
+                ),
+                dz,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Short human-readable kind name of this solid.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Solid::Box { .. } => "Box",
+            Solid::Tube { .. } => "Tube",
+            Solid::Cone { .. } => "Cone",
+            Solid::CutTube { .. } => "CutTube",
+            Solid::Sphere { .. } => "Sphere",
+            Solid::Torus { .. } => "Torus",
+            Solid::Eltube { .. } => "Eltube",
+            Solid::Ellipsoid { .. } => "Ellipsoid",
+            Solid::Arb8 { .. } => "Arb8",
+            Solid::Trd { .. } => "Trd",
+            Solid::Para { .. } => "Para",
+            Solid::Trap { .. } => "Trap",
+            Solid::Polycone { .. } => "Polycone",
+            Solid::Polyhedra { .. } => "Polyhedra",
+            Solid::Xtru { .. } => "Xtru",
+            Solid::Hype { .. } => "Hype",
+            Solid::Paraboloid { .. } => "Paraboloid",
+            Solid::Elcone { .. } => "Elcone",
+            Solid::GenericPolycone { .. } => "GenericPolycone",
+            Solid::HalfSpace { .. } => "HalfSpace",
+            Solid::Unsupported { .. } => "Unsupported",
+            Solid::Transformed { .. } => "Transformed",
+            Solid::Boolean { op, .. } => match op {
+                BoolOp::Union => "Union",
+                BoolOp::Subtraction => "Subtraction",
+                BoolOp::Intersection => "Intersection",
+            },
         }
     }
 
@@ -460,7 +612,10 @@ pub fn lower(solid: &Solid, out: &mut impl ShapeSink) -> Result<Expr, String> {
             }
             Ok(Expr::And(e))
         }
-        Solid::Arb8 { vertices, dz } => arb8(&mut s, &vertices, dz),
+        Solid::Arb8 { .. } | Solid::Trd { .. } | Solid::Para { .. } | Solid::Trap { .. } => {
+            let (vertices, dz) = solid.arb8_vertices().expect("arb8-like");
+            arb8(&mut s, &vertices, dz)
+        }
         Solid::Polycone { phi, ref planes } => {
             check_planes(planes)?;
             let mut pieces = Vec::new();
@@ -1247,7 +1402,8 @@ pub fn bbox(solid: &Solid) -> Aabb {
             zlo.unwrap_or(-cz).max(-cz),
             zhi.unwrap_or(cz).min(cz),
         ),
-        Solid::Arb8 { vertices, dz } => {
+        Solid::Arb8 { .. } | Solid::Trd { .. } | Solid::Para { .. } | Solid::Trap { .. } => {
+            let (vertices, dz) = solid.arb8_vertices().expect("arb8-like");
             let mut a = Aabb::EMPTY;
             for v in vertices {
                 a.grow_point([v[0], v[1], 0.0]);

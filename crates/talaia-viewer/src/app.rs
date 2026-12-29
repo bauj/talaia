@@ -770,9 +770,13 @@ impl ViewerApp {
                 doc.redo();
             }
             if esc {
-                if self.placement_gizmo.dragging() || doc.is_dragging_placement() {
+                if self.placement_gizmo.dragging()
+                    || doc.is_dragging_placement()
+                    || doc.is_dragging_solid()
+                {
                     self.placement_gizmo.cancel(doc);
                     doc.cancel_placement_drag();
+                    doc.cancel_solid_drag();
                 } else if doc.ruler_anchor.is_some() {
                     doc.ruler_anchor = None;
                 } else if doc.tool != Tool::Select {
@@ -1087,6 +1091,7 @@ impl ViewerApp {
                     &doc.compiled_hiding,
                     doc.gizmo_frame,
                     doc.is_dragging_placement(),
+                    doc.is_dragging_solid(),
                     doc.local_check.as_ref(),
                     &doc.local_fixes,
                 ) {
@@ -1120,6 +1125,11 @@ impl ViewerApp {
                             doc.set_placement_transform(p, tf);
                         }
                         inspector::Asked::SetGizmoFrame(f) => doc.gizmo_frame = f,
+                        inspector::Asked::MakeUniqueSolid => doc.make_unique_solid_picked(),
+                        inspector::Asked::BeginSolidDrag(s) => doc.begin_solid_drag(s),
+                        inspector::Asked::StepSolidDrag(val) => doc.step_solid_drag(val),
+                        inspector::Asked::CommitSolidDrag => doc.commit_solid_drag(),
+                        inspector::Asked::SetSolid(s, val) => doc.set_solid(s, val),
                     }
                 }
             });

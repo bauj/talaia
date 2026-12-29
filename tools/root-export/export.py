@@ -162,7 +162,22 @@ class Exporter:
         if c == "TGeoTrd2":
             return {"kind": "trd2", "dx1": s.GetDx1(), "dx2": s.GetDx2(),
                     "dy1": s.GetDy1(), "dy2": s.GetDy2(), "dz": s.GetDz()}
-        if c in ("TGeoArb8", "TGeoTrap", "TGeoGtra"):
+        if c == "TGeoTrap":
+            return {
+                "kind": "trap",
+                "dz": s.GetDz(),
+                "theta": s.GetTheta(),
+                "phi": s.GetPhi(),
+                "h1": s.GetH1(),
+                "bl1": s.GetBl1(),
+                "tl1": s.GetTl1(),
+                "alpha1": s.GetAlpha1(),
+                "h2": s.GetH2(),
+                "bl2": s.GetBl2(),
+                "tl2": s.GetTl2(),
+                "alpha2": s.GetAlpha2(),
+            }
+        if c in ("TGeoArb8", "TGeoGtra"):
             v = s.GetVertices()
             return {"kind": "arb8", "dz": s.GetDz(),
                     "vertices": [[v[2 * i], v[2 * i + 1]] for i in range(8)]}

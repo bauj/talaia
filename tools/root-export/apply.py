@@ -128,6 +128,131 @@ def clone_volume_deep(ROOT, orig, new_name):
     return new_vol
 
 
+def build_shape(ROOT, name, spec):
+    """Construct a fresh TGeoShape from a RootSolid dict (cm, degrees)."""
+    k = spec["kind"]
+    if k == "box":
+        sh = ROOT.TGeoBBox(name, spec["dx"], spec["dy"], spec["dz"])
+    elif k == "tube":
+        phi1, phi2 = spec["phi1"], spec["phi2"]
+        if abs((phi2 - phi1) - 360.0) < 1e-6 and abs(phi1) < 1e-6:
+            sh = ROOT.TGeoTube(name, spec["rmin"], spec["rmax"], spec["dz"])
+        else:
+            sh = ROOT.TGeoTubeSeg(name, spec["rmin"], spec["rmax"], spec["dz"], phi1, phi2)
+    elif k == "ctub":
+        lo, hi = spec["nlow"], spec["nhigh"]
+        sh = ROOT.TGeoCtub(
+            name,
+            spec["rmin"],
+            spec["rmax"],
+            spec["dz"],
+            spec["phi1"],
+            spec["phi2"],
+            lo[0],
+            lo[1],
+            lo[2],
+            hi[0],
+            hi[1],
+            hi[2],
+        )
+    elif k == "cone":
+        phi1, phi2 = spec["phi1"], spec["phi2"]
+        if abs((phi2 - phi1) - 360.0) < 1e-6 and abs(phi1) < 1e-6:
+            sh = ROOT.TGeoCone(
+                name, spec["dz"], spec["rmin1"], spec["rmax1"], spec["rmin2"], spec["rmax2"]
+            )
+        else:
+            sh = ROOT.TGeoConeSeg(
+                name,
+                spec["dz"],
+                spec["rmin1"],
+                spec["rmax1"],
+                spec["rmin2"],
+                spec["rmax2"],
+                phi1,
+                phi2,
+            )
+    elif k == "sphere":
+        sh = ROOT.TGeoSphere(
+            name,
+            spec["rmin"],
+            spec["rmax"],
+            spec["theta1"],
+            spec["theta2"],
+            spec["phi1"],
+            spec["phi2"],
+        )
+    elif k == "torus":
+        sh = ROOT.TGeoTorus(
+            name, spec["r"], spec["rmin"], spec["rmax"], spec["phi1"], spec["dphi"]
+        )
+    elif k == "eltu":
+        sh = ROOT.TGeoEltu(name, spec["a"], spec["b"], spec["dz"])
+    elif k == "trd2":
+        sh = ROOT.TGeoTrd2(
+            name, spec["dx1"], spec["dx2"], spec["dy1"], spec["dy2"], spec["dz"]
+        )
+    elif k == "para":
+        sh = ROOT.TGeoPara(
+            name, spec["x"], spec["y"], spec["z"], spec["alpha"], spec["theta"], spec["phi"]
+        )
+    elif k == "trap":
+        sh = ROOT.TGeoTrap(
+            name,
+            spec["dz"],
+            spec["theta"],
+            spec["phi"],
+            spec["h1"],
+            spec["bl1"],
+            spec["tl1"],
+            spec["alpha1"],
+            spec["h2"],
+            spec["bl2"],
+            spec["tl2"],
+            spec["alpha2"],
+        )
+    elif k == "arb8":
+        flat = array.array("d", [c for v in spec["vertices"] for c in v])
+        sh = ROOT.TGeoArb8(name, spec["dz"], flat)
+    elif k == "pcon":
+        sh = ROOT.TGeoPcon(name, spec["phi1"], spec["dphi"], len(spec["z"]))
+        for i, (z, rmin, rmax) in enumerate(zip(spec["z"], spec["rmin"], spec["rmax"])):
+            sh.DefineSection(i, z, rmin, rmax)
+    elif k == "pgon":
+        sh = ROOT.TGeoPgon(
+            name, spec["phi1"], spec["dphi"], spec["nedges"], len(spec["z"])
+        )
+        for i, (z, rmin, rmax) in enumerate(zip(spec["z"], spec["rmin"], spec["rmax"])):
+            sh.DefineSection(i, z, rmin, rmax)
+    elif k == "xtru":
+        sh = ROOT.TGeoXtru(len(spec["z"]))
+        sh.SetName(name)
+        xs = array.array("d", spec["x"])
+        ys = array.array("d", spec["y"])
+        sh.DefinePolygon(len(spec["x"]), xs, ys)
+        for i, (z, x0, y0, sc) in enumerate(
+            zip(spec["z"], spec["x0"], spec["y0"], spec["scale"])
+        ):
+            sh.DefineSection(i, z, x0, y0, sc)
+    elif k == "hype":
+        sh = ROOT.TGeoHype(
+            name, spec["rmin"], spec["rmax"], spec["stin"], spec["stout"], spec["dz"]
+        )
+    elif k == "paraboloid":
+        sh = ROOT.TGeoParaboloid(name, spec["rlo"], spec["rhi"], spec["dz"])
+    else:
+        raise SystemExit(f"unsupported ROOT solid kind {k!r}")
+    ROOT.SetOwnership(sh, False)
+    return sh
+
+
+def clone_shape(ROOT, orig_shape, new_name):
+    """Clone a TGeoShape under `new_name`."""
+    sh = orig_shape.Clone(new_name)
+    ROOT.SetOwnership(sh, False)
+    return sh
+
+
 def apply_edits(ROOT, geo, edits_data, force=False):
     if edits_data.get("format") != "talaia-edits":
         raise SystemExit(f"unexpected edit file format: {edits_data.get('format')!r}")
@@ -164,6 +289,13 @@ def apply_edits(ROOT, geo, edits_data, force=False):
                         f"not found in {mother_name!r}"
                     )
                 nd.SetVolume(cloned_vols[k])
+            cs = edit.get("cloned_solid")
+            if cs:
+                target_vol = cloned_vols[-1] if cloned_vols else geo.GetVolume(cs["owner"])
+                if not target_vol:
+                    raise SystemExit(f"edit #{idx}: cloned_solid owner not found")
+                new_sh = clone_shape(ROOT, target_vol.GetShape(), cs["to"])
+                target_vol.SetShape(new_sh)
         elif kind == "move_placement":
             mother = geo.GetVolume(edit["mother"])
             if not mother:
@@ -187,6 +319,20 @@ def apply_edits(ROOT, geo, edits_data, force=False):
             new_h = make_hmatrix(ROOT, edit["new_matrix"], f"talaia_edit_{idx}")
             new_h.RegisterYourself()
             nd.SetMatrix(new_h)
+        elif kind == "set_solid":
+            solid_name = edit["solid"]
+            new_sh = build_shape(ROOT, solid_name, edit["new_solid"])
+            vols = geo.GetListOfVolumes()
+            matched = 0
+            for i in range(vols.GetEntriesFast()):
+                v = vols.At(i)
+                if v and not v.IsAssembly() and v.GetShape() and v.GetShape().GetName() == solid_name:
+                    v.SetShape(new_sh)
+                    matched += 1
+            if matched == 0:
+                raise SystemExit(
+                    f"edit #{idx}: no volume with shape {solid_name!r} found in ROOT geometry"
+                )
         else:
             raise SystemExit(f"edit #{idx}: unknown edit kind {kind!r}")
 

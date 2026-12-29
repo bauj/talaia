@@ -137,7 +137,8 @@ fn contains(s: &Solid, p: Vec3) -> bool {
                 && zlo.is_none_or(|c| z >= c)
                 && zhi.is_none_or(|c| z <= c)
         }
-        Solid::Arb8 { vertices, dz } => {
+        Solid::Arb8 { .. } | Solid::Trd { .. } | Solid::Para { .. } | Solid::Trap { .. } => {
+            let (vertices, dz) = s.arb8_vertices().expect("arb8-like");
             let t = (z + dz) / (2.0 * dz);
             let poly: Vec<[f64; 2]> = (0..4)
                 .map(|i| {

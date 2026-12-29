@@ -57,6 +57,15 @@ pub enum Landed {
     Failed(String),
 }
 
+/// An in-place GPU geometry patch (placement move or solid parameter edit).
+pub enum GpuPatch {
+    Placement(talaia::draft::DraftPatch),
+    Solid {
+        patch: talaia::draft::SolidPatch,
+        commit: bool,
+    },
+}
+
 pub trait TraceBackend {
     /// `gpu` or `cpu`, and the device's name.
     fn name(&self) -> String;
@@ -70,7 +79,7 @@ pub trait TraceBackend {
     /// A batch is in flight or waiting.
     fn busy(&self) -> bool;
     /// Apply an in-place GPU draft patch before the next trace batch (GPU backend).
-    fn apply_patch(&mut self, _patch: talaia::draft::DraftPatch) {}
+    fn apply_patch(&mut self, _patch: GpuPatch) {}
     /// Swap the CPU geometry used for subsequent traces (CPU backend).
     fn set_geometry(&mut self, _g: Arc<Geometry>) {}
 }
@@ -79,7 +88,7 @@ pub trait TraceBackend {
 #[derive(Default)]
 struct Slot {
     waiting: Option<Batch>,
-    pending_patch: Option<talaia::draft::DraftPatch>,
+    pending_patch: Option<GpuPatch>,
     in_flight: bool,
     closed: bool,
 }
@@ -381,15 +390,22 @@ impl GpuBackend {
                             }
                             if let Some(p) = slot.pending_patch.take() {
                                 drop(slot);
-                                gg.patch(&gpu, &p);
+                                if let Err(e) = apply_gpu_patch(&gpu, &gg, p) {
+                                    let _ = send_landed(&tx, &repaint, Landed::Failed(e));
+                                    return;
+                                }
                                 slot = s.slot.lock().expect("slot");
                                 continue;
                             }
                             slot = s.wake.wait(slot).expect("slot");
                         }
                     };
-                    if let Some(p) = patch {
-                        gg.patch(&gpu, &p);
+                    if let Some(p) = patch
+                        && let Err(e) = apply_gpu_patch(&gpu, &gg, p)
+                    {
+                        s.slot.lock().expect("slot").in_flight = false;
+                        let _ = send_landed(&tx, &repaint, Landed::Failed(e));
+                        return;
                     }
                     let failed = run_gpu_batch(&gpu, &gg, &s, &tx, &repaint, batch);
                     s.slot.lock().expect("slot").in_flight = false;
@@ -400,6 +416,22 @@ impl GpuBackend {
             })
             .expect("a thread");
         GpuBackend { shared, rx, name }
+    }
+}
+
+fn apply_gpu_patch(
+    gpu: &talaia_gpu::Gpu,
+    gg: &talaia_gpu::GpuGeometry,
+    patch: GpuPatch,
+) -> Result<(), String> {
+    match patch {
+        GpuPatch::Placement(p) => {
+            gg.patch(gpu, &p);
+            Ok(())
+        }
+        GpuPatch::Solid { patch, commit } => gg
+            .patch_solid(gpu, &patch, commit)
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -595,7 +627,7 @@ impl TraceBackend for GpuBackend {
         let slot = self.shared.slot.lock().expect("slot");
         slot.in_flight || slot.waiting.is_some()
     }
-    fn apply_patch(&mut self, patch: talaia::draft::DraftPatch) {
+    fn apply_patch(&mut self, patch: GpuPatch) {
         self.shared.slot.lock().expect("slot").pending_patch = Some(patch);
         self.shared.wake.notify_one();
     }

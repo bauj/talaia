@@ -1130,3 +1130,143 @@ fn local_check_suggestions_and_mother_recheck() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn solid_parameter_edit_make_unique_undo_and_save_round_trip() {
+    let _g = serial();
+    let dir = std::env::temp_dir().join(format!("talaia-app-solid-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gdml_path = dir.join("shared.gdml");
+    std::fs::write(
+        &gdml_path,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <materials>
+    <material name="Air" Z="7"><D value="0.0012"/><atom value="14.0"/></material>
+    <material name="Lead" Z="82"><D value="11.35"/><atom value="207.2"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="400" y="400" z="400" lunit="mm"/>
+    <box name="BlockBox" x="40" y="40" z="40" lunit="mm"/>
+  </solids>
+  <structure>
+    <volume name="Block">
+      <materialref ref="Lead"/>
+      <solidref ref="BlockBox"/>
+    </volume>
+    <volume name="World">
+      <materialref ref="Air"/>
+      <solidref ref="WorldBox"/>
+      <physvol name="B0"><volumeref ref="Block"/><position x="-60" y="0" z="0" unit="mm"/></physvol>
+      <physvol name="B1"><volumeref ref="Block"/><position x="60" y="0" z="0" unit="mm"/></physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>
+"#,
+    )
+    .unwrap();
+
+    let input = gdml_path.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 720.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(cc, Some(input), BackendChoice::Cpu, DevOptions::default())
+        });
+    step_until(&mut h, "shared GDML to open", |a| {
+        a.document().is_some() || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    // 1. Pick B1 (second copy of Block) and Make unique (solid).
+    {
+        let doc = h.state_mut().document_mut().unwrap();
+        let p_b1 = doc.g.volumes[doc.g.world as usize].placements.start + 1;
+        let path = vec![p_b1];
+        let world_box = talaia_viewer::pick::instance_box(&doc.g, &path);
+        doc.picked = Some(talaia_viewer::pick::Picked {
+            point: [60.0, 0.0, 0.0],
+            label: talaia::Label {
+                status: talaia::Status::Inside,
+                path,
+                involved: Vec::new(),
+            },
+            world_box,
+            normal: None,
+        });
+        doc.make_unique_solid_picked();
+    }
+    h.run_steps(2);
+
+    // 2. Edit the cloned solid's dx from 20 -> 35 mm.
+    let edited_solid_id = {
+        let doc = h.state().document().unwrap();
+        let v = doc.picked.as_ref().unwrap().volume(&doc.g).unwrap();
+        let talaia::geometry::VolumeKind::Solid { solid, .. } = doc.g.volumes[v as usize].kind
+        else {
+            panic!("expected solid");
+        };
+        assert_eq!(doc.g.solids[solid as usize].name, "BlockBox_u1");
+        solid
+    };
+    let target_solid = talaia::solid::Solid::Box {
+        dx: 35.0,
+        dy: 20.0,
+        dz: 20.0,
+    };
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .set_solid(edited_solid_id, target_solid.clone());
+    h.run_steps(2);
+    assert_eq!(
+        h.state().document().unwrap().g.solids[edited_solid_id as usize].solid,
+        target_solid
+    );
+    assert!(h.state().document().unwrap().is_dirty());
+
+    // 3. Undo restores original dx = 20; Redo restores dx = 35.
+    h.state_mut().document_mut().unwrap().undo();
+    h.run_steps(1);
+    assert_eq!(
+        h.state().document().unwrap().g.solids[edited_solid_id as usize].solid,
+        talaia::solid::Solid::Box {
+            dx: 20.0,
+            dy: 20.0,
+            dz: 20.0,
+        }
+    );
+    h.state_mut().document_mut().unwrap().redo();
+    h.run_steps(1);
+    assert_eq!(
+        h.state().document().unwrap().g.solids[edited_solid_id as usize].solid,
+        target_solid
+    );
+
+    // 4. Save GDML and verify on disk: original BlockBox untouched (dx=20), BlockBox_u1 has dx=35.
+    let saved = h
+        .state_mut()
+        .document_mut()
+        .unwrap()
+        .save_geometry(None)
+        .unwrap();
+    assert_eq!(saved, gdml_path);
+    assert!(!h.state().document().unwrap().is_dirty());
+
+    let (loaded, _) =
+        talaia_scene::open::open(&gdml_path, &talaia_scene::Store::none()).unwrap();
+    let g2 = loaded.geometry;
+    let find = |n: &str| g2.solids.iter().find(|s| s.name == n).unwrap().solid.clone();
+    assert_eq!(
+        find("BlockBox"),
+        talaia::solid::Solid::Box {
+            dx: 20.0,
+            dy: 20.0,
+            dz: 20.0,
+        }
+    );
+    assert_eq!(find("BlockBox_u1"), target_solid);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

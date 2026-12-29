@@ -36,6 +36,26 @@ const ENTRY_WORDS: usize = 24;
 const BVH_NODE_WORDS: usize = 8;
 const BVH_ITEM_WORDS: usize = 8;
 
+/// Reserved pool slack for live solid-parameter patching (`design.md` §8.3):
+/// ~336 KB total so structural solid edits (rmin 0↔>0, deltaphi crossing 180°/360°)
+/// patch in place with zero re-upload and zero shader recompile.
+const SLACK_SHAPE_META: u32 = 4096;
+const SLACK_SHAPE_DATA: u32 = 65536;
+const SLACK_CODE: u32 = 16384;
+
+/// High-water marks into the reserved pool slack regions (relative to each section's
+/// offset). Repeated steps of an active drag overwrite at `*_committed`; committing
+/// advances `*_committed`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlackState {
+    pub meta_committed: u32,
+    pub meta_cap: u32,
+    pub data_committed: u32,
+    pub data_cap: u32,
+    pub code_committed: u32,
+    pub code_cap: u32,
+}
+
 /// The f32 next to `x` on the side of `-∞` (`down`) or `+∞`, finite.
 pub(crate) fn round_out(x: f64, down: bool) -> f32 {
     const BIG: f32 = 1e30;
@@ -146,6 +166,7 @@ pub(crate) struct Packed {
     pub words: Vec<u32>,
     /// Where each part starts, as `Params` lists them (the last is the world's index).
     pub offsets: [u32; 11],
+    pub slack: SlackState,
 }
 
 /// Placements a path takes at most below each level's volume (its entries' chains,
@@ -213,6 +234,9 @@ pub(crate) fn pack(e: &Export) -> Result<Packed> {
         }
         m.push(k << 30 | s);
     }
+    let meta_committed = e.shape_kind.len() as u32;
+    let meta_cap = meta_committed + SLACK_SHAPE_META;
+    m.resize(m.len() + SLACK_SHAPE_META as usize, 0);
 
     offsets[1] = m.len() as u32;
     for s in &e.solids {
@@ -292,9 +316,22 @@ pub(crate) fn pack(e: &Export) -> Result<Packed> {
     );
 
     offsets[7] = u32::try_from(m.len()).map_err(big)?;
-    m.extend(recentred_shapes(e).iter().map(|&x| (x as f32).to_bits()));
+    let rshapes = recentred_shapes(e);
+    let data_committed = u32::try_from(rshapes.len()).map_err(big)?;
+    let data_cap = data_committed
+        .checked_add(SLACK_SHAPE_DATA)
+        .filter(|&c| c < (1 << 30))
+        .ok_or_else(|| Error::Gpu("too much surface data for 30-bit offsets".into()))?;
+    m.extend(rshapes.iter().map(|&x| (x as f32).to_bits()));
+    m.resize(m.len() + SLACK_SHAPE_DATA as usize, 0);
+
     offsets[8] = u32::try_from(m.len()).map_err(big)?;
+    let code_committed = u32::try_from(e.code.len()).map_err(big)?;
+    let code_cap = code_committed
+        .checked_add(SLACK_CODE)
+        .ok_or_else(|| Error::Gpu("geometry too large for 32-bit indices".into()))?;
     m.extend_from_slice(&e.code);
+    m.resize(m.len() + SLACK_CODE as usize, 0);
     // Octree nodes as (first, len) pairs, leaves pointing past the nodes into the items.
     offsets[9] = u32::try_from(m.len()).map_err(big)?;
     let n_nodes = e.grid_nodes.len() as u32;
@@ -305,7 +342,18 @@ pub(crate) fn pack(e: &Export) -> Result<Packed> {
     m.extend_from_slice(&e.grid_items);
     u32::try_from(m.len()).map_err(big)?;
     offsets[10] = e.world;
-    Ok(Packed { words: m, offsets })
+    Ok(Packed {
+        words: m,
+        offsets,
+        slack: SlackState {
+            meta_committed,
+            meta_cap,
+            data_committed,
+            data_cap,
+            code_committed,
+            code_cap,
+        },
+    })
 }
 
 /// What sizes the shader's private arrays: levels of a path (the world's included),
@@ -322,7 +370,7 @@ impl Sizes {
     pub fn of(e: &Export) -> Sizes {
         Sizes {
             levels: e.path_levels.clamp(1, MAX_LEVELS),
-            code_stack: e.max_code_depth + 1,
+            code_stack: e.max_code_depth.max(4) + 1,
             bvh_stack: e.max_bvh_depth + 2,
         }
     }
@@ -534,6 +582,7 @@ impl GpuGeometry {
             level_bvh_nodes_start,
             level_bvh_items_start,
             level_grid_root,
+            slack: std::sync::Mutex::new(packed.slack),
             world_box: std::sync::Mutex::new(e.world_box),
             pool,
             spare,
@@ -569,33 +618,152 @@ impl GpuGeometry {
     /// Write a [`talaia::draft::DraftPatch`] into the uploaded pool buffers in place:
     /// no full re-upload and no shader recompile (`llevant` decision 0011).
     pub fn patch(&self, gpu: &Gpu, patch: &talaia::draft::DraftPatch) {
-        let write_words = |at: usize, words: &[u32]| {
-            let mut done = 0;
-            while done < words.len() {
-                let idx = at + done;
-                let chunk = idx >> self.pool_shift;
-                let off = idx & ((1usize << self.pool_shift) - 1);
-                let n = ((1usize << self.pool_shift) - off).min(words.len() - done);
-                gpu.queue.write_buffer(
-                    &self.pool[chunk],
-                    4 * off as u64,
-                    bytemuck::cast_slice(&words[done..done + n]),
-                );
-                done += n;
+        self.patch_levels(gpu, &patch.levels, patch.restore_grid);
+        if let Some(wb) = patch.world_box {
+            *self.world_box.lock().expect("world_box") = wb;
+        }
+    }
+
+    /// Write a [`talaia::draft::SolidPatch`] into the uploaded pool's reserved slack
+    /// regions and patch affected solid records, level entries, and BVH nodes in place.
+    ///
+    /// When `commit` is false (interactive drag), writes at the current committed slack
+    /// base so repeated drag steps never consume additional slack. When `commit` is true,
+    /// advances the committed high-water marks past the written slice.
+    /// Returns [`Error::SlackFull`] if the reserved slack cannot fit the patch.
+    pub fn patch_solid(
+        &self,
+        gpu: &Gpu,
+        patch: &talaia::draft::SolidPatch,
+        commit: bool,
+    ) -> Result<()> {
+        // 1. Encode new shapes and recentre quadrics/cones against the affected solids' boxes.
+        let mut shape_kind = Vec::with_capacity(patch.shapes.len());
+        let mut shape_start = Vec::with_capacity(patch.shapes.len());
+        let mut shape_data: Vec<f64> = Vec::new();
+        for s in &patch.shapes {
+            shape_start.push(shape_data.len() as u32);
+            let (kind, data) = talaia::export::shape_data(s);
+            shape_data.extend_from_slice(&data);
+            shape_kind.push(kind);
+        }
+        // Compute usage boxes per relative shape index from `patch.solids` and `patch.code`.
+        let mut usage = vec![Aabb::EMPTY; patch.shapes.len()];
+        for sr in &patch.solids {
+            if !sr.bbox.is_finite() || (0..3).any(|i| sr.bbox.hi[i] - sr.bbox.lo[i] > 1e6) {
+                continue;
             }
+            let slice = &patch.code[sr.code_rel.start as usize..sr.code_rel.end as usize];
+            for &w in slice {
+                if w & talaia::export::CODE_NODE == 0 {
+                    let k = (w & talaia::export::CODE_MASK) as usize;
+                    if k < usage.len() {
+                        usage[k] = usage[k].union(&sr.bbox);
+                    }
+                }
+            }
+        }
+        for (s, &kind) in shape_kind.iter().enumerate() {
+            if (kind != SHAPE_QUADRIC && kind != SHAPE_CONE) || usage[s].is_empty() {
+                continue;
+            }
+            recentre(&mut shape_data[shape_start[s] as usize..][..13], &usage[s]);
+        }
+
+        // 2. Reserve slack slot under lock.
+        let (meta_base, data_base, code_base) = {
+            let mut sl = self.slack.lock().expect("slack");
+            let n_meta = shape_kind.len() as u32;
+            let n_data = shape_data.len() as u32;
+            let n_code = patch.code.len() as u32;
+            if sl.meta_committed + n_meta > sl.meta_cap
+                || sl.data_committed + n_data > sl.data_cap
+                || sl.code_committed + n_code > sl.code_cap
+            {
+                return Err(Error::SlackFull);
+            }
+            let bases = (sl.meta_committed, sl.data_committed, sl.code_committed);
+            if commit {
+                sl.meta_committed += n_meta;
+                sl.data_committed += n_data;
+                sl.code_committed += n_code;
+            }
+            bases
         };
 
+        // 3. Write shape_meta, shape_data, and relocated code into the pool slack.
+        if !shape_kind.is_empty() {
+            let meta_words: Vec<u32> = shape_kind
+                .iter()
+                .zip(&shape_start)
+                .map(|(&k, &s)| (k << 30) | (data_base + s))
+                .collect();
+            self.write_pool_words(gpu, self.offsets[0] as usize + meta_base as usize, &meta_words);
+        }
+        if !shape_data.is_empty() {
+            let data_words: Vec<u32> = shape_data.iter().map(|&x| (x as f32).to_bits()).collect();
+            self.write_pool_words(gpu, self.offsets[7] as usize + data_base as usize, &data_words);
+        }
+        if !patch.code.is_empty() {
+            let mut code_words = patch.code.clone();
+            talaia::expr::offset_shapes(&mut code_words, meta_base as i64)
+                .map_err(Error::Gpu)?;
+            self.write_pool_words(gpu, self.offsets[8] as usize + code_base as usize, &code_words);
+        }
+
+        // 4. Patch updated solid records (9 words each: bbox[6], code_start, code_len, unsup).
+        let mut sbuf = Vec::with_capacity(SOLID_WORDS);
+        for sr in &patch.solids {
+            sbuf.clear();
+            push_box(&mut sbuf, &sr.bbox);
+            sbuf.push(code_base + sr.code_rel.start);
+            sbuf.push(sr.code_rel.end - sr.code_rel.start);
+            sbuf.push(sr.unsupported as u32);
+            let at = self.offsets[1] as usize + sr.solid as usize * SOLID_WORDS;
+            self.write_pool_words(gpu, at, &sbuf);
+        }
+
+        // 5. Patch affected level entries, BVH items/nodes, and octree flags.
+        self.patch_levels(gpu, &patch.levels, patch.restore_grid);
+        if let Some(wb) = patch.world_box {
+            *self.world_box.lock().expect("world_box") = wb;
+        }
+        Ok(())
+    }
+
+    fn write_pool_words(&self, gpu: &Gpu, at: usize, words: &[u32]) {
+        let mut done = 0;
+        while done < words.len() {
+            let idx = at + done;
+            let chunk = idx >> self.pool_shift;
+            let off = idx & ((1usize << self.pool_shift) - 1);
+            let n = ((1usize << self.pool_shift) - off).min(words.len() - done);
+            gpu.queue.write_buffer(
+                &self.pool[chunk],
+                4 * off as u64,
+                bytemuck::cast_slice(&words[done..done + n]),
+            );
+            done += n;
+        }
+    }
+
+    fn patch_levels(
+        &self,
+        gpu: &Gpu,
+        levels: &[talaia::draft::LevelPatch],
+        restore_grid: bool,
+    ) {
         let mut buf = Vec::with_capacity(24);
-        for lp in &patch.levels {
+        for lp in levels {
             let li = lp.level as usize;
             // 1. Level `grid_root` (word +9 of the level record).
-            let grid_root = if patch.restore_grid {
+            let grid_root = if restore_grid {
                 self.level_grid_root[li]
             } else {
                 NONE
             };
             let lvl_grid_at = self.offsets[3] as usize + li * LEVEL_WORDS + 9;
-            write_words(lvl_grid_at, &[grid_root]);
+            self.write_pool_words(gpu, lvl_grid_at, &[grid_root]);
 
             // 2. Affected entries: bbox (+0..6) and transform (+10..22).
             let e_base = self.level_entries_start[li] as usize;
@@ -603,13 +771,13 @@ impl GpuGeometry {
                 let base = self.offsets[4] as usize + (e_base + local_idx as usize) * ENTRY_WORDS;
                 buf.clear();
                 push_box(&mut buf, &bbox);
-                write_words(base, &buf);
+                self.write_pool_words(gpu, base, &buf);
                 buf.clear();
                 for row in tf.lin() {
                     push_f32(&mut buf, row);
                 }
                 push_f32(&mut buf, &tf.disp());
-                write_words(base + 10, &buf);
+                self.write_pool_words(gpu, base + 10, &buf);
             }
 
             // 3. Affected BVH items: bbox (+1..7 of each 8-word item).
@@ -621,7 +789,7 @@ impl GpuGeometry {
                         + 1;
                     buf.clear();
                     push_box(&mut buf, &bbox);
-                    write_words(base, &buf);
+                    self.write_pool_words(gpu, base, &buf);
                 }
             }
 
@@ -633,13 +801,9 @@ impl GpuGeometry {
                         + (nodes_start as usize + node_idx as usize) * BVH_NODE_WORDS;
                     buf.clear();
                     push_box(&mut buf, &bbox);
-                    write_words(base, &buf);
+                    self.write_pool_words(gpu, base, &buf);
                 }
             }
-        }
-
-        if let Some(wb) = patch.world_box {
-            *self.world_box.lock().expect("world_box") = wb;
         }
     }
 
