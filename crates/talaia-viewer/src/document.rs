@@ -2125,7 +2125,29 @@ impl Document {
 
     /// The camera of the 3D view for an image of `w × h` pixels, with active cutaways.
     pub fn camera_for(&self, w: usize, h: usize) -> Camera {
-        self.orbit.camera(w, h, self.cutaway())
+        let mut cam = self.orbit.camera(w, h, self.cutaway());
+        // Never clip rays before the far side of the geometry even after framing a tiny
+        // volume or overlap (both CPU and GPU clip rays to `world_box` anyway).
+        let b = self.g.bounds();
+        let box_ref = if b.is_finite() && !b.is_empty() {
+            b
+        } else {
+            self.region
+        };
+        if box_ref.is_finite() && !box_ref.is_empty() {
+            let mut far = 0.0f64;
+            for k in 0..8 {
+                let c = [
+                    if k & 1 == 0 { box_ref.lo[0] } else { box_ref.hi[0] },
+                    if k & 2 == 0 { box_ref.lo[1] } else { box_ref.hi[1] },
+                    if k & 4 == 0 { box_ref.lo[2] } else { box_ref.hi[2] },
+                ];
+                let d = sub(c, cam.eye);
+                far = far.max(dot(d, d).sqrt());
+            }
+            cam.reach = cam.reach.max(far * 1.05 + 1.0);
+        }
+        cam
     }
 
     /// Ask what is at pixel `(i, j)` of the 3D view's camera.
