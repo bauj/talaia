@@ -4,7 +4,7 @@
 
 use talaia::geometry::{Face, VolumeKind};
 use talaia::trace::{Line, NO_SURFACE};
-use talaia::vec3::{add, norm, scale};
+use talaia::vec3::{add, dot, norm, scale};
 use talaia::{Aabb, Affine, Camera, Depth, Geometry, Label, Status, Vec3};
 use talaia_scene::CompiledHiding;
 
@@ -215,8 +215,11 @@ pub fn pick_slice_face(
             ) else {
                 continue;
             };
-            // `crossing_normal` faces `-line.dir`; outward normal of `chosen` points into the other side.
-            if leaving {
+            // Orient raw shape gradient outward from `chosen` into the other side:
+            // leaving (`chosen` -> other along `+dir`) needs `dot(n, dir) > 0`;
+            // entering (other -> `chosen` along `+dir`) needs `dot(n, dir) < 0`.
+            let want_sign = if leaving { 1.0 } else { -1.0 };
+            if dot(n, line.dir) * want_sign < 0.0 {
                 n = scale(n, -1.0);
             }
             best = Some((dist, chosen.clone(), hit_pt, face, n));
@@ -352,5 +355,49 @@ mod tests {
         let chg = hg.compile(&g).unwrap();
         let pkg = pick_pixel(&g, &cam, &chg, 16, 16).expect("hit");
         assert_eq!(pkg.volume(&g), Some(v_second));
+    }
+
+    #[test]
+    fn pick_slice_face_orients_normal_outward_on_both_sides() {
+        use talaia::geometry::{Builder, Placement, Volume};
+        use talaia::solid::Solid;
+
+        let mut b = Builder::new();
+        let air = b.add_material("G4_AIR");
+        let iron = b.add_material("Iron");
+        let sw = b.add_solid("World", &Solid::Box { dx: 100.0, dy: 100.0, dz: 100.0 });
+        let sb = b.add_solid("Blk", &Solid::Box { dx: 20.0, dy: 20.0, dz: 20.0 });
+        let vb = b.add_volume(Volume {
+            name: "BlkV".into(),
+            kind: VolumeKind::Solid { solid: sb, material: iron },
+            placements: 0..0,
+        });
+        let r = b.add_placements([Placement {
+            name: "Blk_0".into(),
+            copy_number: 0,
+            volume: vb,
+            transform: Affine::IDENTITY,
+            many: false,
+        }]);
+        let vw = b.add_volume(Volume {
+            name: "World".into(),
+            kind: VolumeKind::Solid { solid: sw, material: air },
+            placements: r,
+        });
+        let g = b.build(vw).unwrap();
+
+        // Probe near -X face (x = -20): outward normal must be [-1, 0, 0].
+        let (_, f_neg, n_neg) =
+            pick_slice_face(&g, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-19.0, 0.0, 0.0], 5.0, Depth::All)
+                .expect("-X face");
+        assert_eq!(f_neg.face, 0);
+        assert!(n_neg[0] < -0.99, "expected -X outward normal, got {n_neg:?}");
+
+        // Probe near +X face (x = +20): outward normal must be [+1, 0, 0].
+        let (_, f_pos, n_pos) =
+            pick_slice_face(&g, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [19.0, 0.0, 0.0], 5.0, Depth::All)
+                .expect("+X face");
+        assert_eq!(f_pos.face, 1);
+        assert!(n_pos[0] > 0.99, "expected +X outward normal, got {n_pos:?}");
     }
 }
