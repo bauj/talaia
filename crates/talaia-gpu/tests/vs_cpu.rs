@@ -857,4 +857,23 @@ fn hidden_overlapping_sibling_does_not_mask_isolated_volume() {
         hits_second_b > 500,
         "expected Second visible under hide First + isolate Second on GPU, got {hits_second_b}"
     );
+
+    // Hide First + Ghost Second -> Second's ghost shell must still render!
+    let mut vis_hg = Visibility::all(&g);
+    vis_hg.drawn[v_world as usize] = false;
+    vis_hg.drawn[v_first as usize] = false;
+    vis_hg.ghosts = vec![false; g.volumes.len()];
+    vis_hg.ghosts[v_second as usize] = true;
+    gg.set_visibility(gpu, &e, &GpuVisibility::new(&g, &e, &vis_hg).expect("vis hg"))
+        .expect("set vis hg");
+    let frame_hg = gg.render(gpu, &cam).expect("render hg");
+    let ghost_second = frame_hg
+        .ghosts
+        .iter()
+        .filter(|gh| gh.count > 0 && gh.volume == v_second)
+        .count();
+    assert!(
+        ghost_second > 500,
+        "expected Second ghost shell visible when First is hidden, got {ghost_second} pixels"
+    );
 }

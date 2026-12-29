@@ -40,11 +40,12 @@ fn has_grid(lb: u32) -> bool {
 // unsupported one may hold the point, or NONE.
 const PROBLEM: u32 = 0x80000000u;
 
-// Candidates seen so far by `find_entry`: the lowest worth-entering ONLY entry
-// holding the point, the lowest hidden ONLY entry (so a hidden daughter still
-// carves a hole in a visible mother, without masking a visible overlapping
-// sibling), the MANY one that wins (`many_wins`), an unsupported one.
+// Candidates seen so far by `find_entry`: three ONLY tiers so overlapping
+// siblings respect visibility cleanly (`solid > ghost > hidden`, while a hidden
+// daughter still carves a hole in a visible mother when no sibling overlaps),
+// plus the MANY one that wins (`many_wins`) and an unsupported one.
 var<private> f_only: u32;
+var<private> f_only_ghost: u32;
 var<private> f_only_hidden: u32;
 var<private> f_many: u32;
 var<private> f_unsup: u32;
@@ -54,9 +55,15 @@ fn consider(e: u32, r: Ray) {
         return;
     }
     let many = entry_many(e);
-    let solid_worth = worth_entering(e) && !entry_ghost(e);
-    if !many && !solid_worth && (f_only != NONE || e >= f_only_hidden) {
-        return;
+    let worth = worth_entering(e);
+    let ghost = entry_ghost(e);
+    if !many {
+        if worth && ghost && (f_only != NONE || e >= f_only_ghost) {
+            return;
+        }
+        if !worth && (f_only != NONE || f_only_ghost != NONE || e >= f_only_hidden) {
+            return;
+        }
     }
     if many && f_many != NONE && !many_wins(e, f_many) {
         return;
@@ -67,8 +74,10 @@ fn consider(e: u32, r: Ray) {
         case 1u: {
             if many {
                 f_many = e;
-            } else if solid_worth {
+            } else if worth && !ghost {
                 f_only = e;
+            } else if worth {
+                f_only_ghost = e;
             } else {
                 f_only_hidden = e;
             }
@@ -84,12 +93,12 @@ fn consider(e: u32, r: Ray) {
 
 // The daughter entry of level `lv` holding the point `r.o` (the ray in the
 // level's frame, at the point): MANY rules 1–2 (design.md, section 6). An
-// ONLY daughter wins (preferring worth-entering entries over hidden ones so a
-// hidden overlapping sibling does not erase an isolated volume); otherwise the
-// MANY one `many_wins` picks.
-// Rule 1 holds as the level is only searched inside its volume.
+// ONLY daughter wins (`solid > ghost > hidden`); otherwise the MANY one
+// `many_wins` picks. Rule 1 holds as the level is only searched inside its
+// volume.
 fn find_entry(lv: u32, r: Ray) -> u32 {
     f_only = NONE;
+    f_only_ghost = NONE;
     f_only_hidden = NONE;
     f_many = NONE;
     f_unsup = NONE;
@@ -140,6 +149,9 @@ fn find_entry(lv: u32, r: Ray) -> u32 {
     }
     if f_only != NONE {
         return f_only;
+    }
+    if f_only_ghost != NONE {
+        return f_only_ghost;
     }
     if f_only_hidden != NONE {
         return f_only_hidden;
