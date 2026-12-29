@@ -1223,6 +1223,27 @@ impl Geometry {
             info.name = new_sname.clone();
             let new_sid = geom.solids.len() as u32;
             geom.solids.push(info);
+            // Re-lower cloned primitive solids so their shapes carry `Face { solid: new_sid, .. }`
+            // (required for Alt-drag face editing and surface attribution on the unique solid).
+            if geom.solids[new_sid as usize].unsupported.is_none()
+                && !matches!(
+                    geom.solids[new_sid as usize].solid,
+                    Solid::Boolean { .. } | Solid::Transformed { .. }
+                )
+            {
+                let mut ctx = RelowerCtx {
+                    geom: &mut geom,
+                    exprs: HashMap::new(),
+                    moved: HashMap::new(),
+                };
+                if let Ok((expr, _)) = ctx.lower_solid(new_sid) {
+                    let code_start = ctx.geom.code.len() as u32;
+                    if expr::lower(&expr, &mut ctx.geom.code).is_ok() {
+                        let code_end = ctx.geom.code.len() as u32;
+                        ctx.geom.solids[new_sid as usize].code = code_start..code_end;
+                    }
+                }
+            }
             geom.volumes[final_v as usize].kind = VolumeKind::Solid {
                 solid: new_sid,
                 material,
@@ -1722,6 +1743,15 @@ mod tests {
         };
         assert_eq!(g2.solid_usage(new_s), (1, 1));
         assert_eq!(g2.solid_usage(s_mod), (1, 1));
+        // Cloned solid's shapes must carry `Face { solid: new_s, .. }` so Alt-drag matches it.
+        let new_code = &g2.code[g2.solids[new_s as usize].code.start as usize
+            ..g2.solids[new_s as usize].code.end as usize];
+        let mut saw_leaf = false;
+        for (sh, _) in expr::leaves(new_code) {
+            saw_leaf = true;
+            assert_eq!(g2.faces[sh as usize].solid, new_s);
+        }
+        assert!(saw_leaf);
 
         // Shrink ModBox_u1 so Crystal (dx=20) protrudes out of it!
         let mut draft = SolidDraft::begin(&g2, new_s);
