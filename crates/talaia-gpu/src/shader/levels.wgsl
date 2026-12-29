@@ -54,8 +54,8 @@ fn consider(e: u32, r: Ray) {
         return;
     }
     let many = entry_many(e);
-    let worth = worth_entering(e);
-    if !many && !worth && (f_only != NONE || e >= f_only_hidden) {
+    let solid_worth = worth_entering(e) && !entry_ghost(e);
+    if !many && !solid_worth && (f_only != NONE || e >= f_only_hidden) {
         return;
     }
     if many && f_many != NONE && !many_wins(e, f_many) {
@@ -67,7 +67,7 @@ fn consider(e: u32, r: Ray) {
         case 1u: {
             if many {
                 f_many = e;
-            } else if worth {
+            } else if solid_worth {
                 f_only = e;
             } else {
                 f_only_hidden = e;

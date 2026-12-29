@@ -93,7 +93,17 @@ pub fn pick_pixel(
         return None;
     }
     let hits = hiding.with_visibility(g, |vis| g.pixel_hits(camera, &[(i, j)], vis)).ok()?;
-    let label = hits.label(0)?.clone();
+    let mut label = hits.label(0)?.clone();
+    if label.status == Status::Overlap && label.involved.len() > 1 {
+        let base = &label.path;
+        let mut full = Vec::new();
+        label.involved.sort_by_key(|rel| {
+            full.clear();
+            full.extend_from_slice(base);
+            full.extend_from_slice(rel);
+            !hiding.is_path_visible(g, &full)
+        });
+    }
     let point = camera.point(i, j, hits.t[0]);
     let n = hits.normal[0];
     let normal = (norm(n) > 0.5).then_some(n);
@@ -171,5 +181,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pick_pixel_prefers_visible_overlapping_daughter_over_hidden_or_ghost() {
+        use talaia::geometry::{Builder, Placement, Volume};
+        use talaia::solid::Solid;
+        use talaia_scene::{Hiding, Rule};
+
+        let mut b = Builder::new();
+        let air = b.add_material("G4_AIR");
+        let iron = b.add_material("Iron");
+        let s_world = b.add_solid("World", &Solid::Box { dx: 200.0, dy: 200.0, dz: 200.0 });
+        let s_blk = b.add_solid("Block", &Solid::Box { dx: 40.0, dy: 40.0, dz: 40.0 });
+        let v_first = b.add_volume(Volume {
+            name: "First".into(),
+            kind: VolumeKind::Solid { solid: s_blk, material: iron },
+            placements: 0..0,
+        });
+        let v_second = b.add_volume(Volume {
+            name: "Second".into(),
+            kind: VolumeKind::Solid { solid: s_blk, material: iron },
+            placements: 0..0,
+        });
+        let r = b.add_placements([
+            Placement { name: "First_0".into(), copy_number: 0, volume: v_first, transform: Affine::IDENTITY, many: false },
+            Placement { name: "Second_0".into(), copy_number: 0, volume: v_second, transform: Affine::IDENTITY, many: false },
+        ]);
+        let v_world = b.add_volume(Volume {
+            name: "World".into(),
+            kind: VolumeKind::Solid { solid: s_world, material: air },
+            placements: r,
+        });
+        let g = b.build(v_world).unwrap();
+        let cam = Camera::fit(&g.solids[s_blk as usize].bbox, [-0.6, -0.7, 0.4], 32, 32);
+
+        // Hide First -> clicking center picks Second as primary volume.
+        let mut h = Hiding::default();
+        h.hide.push(Rule::Volumes(vec!["First".into()]));
+        let ch = h.compile(&g).unwrap();
+        let pk = pick_pixel(&g, &cam, &ch, 16, 16).expect("hit");
+        assert_eq!(pk.volume(&g), Some(v_second));
+
+        // Ghost First -> clicking center picks Second as primary volume.
+        let mut hg = Hiding::default();
+        hg.ghost.push(Rule::Volumes(vec!["First".into()]));
+        let chg = hg.compile(&g).unwrap();
+        let pkg = pick_pixel(&g, &cam, &chg, 16, 16).expect("hit");
+        assert_eq!(pkg.volume(&g), Some(v_second));
     }
 }

@@ -216,6 +216,21 @@ impl CompiledHiding {
         self.ghosts.get(v as usize).copied().unwrap_or(false)
     }
 
+    /// Whether the instance at `path` is currently drawn as solid (not hidden, not ghosted).
+    pub fn is_path_visible(&self, g: &Geometry, path: &[u32]) -> bool {
+        let v = path
+            .last()
+            .map_or(g.world, |&p| g.placements[p as usize].volume);
+        if self.is_ghost(v) || !self.drawn.get(v as usize).copied().unwrap_or(false) {
+            return false;
+        }
+        !self.hide.iter().any(|m| m.selects_path(g, path))
+            && self
+                .isolate
+                .as_ref()
+                .is_none_or(|iso| iso.selects_path(g, path))
+    }
+
     /// Base [`Visibility`] without instance closures (for `GpuVisibility::with_rules`,
     /// which takes `hide` and `isolate` separately).
     pub fn base_visibility(&self) -> Visibility<'static> {
