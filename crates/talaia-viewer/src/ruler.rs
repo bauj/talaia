@@ -17,7 +17,7 @@ use talaia::trace::NO_SURFACE;
 use talaia::vec3::{add, dot, norm, scale, sub};
 use talaia::view::short_name;
 use talaia::{Camera, Depth, Geometry, Label, Line, Status, Vec3};
-use talaia_scene::{CompiledHiding, Rule};
+use talaia_scene::CompiledHiding;
 
 use crate::document::Document;
 use crate::handles::Proj;
@@ -50,6 +50,8 @@ pub struct Stretch {
     pub to: f64,
     /// The deepest logical volume (index into `g.volumes`), if inside one.
     pub volume: Option<u32>,
+    /// Placement path from the world to this crossed instance (empty for world / outside).
+    pub path: Vec<u32>,
     /// The material index into `g.materials`, if inside a solid volume.
     pub material: Option<u32>,
     pub status: Status,
@@ -197,13 +199,18 @@ pub fn measure(g: &Geometry, a: Vec3, b: Vec3, mode: RulerMode, depth: Depth) ->
         });
         let (t0, t1) = (tr.t0[k], tr.t1[k]);
         match stretches.last_mut() {
-            Some(last) if last.volume == volume && last.status == label.status => {
+            Some(last)
+                if last.volume == volume
+                    && last.status == label.status
+                    && last.path == label.path =>
+            {
                 last.to = t1;
             }
             _ => stretches.push(Stretch {
                 from: t0,
                 to: t1,
                 volume,
+                path: label.path.clone(),
                 material,
                 status: label.status,
             }),
@@ -677,7 +684,7 @@ pub fn window(ctx: &egui::Context, doc: &mut Document) {
     if doc.tool != Tool::Ruler && doc.ruler.is_none() {
         return;
     }
-    let mut select_vol: Option<String> = None;
+    let mut pick_stretch: Option<(Vec<u32>, Vec3)> = None;
     let mut clear_ruler = false;
     let mut frame_ruler = false;
     let mut flip_ruler = false;
@@ -793,10 +800,11 @@ pub fn window(ctx: &egui::Context, doc: &mut Document) {
                                         let short = short_name(full);
                                         if ui
                                             .link(short)
-                                            .on_hover_text(format!("{full} — click to select"))
+                                            .on_hover_text(format!("{full} — click to pick"))
                                             .clicked()
                                         {
-                                            select_vol = Some(full.clone());
+                                            let mid = r.at(0.5 * (s.from + s.to));
+                                            pick_stretch = Some((s.path.clone(), mid));
                                         }
                                         let mat = s
                                             .material
@@ -848,8 +856,8 @@ pub fn window(ctx: &egui::Context, doc: &mut Document) {
     if clear_ruler {
         doc.clear_ruler();
     }
-    if let Some(name) = select_vol {
-        let _ = doc.select_rule(Rule::Volumes(vec![name]));
+    if let Some((path, mid)) = pick_stretch {
+        doc.pick_path(path, Some(mid));
     }
 }
 
@@ -917,6 +925,7 @@ mod tests {
             from: 10.0,
             to: 10.0 + 1e-7,
             volume: None,
+            path: Vec::new(),
             material: None,
             status: Status::OnSurface,
         };
