@@ -655,6 +655,276 @@ impl SolidDraft {
     }
 }
 
+/// Shift a placement transform (`mother → daughter`) by `local_shift` in the daughter's
+/// local frame so that a point `q'` in the shifted daughter frame corresponds to
+/// `q = q' + local_shift` in the original daughter frame (keeping the opposite face of a
+/// resized solid pinned in the mother frame for any rotation, reflection, or scale).
+pub fn placement_with_local_shift(tf: &Affine, local_shift: crate::vec3::Vec3) -> Affine {
+    Affine::translation([-local_shift[0], -local_shift[1], -local_shift[2]]).compose(tf)
+}
+
+/// Combined live-drag draft updating one solid and (optionally) one placement transform
+/// together in a single step, emitting one cumulative [`SolidPatch`] with zero visual
+/// flicker between resize and compensating translation.
+pub struct FaceDraft {
+    geom: Geometry,
+    solid: u32,
+    placement: Option<u32>,
+    original_solid: Solid,
+    original_tf: Option<Affine>,
+    affected_solids: Vec<u32>,
+    base_shapes: usize,
+    base_code: usize,
+    affected_entries: Vec<AffectedEntry>,
+    levels: Vec<u32>,
+    world_affected: bool,
+}
+
+impl FaceDraft {
+    /// Begin a live face-drag draft editing `solid` and optionally `placement` in `g`.
+    pub fn begin(g: &Geometry, solid: u32, placement: Option<u32>) -> FaceDraft {
+        let mut geom = g.clone();
+        let original_solid = geom.solids[solid as usize].solid.clone();
+        let original_tf = placement.map(|p| geom.placements[p as usize].transform);
+        let affected_solids = collect_dependent_solids(&geom, solid);
+        let base_shapes = geom.shapes.len();
+        let base_code = geom.code.len();
+
+        let mut affected_entries = Vec::new();
+        let mut levels = Vec::new();
+        for (li, lvl) in geom.search.levels.iter().enumerate() {
+            let mut touched = false;
+            let mut bvh_pos: Option<Vec<u32>> = None;
+            for (ei, e) in lvl.entries.iter().enumerate() {
+                let by_solid = affected_solids.binary_search(&e.solid).is_ok();
+                let by_placement = placement.is_some_and(|p| lvl.chain(e).contains(&p));
+                if !by_solid && !by_placement {
+                    continue;
+                }
+                touched = true;
+                let pos = bvh_pos.get_or_insert_with(|| {
+                    let mut m = vec![NONE; lvl.entries.len()];
+                    for (bi, &item) in lvl.bvh.items.iter().enumerate() {
+                        m[item as usize] = bi as u32;
+                    }
+                    m
+                });
+                let bvh_item = (pos[ei] != NONE).then_some(pos[ei]);
+                affected_entries.push(AffectedEntry {
+                    level: li as u32,
+                    entry: ei as u32,
+                    solid: e.solid,
+                    bvh_item,
+                });
+            }
+            if touched {
+                levels.push(li as u32);
+            }
+        }
+
+        for &li in &levels {
+            geom.search.levels[li as usize].grid = None;
+        }
+
+        let world_affected = match geom.volumes[geom.world as usize].kind {
+            VolumeKind::Solid { solid: ws, .. } => affected_solids.binary_search(&ws).is_ok(),
+            VolumeKind::Assembly => geom
+                .search
+                .level_index(geom.world)
+                .is_some_and(|wl| levels.contains(&wl)),
+        };
+
+        FaceDraft {
+            geom,
+            solid,
+            placement,
+            original_solid,
+            original_tf,
+            affected_solids,
+            base_shapes,
+            base_code,
+            affected_entries,
+            levels,
+            world_affected,
+        }
+    }
+
+    pub fn solid(&self) -> u32 {
+        self.solid
+    }
+
+    pub fn placement(&self) -> Option<u32> {
+        self.placement
+    }
+
+    pub fn original_solid(&self) -> &Solid {
+        &self.original_solid
+    }
+
+    pub fn original_tf(&self) -> Option<Affine> {
+        self.original_tf
+    }
+
+    pub fn geometry(&self) -> &Geometry {
+        &self.geom
+    }
+
+    pub fn into_geometry(self) -> Geometry {
+        self.geom
+    }
+
+    /// Update `solid` (and optionally `placement` when `self.placement` is `Some`) in one
+    /// atomic step, returning one cumulative [`SolidPatch`].
+    pub fn set(
+        &mut self,
+        value: Solid,
+        placement_tf: Option<Affine>,
+    ) -> Result<SolidPatch, String> {
+        let prev_solid = self.geom.solids[self.solid as usize].solid.clone();
+        let prev_tf = self.placement.map(|p| self.geom.placements[p as usize].transform);
+        let prev_shapes = self.geom.shapes.len();
+        let prev_code = self.geom.code.len();
+        let prev_infos: Vec<_> = self
+            .affected_solids
+            .iter()
+            .map(|&s| self.geom.solids[s as usize].clone())
+            .collect();
+
+        if let (Some(p), Some(tf)) = (self.placement, placement_tf) {
+            self.geom.placements[p as usize].transform = tf;
+        }
+        self.geom.shapes.truncate(self.base_shapes);
+        self.geom.faces.truncate(self.base_shapes);
+        self.geom.code.truncate(self.base_code);
+        self.geom.solids[self.solid as usize].solid = value;
+
+        let res: Result<Vec<SolidRecordPatch>, String> = (|| {
+            let mut ctx = RelowerCtx {
+                geom: &mut self.geom,
+                exprs: HashMap::new(),
+                moved: HashMap::new(),
+            };
+            let mut solid_patches = Vec::with_capacity(self.affected_solids.len());
+            for &sid in &self.affected_solids {
+                let (expr, bbox) = ctx.lower_solid(sid)?;
+                let code_start = ctx.geom.code.len() as u32;
+                expr::lower(&expr, &mut ctx.geom.code)?;
+                let code_end = ctx.geom.code.len() as u32;
+                let s_clone = ctx.geom.solids[sid as usize].solid.clone();
+                let hull = solid_hull(ctx.geom, &s_clone);
+                let edges = solid_edges(ctx.geom, &s_clone);
+                let info = &mut ctx.geom.solids[sid as usize];
+                info.code = code_start..code_end;
+                info.bbox = bbox;
+                info.hull = hull;
+                info.edges = edges;
+                info.unsupported = None;
+                solid_patches.push(SolidRecordPatch {
+                    solid: sid,
+                    bbox,
+                    code_rel: (code_start - self.base_code as u32)
+                        ..(code_end - self.base_code as u32),
+                    unsupported: false,
+                });
+            }
+            Ok(solid_patches)
+        })();
+
+        let solid_patches = match res {
+            Ok(sp) => sp,
+            Err(e) => {
+                if let (Some(p), Some(tf)) = (self.placement, prev_tf) {
+                    self.geom.placements[p as usize].transform = tf;
+                }
+                self.geom.shapes.truncate(prev_shapes.min(self.base_shapes));
+                self.geom.faces.truncate(prev_shapes.min(self.base_shapes));
+                self.geom.code.truncate(prev_code.min(self.base_code));
+                for (&sid, info) in self.affected_solids.iter().zip(prev_infos) {
+                    self.geom.solids[sid as usize] = info;
+                }
+                self.geom.solids[self.solid as usize].solid = prev_solid;
+                if prev_shapes > self.base_shapes || prev_code > self.base_code {
+                    let _ = self.set(self.geom.solids[self.solid as usize].solid.clone(), prev_tf);
+                }
+                return Err(e);
+            }
+        };
+
+        let patch_shapes = self.geom.shapes[self.base_shapes..].to_vec();
+        let mut patch_code = self.geom.code[self.base_code..].to_vec();
+        expr::offset_shapes(&mut patch_code, -(self.base_shapes as i64))?;
+
+        let mut level_patches: Vec<LevelPatch> = self
+            .levels
+            .iter()
+            .map(|&level| LevelPatch {
+                level,
+                entries: Vec::new(),
+                bvh_items: Vec::new(),
+                bvh_nodes: Vec::new(),
+            })
+            .collect();
+
+        for a in &self.affected_entries {
+            let lp_idx = self
+                .levels
+                .binary_search(&a.level)
+                .expect("affected level in levels");
+            let lvl = &mut self.geom.search.levels[a.level as usize];
+            let e = lvl.entries[a.entry as usize];
+            let mut to_local = Affine::IDENTITY;
+            for &p in lvl.chain(&e) {
+                to_local = self.geom.placements[p as usize].transform.compose(&to_local);
+            }
+            let solid_box = self.geom.solids[a.solid as usize].bbox;
+            let new_box = solid_box.transformed(&to_local.inverse());
+            lvl.boxes[a.entry as usize] = new_box;
+            level_patches[lp_idx]
+                .entries
+                .push((a.entry, new_box, to_local));
+            if let Some(bi) = a.bvh_item {
+                lvl.bvh.boxes[bi as usize] = new_box;
+                level_patches[lp_idx].bvh_items.push((bi, new_box));
+            }
+        }
+
+        for lp in &mut level_patches {
+            let lvl = &mut self.geom.search.levels[lp.level as usize];
+            if lvl.bvh.nodes.is_empty() {
+                continue;
+            }
+            lvl.bvh.refit();
+            lp.bvh_nodes.reserve(lvl.bvh.nodes.len());
+            for (ni, node) in lvl.bvh.nodes.iter().enumerate() {
+                lp.bvh_nodes.push((ni as u32, node.bbox));
+            }
+        }
+
+        let world_box = if self.world_affected {
+            Some(self.geom.bounds())
+        } else {
+            None
+        };
+
+        Ok(SolidPatch {
+            shapes: patch_shapes,
+            code: patch_code,
+            solids: solid_patches,
+            levels: level_patches,
+            restore_grid: false,
+            world_box,
+        })
+    }
+
+    /// Revert to the original solid and placement transform and request GPU octree
+    /// restoration.
+    pub fn revert(&mut self) -> Result<SolidPatch, String> {
+        let mut patch = self.set(self.original_solid.clone(), self.original_tf)?;
+        patch.restore_grid = true;
+        Ok(patch)
+    }
+}
+
 /// Result of [`Geometry::make_unique_along`] or [`Geometry::make_unique_solid_along`].
 #[derive(Clone, Debug)]
 pub struct MakeUnique {
@@ -1472,5 +1742,64 @@ mod tests {
             "expected daughter protrusion, got {:?}",
             chk.problems
         );
+    }
+
+    #[test]
+    fn face_draft_updates_solid_and_placement_and_reverts() {
+        use crate::geometry::{Builder, Placement, Volume};
+        use crate::solid::apply_face_drag;
+
+        let mut b = Builder::new();
+        let air = b.add_material("G4_AIR");
+        let iron = b.add_material("Iron");
+        let s_world = b.add_solid("World", &Solid::Box { dx: 100.0, dy: 100.0, dz: 100.0 });
+        let s_box = b.add_solid("Blk", &Solid::Box { dx: 10.0, dy: 10.0, dz: 10.0 });
+        let v_box = b.add_volume(Volume {
+            name: "BlkV".into(),
+            kind: VolumeKind::Solid { solid: s_box, material: iron },
+            placements: 0..0,
+        });
+        let r = b.add_placements([Placement {
+            name: "Blk_0".into(),
+            copy_number: 0,
+            volume: v_box,
+            transform: Affine::IDENTITY,
+            many: false,
+        }]);
+        let p_box = r.start;
+        let v_world = b.add_volume(Volume {
+            name: "World".into(),
+            kind: VolumeKind::Solid { solid: s_world, material: air },
+            placements: r,
+        });
+        let g = b.build(v_world).unwrap();
+
+        // Drag +X face (face 1) by +10 mm -> dx becomes 15, shift +5 -> X spans [-10, +20].
+        let fe = apply_face_drag(
+            &g.solids[s_box as usize].solid,
+            1,
+            [10.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            10.0,
+        )
+        .unwrap();
+        let new_tf = placement_with_local_shift(&Affine::IDENTITY, fe.local_shift);
+
+        let mut draft = FaceDraft::begin(&g, s_box, Some(p_box));
+        draft.set(fe.solid, Some(new_tf)).unwrap();
+        let g_after = draft.geometry();
+
+        // Opposite face -X stays at -10, +X moved to +20.
+        assert_eq!(g_after.locate_point([-10.5, 0.0, 0.0]).volume(g_after), Some(v_world));
+        assert_eq!(g_after.locate_point([-9.5, 0.0, 0.0]).volume(g_after), Some(v_box));
+        assert_eq!(g_after.locate_point([19.5, 0.0, 0.0]).volume(g_after), Some(v_box));
+        assert_eq!(g_after.locate_point([20.5, 0.0, 0.0]).volume(g_after), Some(v_world));
+
+        // Revert restores original [-10, +10].
+        let patch = draft.revert().unwrap();
+        assert!(patch.restore_grid);
+        let g_rev = draft.into_geometry();
+        assert_eq!(g_rev.locate_point([15.0, 0.0, 0.0]).volume(&g_rev), Some(v_world));
+        assert_eq!(g_rev.locate_point([9.5, 0.0, 0.0]).volume(&g_rev), Some(v_box));
     }
 }

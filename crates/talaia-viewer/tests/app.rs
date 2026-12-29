@@ -846,6 +846,7 @@ fn placement_editing_move_make_unique_and_undo() {
             label,
             world_box,
             normal: None,
+            face: None,
         });
     }
     h.run_steps(2);
@@ -1094,6 +1095,7 @@ fn local_check_suggestions_and_mother_recheck() {
             },
             world_box,
             normal: None,
+            face: None,
         });
         doc.refresh_local_check(true);
         p
@@ -1194,6 +1196,7 @@ fn solid_parameter_edit_make_unique_undo_and_save_round_trip() {
             },
             world_box,
             normal: None,
+            face: None,
         });
         doc.make_unique_solid_picked();
     }
@@ -1267,6 +1270,123 @@ fn solid_parameter_edit_make_unique_undo_and_save_round_trip() {
         }
     );
     assert_eq!(find("BlockBox_u1"), target_solid);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn face_edit_atomic_undo_and_save_round_trip() {
+    let _one = serial();
+    let dir = std::env::temp_dir().join(format!("talaia_face_edit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gdml_path = dir.join("box.gdml");
+    let gdml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <materials>
+    <element name="Fe" formula="Fe" Z="26"><atom value="55.85"/></element>
+    <material name="Iron" Z="26"><D value="7.87"/><atom value="55.85"/></material>
+    <material name="G4_AIR" Z="7"><D value="0.0012"/><atom value="14.0"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="200" y="200" z="200" lunit="mm"/>
+    <box name="BlkBox" x="20" y="20" z="20" lunit="mm"/>
+  </solids>
+  <structure>
+    <volume name="Blk">
+      <materialref ref="Iron"/>
+      <solidref ref="BlkBox"/>
+    </volume>
+    <volume name="World">
+      <materialref ref="G4_AIR"/>
+      <solidref ref="WorldBox"/>
+      <physvol name="Blk_0">
+        <volumeref ref="Blk"/>
+        <position name="p0" x="0" y="0" z="0" unit="mm"/>
+      </physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>
+"#;
+    std::fs::write(&gdml_path, gdml).unwrap();
+
+    let p_clone = gdml_path.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 650.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(cc, Some(p_clone.clone()), BackendChoice::Cpu, DevOptions::default())
+        });
+    step_until(&mut h, "geometry to open", |a| {
+        a.document().is_some() || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    let (s_blk, p_blk) = {
+        let doc = h.state().document().unwrap();
+        let p = 0u32;
+        let v = doc.g.placements[p as usize].volume;
+        let talaia::geometry::VolumeKind::Solid { solid, .. } = doc.g.volumes[v as usize].kind else {
+            panic!("expected solid");
+        };
+        (solid, p)
+    };
+
+    // Simulate dragging +X face by +10 mm -> dx: 10 -> 15, shift +5 -> X spans [-10, +20].
+    let fe = talaia::solid::apply_face_drag(
+        &h.state().document().unwrap().g.solids[s_blk as usize].solid,
+        1,
+        [10.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        10.0,
+    )
+    .unwrap();
+    let new_tf = talaia::draft::placement_with_local_shift(
+        &h.state().document().unwrap().g.placements[p_blk as usize].transform,
+        fe.local_shift,
+    );
+    h.state_mut().document_mut().unwrap().apply_face_edit(
+        s_blk,
+        fe.solid.clone(),
+        Some((p_blk, new_tf)),
+        fe.label,
+    );
+    h.run_steps(2);
+    {
+        let doc = h.state().document().unwrap();
+        assert_eq!(doc.g.solids[s_blk as usize].solid, fe.solid);
+        assert_eq!(doc.g.placements[p_blk as usize].transform, new_tf);
+        assert_eq!(doc.unsaved_edit_count(), 1);
+    }
+
+    // Single atomic Undo restores BOTH solid and placement.
+    h.state_mut().document_mut().unwrap().undo();
+    h.run_steps(1);
+    {
+        let doc = h.state().document().unwrap();
+        assert_eq!(
+            doc.g.solids[s_blk as usize].solid,
+            talaia::solid::Solid::Box { dx: 10.0, dy: 10.0, dz: 10.0 }
+        );
+        assert_eq!(doc.g.placements[p_blk as usize].transform, talaia::Affine::IDENTITY);
+        assert!(!doc.is_dirty());
+    }
+
+    // Redo + Save GDML round-trip verifies both <box> and <physvol><position> written!
+    h.state_mut().document_mut().unwrap().redo();
+    h.run_steps(1);
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .save_geometry(None)
+        .unwrap();
+    let (loaded, _) =
+        talaia_scene::open::open(&gdml_path, &talaia_scene::Store::none()).unwrap();
+    let g2 = loaded.geometry;
+    let blk_v = g2.volumes.iter().position(|v| v.name == "Blk").unwrap() as u32;
+    assert_eq!(g2.locate_point([-9.5, 0.0, 0.0]).volume(&g2), Some(blk_v));
+    assert_eq!(g2.locate_point([19.5, 0.0, 0.0]).volume(&g2), Some(blk_v));
+    assert_ne!(g2.locate_point([-10.5, 0.0, 0.0]).volume(&g2), Some(blk_v));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2,8 +2,9 @@
 //! first visible hit) or at a point of the slice (located). A pick is one **instance**:
 //! the full path from the world (design note 2026-11-25).
 
-use talaia::geometry::VolumeKind;
-use talaia::vec3::norm;
+use talaia::geometry::{Face, VolumeKind};
+use talaia::trace::{Line, NO_SURFACE};
+use talaia::vec3::{add, norm, scale};
 use talaia::{Aabb, Affine, Camera, Depth, Geometry, Label, Status, Vec3};
 use talaia_scene::CompiledHiding;
 
@@ -15,12 +16,20 @@ pub struct Picked {
     pub point: Vec3,
     /// Outward unit surface normal at `point` (facing the ray) for 3D hits.
     pub normal: Option<Vec3>,
+    /// The primitive solid face hit at `point` (for 3D hits or slice boundary probes).
+    pub face: Option<Face>,
     /// The instance's box in the world frame (for an inside label).
     pub world_box: Option<Aabb>,
 }
 
 impl Picked {
-    fn new(g: &Geometry, label: Label, point: Vec3, normal: Option<Vec3>) -> Picked {
+    fn new(
+        g: &Geometry,
+        label: Label,
+        point: Vec3,
+        normal: Option<Vec3>,
+        face: Option<Face>,
+    ) -> Picked {
         let ep = edit_path_of(&label);
         let world_box = (!ep.is_empty() || label.status == Status::Inside)
             .then(|| instance_box(g, &ep))
@@ -29,6 +38,7 @@ impl Picked {
             label,
             point,
             normal,
+            face,
             world_box,
         }
     }
@@ -107,7 +117,11 @@ pub fn pick_pixel(
     let point = camera.point(i, j, hits.t[0]);
     let n = hits.normal[0];
     let normal = (norm(n) > 0.5).then_some(n);
-    Some(Picked::new(g, label, point, normal))
+    let surf = hits.surface[0];
+    let face = (surf != NO_SURFACE)
+        .then(|| g.faces.get(surf as usize).copied())
+        .flatten();
+    Some(Picked::new(g, label, point, normal, face))
 }
 
 /// What is at `p` (a point of the slice) down to `depth`.
@@ -117,7 +131,116 @@ pub fn pick_point(g: &Geometry, p: Vec3, depth: Depth) -> Picked {
         Depth::All => l,
         Depth::Level(n) => l.at_level(g, n),
     };
-    Picked::new(g, label, p, None)
+    Picked::new(g, label, p, None, None)
+}
+
+/// Nearest solid boundary face to point `p` in the 2D slice plane (with basis `u`, `v`)
+/// within `radius_mm`, returning `(Picked, Face, outward_world_normal)`.
+pub fn pick_slice_face(
+    g: &Geometry,
+    u: Vec3,
+    v: Vec3,
+    p: Vec3,
+    radius_mm: f64,
+    depth: Depth,
+) -> Option<(Picked, Face, Vec3)> {
+    let lines = [
+        Line {
+            origin: p,
+            dir: u,
+            t_min: -radius_mm,
+            t_max: radius_mm,
+        },
+        Line {
+            origin: p,
+            dir: v,
+            t_min: -radius_mm,
+            t_max: radius_mm,
+        },
+    ];
+    let trace = g.trace_to(&lines, depth).ok()?;
+    let mut best: Option<(f64, Label, Vec3, Face, Vec3)> = None;
+    for (li, line) in lines.iter().enumerate() {
+        let segs = trace.segments(li);
+        if segs.len() < 2 {
+            continue;
+        }
+        for k in segs.start..segs.end - 1 {
+            let (a, b) = (k, k + 1);
+            if trace.ids[a] == trace.ids[b] {
+                continue;
+            }
+            let t = trace.t1[a];
+            let dist = t.abs();
+            if dist > radius_mm || best.as_ref().is_some_and(|(d, ..)| dist >= *d) {
+                continue;
+            }
+            let surf = if trace.surface_out[a] != NO_SURFACE {
+                trace.surface_out[a]
+            } else {
+                trace.surface_in[b]
+            };
+            let Some(&face) = g.faces.get(surf as usize) else {
+                continue;
+            };
+            let la = &trace.labels[trace.ids[a] as usize];
+            let lb = &trace.labels[trace.ids[b] as usize];
+            // Pick whichever side owns `face.solid` (or the deeper non-world side).
+            let owns = |l: &Label| {
+                l.volume(g).is_some_and(|vol| match g.volumes[vol as usize].kind {
+                    VolumeKind::Solid { solid, .. } => {
+                        solid == face.solid || solid_contains_operand(g, solid, face.solid)
+                    }
+                    VolumeKind::Assembly => false,
+                })
+            };
+            let (chosen, leaving) = if owns(la) && !la.path.is_empty() {
+                (la, true)
+            } else if owns(lb) && !lb.path.is_empty() {
+                (lb, false)
+            } else if !la.path.is_empty() {
+                (la, true)
+            } else if !lb.path.is_empty() {
+                (lb, false)
+            } else {
+                continue;
+            };
+            let hit_pt = add(line.origin, scale(line.dir, t));
+            let Some(mut n) = g.crossing_normal(
+                hit_pt,
+                line.dir,
+                surf,
+                chosen,
+                if leaving { lb } else { la },
+            ) else {
+                continue;
+            };
+            // `crossing_normal` faces `-line.dir`; outward normal of `chosen` points into the other side.
+            if leaving {
+                n = scale(n, -1.0);
+            }
+            best = Some((dist, chosen.clone(), hit_pt, face, n));
+        }
+    }
+    let (_, label, hit_pt, face, normal) = best?;
+    Some((
+        Picked::new(g, label, hit_pt, Some(normal), Some(face)),
+        face,
+        normal,
+    ))
+}
+
+fn solid_contains_operand(g: &Geometry, root: u32, target: u32) -> bool {
+    if root == target {
+        return true;
+    }
+    match g.solids[root as usize].solid {
+        talaia::solid::Solid::Transformed { solid, .. } => solid_contains_operand(g, solid, target),
+        talaia::solid::Solid::Boolean { a, b, .. } => {
+            solid_contains_operand(g, a, target) || solid_contains_operand(g, b, target)
+        }
+        _ => false,
+    }
 }
 
 /// World → local of the instance at `path`.

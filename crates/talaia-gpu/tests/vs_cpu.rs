@@ -877,3 +877,72 @@ fn hidden_overlapping_sibling_does_not_mask_isolated_volume() {
         "expected Second ghost shell visible when First is hidden, got {ghost_second} pixels"
     );
 }
+
+#[test]
+fn face_draft_patch_matches_fresh_upload() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    use talaia::draft::{FaceDraft, placement_with_local_shift};
+    use talaia::geometry::{Builder, Placement, Volume, VolumeKind};
+    use talaia::solid::{Solid, apply_face_drag};
+    use talaia::Affine;
+
+    let mut b = Builder::new();
+    let air = b.add_material("G4_AIR");
+    let iron = b.add_material("Iron");
+    let s_world = b.add_solid("World", &Solid::Box { dx: 150.0, dy: 150.0, dz: 150.0 });
+    let s_blk = b.add_solid("Blk", &Solid::Box { dx: 20.0, dy: 20.0, dz: 20.0 });
+    let v_blk = b.add_volume(Volume {
+        name: "BlkV".into(),
+        kind: VolumeKind::Solid { solid: s_blk, material: iron },
+        placements: 0..0,
+    });
+    let r = b.add_placements([Placement {
+        name: "Blk_0".into(),
+        copy_number: 0,
+        volume: v_blk,
+        transform: Affine::IDENTITY,
+        many: false,
+    }]);
+    let p_blk = r.start;
+    let v_world = b.add_volume(Volume {
+        name: "World".into(),
+        kind: VolumeKind::Solid { solid: s_world, material: air },
+        placements: r,
+    });
+    let g0 = b.build(v_world).unwrap();
+
+    let cam = talaia::Camera::fit(&g0.solids[s_world as usize].bbox, [-0.6, -0.7, 0.4], 48, 48);
+    let mut vis = Visibility::all(&g0);
+    vis.drawn[v_world as usize] = false;
+
+    let e0 = g0.export();
+    let gg = GpuGeometry::new(gpu, &e0).expect("upload");
+    gg.set_visibility(gpu, &e0, &GpuVisibility::new(&g0, &e0, &vis).expect("vis"))
+        .expect("set vis");
+
+    // Drag +X face by +25 mm (solid resize + compensating placement shift in one patch).
+    let fe = apply_face_drag(&g0.solids[s_blk as usize].solid, 1, [20.0, 0.0, 0.0], [1.0, 0.0, 0.0], 25.0).unwrap();
+    let new_tf = placement_with_local_shift(&Affine::IDENTITY, fe.local_shift);
+    let mut draft = FaceDraft::begin(&g0, s_blk, Some(p_blk));
+    let patch = draft.set(fe.solid, Some(new_tf)).unwrap();
+    gg.patch_solid(gpu, &patch, true).expect("patch_solid");
+    let frame_patched = gg.render(gpu, &cam).expect("render patched");
+
+    let g1 = draft.into_geometry();
+    let e1 = g1.export();
+    let gg_fresh = GpuGeometry::new(gpu, &e1).expect("upload fresh");
+    gg_fresh
+        .set_visibility(gpu, &e1, &GpuVisibility::new(&g1, &e1, &vis).expect("vis fresh"))
+        .expect("set vis fresh");
+    let frame_fresh = gg_fresh.render(gpu, &cam).expect("render fresh");
+
+    let diff = frame_patched
+        .hits
+        .iter()
+        .zip(&frame_fresh.hits)
+        .filter(|(a, b)| gg.hit_volume(a) != gg_fresh.hit_volume(b))
+        .count();
+    assert_eq!(diff, 0, "patched FaceDraft frame differs from fresh GPU upload by {diff} px");
+}

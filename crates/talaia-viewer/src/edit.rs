@@ -1,11 +1,15 @@
 //! Interactive 3D placement gizmo and 2D slice drag for moving and rotating placements
 //! (`docs/superpowers/specs/2026-12-26-placement-editing-design.md`, §6.2–6.3).
 
+use talaia::draft::placement_with_local_shift;
+use talaia::geometry::VolumeKind;
+use talaia::solid::{Solid, apply_face_drag, face_label};
 use talaia::vec3::{add, cross, dot, norm, normalize, scale, sub};
-use talaia::{Affine, Geometry, Vec3};
+use talaia::{Affine, Depth, Geometry, Vec3};
 
-use crate::document::{Document, GizmoFrame};
+use crate::document::{Document, GizmoFrame, Where};
 use crate::handles::{Proj, handle_size};
+use crate::pick;
 use crate::ruler::Tool;
 
 const GRAB: f32 = 9.0;
@@ -45,11 +49,85 @@ struct DragSlice {
     start_origin_mother: Vec3,
 }
 
-/// Interactive state for the 3D placement gizmo and 2D slice drag.
+struct FaceDrag3d {
+    orig_solid: Solid,
+    face_idx: u32,
+    local_point: Vec3,
+    local_normal: Vec3,
+    anchor_world: Vec3,
+    world_normal: Vec3,
+    start_tf: Option<Affine>,
+    from: egui::Pos2,
+    step: f64,
+    hud: String,
+}
+
+struct FaceDragSlice {
+    orig_solid: Solid,
+    face_idx: u32,
+    local_point: Vec3,
+    local_normal: Vec3,
+    start_world: Vec3,
+    world_normal: Vec3,
+    start_tf: Option<Affine>,
+    hud: String,
+}
+
+/// Interactive state for the 3D placement gizmo, 2D slice drag, and Alt-drag face editing.
 #[derive(Default)]
 pub struct PlacementGizmo {
     drag_3d: Option<Drag3d>,
     drag_slice: Option<DragSlice>,
+    face_drag_3d: Option<FaceDrag3d>,
+    face_drag_slice: Option<FaceDragSlice>,
+}
+
+/// Find the composed `root_solid → target_solid` transform inside a `Boolean`/`Transformed`
+/// solid tree, or `Some(Affine::IDENTITY)` when `root == target`.
+fn find_operand_transform(g: &Geometry, root: u32, target: u32) -> Option<Affine> {
+    if root == target {
+        return Some(Affine::IDENTITY);
+    }
+    match g.solids[root as usize].solid {
+        Solid::Transformed { solid, transform } => {
+            let inner = find_operand_transform(g, solid, target)?;
+            Some(inner.compose(&transform))
+        }
+        Solid::Boolean { a, b, ta, tb, .. } => {
+            if let Some(inner) = find_operand_transform(g, a, target) {
+                return Some(inner.compose(&ta));
+            }
+            if let Some(inner) = find_operand_transform(g, b, target) {
+                return Some(inner.compose(&tb));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Resolve `(world_to_solid, optional_placement_for_shift)` for face `face_solid` hit on
+/// instance `path`.
+fn face_solid_frame(
+    g: &Geometry,
+    path: &[u32],
+    face_solid: u32,
+) -> Option<(Affine, Option<u32>)> {
+    let vol = path
+        .last()
+        .map_or(g.world, |&p| g.placements[p as usize].volume);
+    let VolumeKind::Solid { solid: vol_solid, .. } = g.volumes[vol as usize].kind else {
+        return None;
+    };
+    let w2v = pick::world_to_local(g, path);
+    let op_tf = find_operand_transform(g, vol_solid, face_solid)?;
+    let w2s = op_tf.compose(&w2v);
+    let placement = if vol_solid == face_solid {
+        path.last().copied()
+    } else {
+        None
+    };
+    Some((w2s, placement))
 }
 
 /// Composed `world → mother` transform for `path` (all placements strictly before the
@@ -218,12 +296,18 @@ fn pick_grip(
 
 impl PlacementGizmo {
     pub fn dragging(&self) -> bool {
-        self.drag_3d.is_some() || self.drag_slice.is_some()
+        self.drag_3d.is_some()
+            || self.drag_slice.is_some()
+            || self.face_drag_3d.is_some()
+            || self.face_drag_slice.is_some()
     }
 
     pub fn cancel(&mut self, doc: &mut Document) {
         if self.drag_3d.take().is_some() || self.drag_slice.take().is_some() {
             doc.cancel_placement_drag();
+        }
+        if self.face_drag_3d.take().is_some() || self.face_drag_slice.take().is_some() {
+            doc.cancel_face_drag();
         }
     }
 
@@ -505,4 +589,287 @@ impl PlacementGizmo {
             doc.pick_slice(p, true);
         }
     }
+
+    /// Handle Alt+Left-drag face editing in the 3D view. Returns `true` when input was
+    /// consumed by a face drag.
+    pub fn input_face_3d(
+        &mut self,
+        proj: &Proj<'_>,
+        response: &egui::Response,
+        doc: &mut Document,
+    ) -> bool {
+        let alt = response.ctx.input(|i| i.modifiers.alt);
+        if let Some(drag) = &mut self.face_drag_3d {
+            if response.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.face_drag_3d = None;
+                doc.cancel_face_drag();
+                return true;
+            }
+            if response.drag_stopped_by(egui::PointerButton::Primary)
+                || !response.ctx.input(|i| i.pointer.primary_down())
+            {
+                let label = (!drag.hud.is_empty()).then(|| drag.hud.clone());
+                self.face_drag_3d = None;
+                doc.commit_face_drag(label);
+                return true;
+            }
+            if let Some(pos) = response.interact_pointer_pos()
+                && let Some(delta) = along(
+                    proj,
+                    drag.anchor_world,
+                    drag.world_normal,
+                    drag.step,
+                    drag.from,
+                    pos,
+                )
+                && let Some(fe) = apply_face_drag(
+                    &drag.orig_solid,
+                    drag.face_idx,
+                    drag.local_point,
+                    drag.local_normal,
+                    delta,
+                )
+            {
+                let new_tf = drag
+                    .start_tf
+                    .map(|tf| placement_with_local_shift(&tf, fe.local_shift));
+                drag.hud = fe.label;
+                doc.step_face_drag(fe.solid, new_tf);
+            }
+            return true;
+        }
+
+        if !alt || !response.drag_started_by(egui::PointerButton::Primary) {
+            return false;
+        }
+        let Some(from) = response.interact_pointer_pos() else {
+            return false;
+        };
+        let pk = match &doc.hovered {
+            Some((Where::View3d, p)) => p.clone(),
+            _ => match &doc.picked {
+                Some(p) => p.clone(),
+                None => return false,
+            },
+        };
+        let (Some(face), Some(world_normal)) = (pk.face, pk.normal) else {
+            return false;
+        };
+        let ep = pk.edit_path();
+        let Some((w2s, placement_opt)) = face_solid_frame(&doc.g, &ep, face.solid) else {
+            return false;
+        };
+        let orig_solid = doc.g.solids[face.solid as usize].solid.clone();
+        let local_point = w2s.apply(pk.point);
+        let local_normal = normalize(w2s.apply_dir(world_normal));
+        let Some(fe0) = apply_face_drag(&orig_solid, face.face, local_point, local_normal, 0.0) else {
+            return false;
+        };
+        doc.picked = Some(pk.clone());
+        if fe0.shifts_placement
+            && let Some(p) = placement_opt
+        {
+            let inst = doc.g.placement_instance_count(p);
+            let (vols, _) = doc.g.solid_usage(face.solid);
+            if inst > 1 || vols > 1 {
+                doc.shared_face_prompt = Some(format!(
+                    "Dragging this face shifts a shared volume ({inst} instances, {vols} volumes) — click Make unique first."
+                ));
+                return true;
+            }
+        }
+        let shift_p = fe0.shifts_placement.then_some(placement_opt).flatten();
+        let start_tf = shift_p.map(|p| doc.g.placements[p as usize].transform);
+        let step = handle_size(doc).max(1.0);
+        doc.begin_face_drag(face.solid, shift_p);
+        self.face_drag_3d = Some(FaceDrag3d {
+            orig_solid,
+            face_idx: face.face,
+            local_point,
+            local_normal,
+            anchor_world: pk.point,
+            world_normal: normalize(world_normal),
+            start_tf,
+            from,
+            step,
+            hud: fe0.label,
+        });
+        true
+    }
+
+    /// Draw the Alt-hover face normal indicator or live face-drag HUD in the 3D view.
+    pub fn overlay_face_3d(
+        &self,
+        proj: &Proj<'_>,
+        response: &egui::Response,
+        doc: &Document,
+        painter: &egui::Painter,
+    ) {
+        let col = egui::Color32::from_rgb(80, 220, 255);
+        if let Some(d) = &self.face_drag_3d {
+            if let (Some(a), Some(b)) = (
+                proj.to_screen(d.anchor_world),
+                proj.to_screen(add(d.anchor_world, scale(d.world_normal, d.step * 0.7))),
+            ) {
+                painter.line_segment([a, b], egui::Stroke::new(2.5, col));
+                painter.circle_filled(a, 4.0, col);
+            }
+            if !d.hud.is_empty()
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                draw_hud_pill(painter, pos + egui::vec2(14.0, -18.0), &d.hud);
+            }
+            return;
+        }
+        let alt = response.ctx.input(|i| i.modifiers.alt);
+        if !alt {
+            return;
+        }
+        if let Some((Where::View3d, pk)) = &doc.hovered
+            && let (Some(face), Some(world_normal)) = (pk.face, pk.normal)
+        {
+            let ep = pk.edit_path();
+            if let Some((w2s, _)) = face_solid_frame(&doc.g, &ep, face.solid) {
+                let s = &doc.g.solids[face.solid as usize].solid;
+                let lp = w2s.apply(pk.point);
+                let ln = normalize(w2s.apply_dir(world_normal));
+                if let Some(lbl) = face_label(s, face.face, lp, ln) {
+                    let step = handle_size(doc) * 0.55;
+                    if let (Some(a), Some(b)) = (
+                        proj.to_screen(pk.point),
+                        proj.to_screen(add(pk.point, scale(world_normal, step))),
+                    ) {
+                        painter.line_segment([a, b], egui::Stroke::new(2.5, col));
+                        painter.circle_filled(b, 4.0, col);
+                    }
+                    if let Some(pos) = response.hover_pos() {
+                        draw_hud_pill(
+                            painter,
+                            pos + egui::vec2(14.0, -18.0),
+                            &format!("Alt-drag: {lbl}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handle Alt+Left-drag face editing in the 2D slice view. Returns `true` when input
+    /// was consumed.
+    pub fn input_face_slice(
+        &mut self,
+        events: &crate::slice::SliceEvents,
+        response: &egui::Response,
+        snap_radius: f64,
+        doc: &mut Document,
+    ) -> bool {
+        let alt = response.ctx.input(|i| i.modifiers.alt);
+        if let Some(drag) = &mut self.face_drag_slice {
+            if response.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.face_drag_slice = None;
+                doc.cancel_face_drag();
+                return true;
+            }
+            if events.drag_stopped.is_some()
+                || !response.ctx.input(|i| i.pointer.primary_down())
+            {
+                let label = (!drag.hud.is_empty()).then(|| drag.hud.clone());
+                self.face_drag_slice = None;
+                doc.commit_face_drag(label);
+                return true;
+            }
+            if let Some(cur) = events.dragged {
+                let delta = dot(sub(cur, drag.start_world), drag.world_normal);
+                if let Some(fe) = apply_face_drag(
+                    &drag.orig_solid,
+                    drag.face_idx,
+                    drag.local_point,
+                    drag.local_normal,
+                    delta,
+                ) {
+                    let new_tf = drag
+                        .start_tf
+                        .map(|tf| placement_with_local_shift(&tf, fe.local_shift));
+                    drag.hud = fe.label;
+                    doc.step_face_drag(fe.solid, new_tf);
+                }
+            }
+            return true;
+        }
+        if !alt {
+            return false;
+        }
+        let Some(start_world) = events.drag_started else {
+            return false;
+        };
+        let fr = doc.slice.state.frame();
+        let (u, v) = (fr.u, fr.v);
+        let depth = doc.scene.hiding.level.map_or(Depth::All, Depth::Level);
+        let Some((pk, face, world_normal)) =
+            pick::pick_slice_face(&doc.g, u, v, start_world, snap_radius, depth)
+        else {
+            return false;
+        };
+        let ep = pk.edit_path();
+        let Some((w2s, placement_opt)) = face_solid_frame(&doc.g, &ep, face.solid) else {
+            return false;
+        };
+        let orig_solid = doc.g.solids[face.solid as usize].solid.clone();
+        let local_point = w2s.apply(pk.point);
+        let local_normal = normalize(w2s.apply_dir(world_normal));
+        let Some(fe0) = apply_face_drag(&orig_solid, face.face, local_point, local_normal, 0.0) else {
+            return false;
+        };
+        doc.picked = Some(pk.clone());
+        if fe0.shifts_placement
+            && let Some(p) = placement_opt
+        {
+            let inst = doc.g.placement_instance_count(p);
+            let (vols, _) = doc.g.solid_usage(face.solid);
+            if inst > 1 || vols > 1 {
+                doc.shared_face_prompt = Some(format!(
+                    "Dragging this face shifts a shared volume ({inst} instances, {vols} volumes) — click Make unique first."
+                ));
+                return true;
+            }
+        }
+        let shift_p = fe0.shifts_placement.then_some(placement_opt).flatten();
+        let start_tf = shift_p.map(|p| doc.g.placements[p as usize].transform);
+        doc.begin_face_drag(face.solid, shift_p);
+        self.face_drag_slice = Some(FaceDragSlice {
+            orig_solid,
+            face_idx: face.face,
+            local_point,
+            local_normal,
+            start_world: pk.point,
+            world_normal: normalize(world_normal),
+            start_tf,
+            hud: fe0.label,
+        });
+        true
+    }
+
+    /// Draw live face-drag HUD in the 2D slice view.
+    pub fn overlay_face_slice(&self, response: &egui::Response, painter: &egui::Painter) {
+        if let Some(d) = &self.face_drag_slice
+            && !d.hud.is_empty()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            draw_hud_pill(painter, pos + egui::vec2(14.0, -18.0), &d.hud);
+        }
+    }
+}
+
+fn draw_hud_pill(painter: &egui::Painter, p: egui::Pos2, text: &str) {
+    let galley = painter.layout_no_wrap(
+        text.to_string(),
+        egui::FontId::monospace(12.0),
+        egui::Color32::WHITE,
+    );
+    let bg = egui::Rect::from_min_size(
+        p - egui::vec2(4.0, 2.0),
+        galley.size() + egui::vec2(8.0, 4.0),
+    );
+    painter.rect_filled(bg, 3.0, egui::Color32::from_black_alpha(200));
+    painter.galley(p, galley, egui::Color32::WHITE);
 }

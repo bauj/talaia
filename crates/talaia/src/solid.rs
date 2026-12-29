@@ -1534,3 +1534,6 @@ fn z_range(planes: &[ZPlane]) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests;
+
+pub mod face_drag;
+pub use face_drag::{FaceEdit, apply_face_drag, face_label};

@@ -793,10 +793,14 @@ impl ViewerApp {
                 if self.placement_gizmo.dragging()
                     || doc.is_dragging_placement()
                     || doc.is_dragging_solid()
+                    || doc.is_dragging_face()
                 {
                     self.placement_gizmo.cancel(doc);
                     doc.cancel_placement_drag();
                     doc.cancel_solid_drag();
+                    doc.cancel_face_drag();
+                } else if doc.shared_face_prompt.is_some() {
+                    doc.shared_face_prompt = None;
                 } else if doc.ruler_anchor.is_some() {
                     doc.ruler_anchor = None;
                 } else if doc.tool != Tool::Select {
@@ -952,7 +956,7 @@ impl ViewerApp {
                         };
                         ui.colored_label(
                             egui::Color32::from_rgb(255, 214, 128),
-                            format!("● {n} unsaved placement edit{plural}{suffix}"),
+                            format!("● {n} unsaved geometry edit{plural}{suffix}"),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Discard").clicked() {
@@ -971,6 +975,34 @@ impl ViewerApp {
                 });
             if let Some(err) = banner_err {
                 doc.messages.push(err);
+            }
+        }
+        // Prompt when Alt-dragging a placement-shifting face on a shared volume/solid.
+        if let Some(msg) = doc.shared_face_prompt.clone() {
+            let mut do_make_unique = false;
+            let mut dismiss = false;
+            let frame = egui::Frame::new()
+                .fill(egui::Color32::from_rgb(28, 60, 86))
+                .inner_margin(egui::Margin::symmetric(10, 4));
+            egui::Panel::top("shared_face_banner")
+                .frame(frame)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(egui::Color32::from_rgb(180, 230, 255), msg);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                            if ui.button("Make unique").clicked() {
+                                do_make_unique = true;
+                            }
+                        });
+                    });
+                });
+            if do_make_unique {
+                doc.make_unique_solid_picked();
+            } else if dismiss {
+                doc.shared_face_prompt = None;
             }
         }
         // Status bar.
@@ -1794,7 +1826,9 @@ fn view3d_ui(
             rect,
             ppp,
         };
-        placement_gizmo.input_3d(&proj, &response, doc) || cut_handles.input(&proj, &response, doc)
+        placement_gizmo.input_face_3d(&proj, &response, doc)
+            || placement_gizmo.input_3d(&proj, &response, doc)
+            || cut_handles.input(&proj, &response, doc)
     } else {
         false
     };
@@ -1885,8 +1919,9 @@ fn view3d_ui(
     doc.view3d.frame(&painter, rect, cam.clone(), look);
     // Cut outlines, 3D slice plane rectangle, and interactive handles.
     cut_handles.overlay(&proj, &response, doc, &painter);
-    // 3D placement move/rotate gizmo (when Move tool is active).
+    // 3D placement move/rotate gizmo (when Move tool is active) and Alt-drag face overlay.
     placement_gizmo.overlay_3d(&proj, &response, doc, &painter);
+    placement_gizmo.overlay_face_3d(&proj, &response, doc, &painter);
     // Found problem boxes and slice-seen overlap markers (when enabled).
     problems::draw_overlay(&proj, doc, &painter);
     // Ruler line, boundary ticks, and live preview.
@@ -2090,39 +2125,44 @@ fn slice_ui(
         doc.hovered = None;
         doc.ruler_slice_hover = None;
     }
-    match doc.tool {
-        Tool::Select => {
-            if let Some(p) = events.clicked {
-                doc.pick_slice(p, true);
-            }
-        }
-        Tool::Move => {
-            placement_gizmo.input_slice(&events, doc);
-        }
-        Tool::Ruler => match doc.ruler_mode {
-            RulerMode::TwoPoints => {
-                if let Some(p) = events.drag_started {
-                    doc.ruler_anchor = Some(p);
-                }
-                if let Some(p) = events.drag_stopped
-                    && let Some(a) = doc.ruler_anchor.take()
-                {
-                    doc.measure_ruler(a, p);
-                }
+    let slice_face_taken =
+        placement_gizmo.input_face_slice(&events, &response, snap_radius, doc);
+    placement_gizmo.overlay_face_slice(&response, &slice_painter);
+    if !slice_face_taken {
+        match doc.tool {
+            Tool::Select => {
                 if let Some(p) = events.clicked {
-                    if let Some(a) = doc.ruler_anchor.take() {
-                        doc.measure_ruler(a, p);
-                    } else {
+                    doc.pick_slice(p, true);
+                }
+            }
+            Tool::Move => {
+                placement_gizmo.input_slice(&events, doc);
+            }
+            Tool::Ruler => match doc.ruler_mode {
+                RulerMode::TwoPoints => {
+                    if let Some(p) = events.drag_started {
                         doc.ruler_anchor = Some(p);
                     }
+                    if let Some(p) = events.drag_stopped
+                        && let Some(a) = doc.ruler_anchor.take()
+                    {
+                        doc.measure_ruler(a, p);
+                    }
+                    if let Some(p) = events.clicked {
+                        if let Some(a) = doc.ruler_anchor.take() {
+                            doc.measure_ruler(a, p);
+                        } else {
+                            doc.ruler_anchor = Some(p);
+                        }
+                    }
                 }
-            }
-            RulerMode::Layers => {
-                if let Some(p) = events.clicked {
-                    doc.ruler_layers_slice(p, snap_radius);
+                RulerMode::Layers => {
+                    if let Some(p) = events.clicked {
+                        doc.ruler_layers_slice(p, snap_radius);
+                    }
                 }
-            }
-        },
+            },
+        }
     }
 }
 

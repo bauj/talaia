@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use talaia::check::{Check, CheckOptions, FixSuggestion, LocalCheck, REPORT_DEPTH};
-use talaia::draft::{DraftPatch, PlacementDraft, SolidDraft, SolidPatch};
+use talaia::draft::{DraftPatch, FaceDraft, PlacementDraft, SolidDraft, SolidPatch};
 use talaia::solid::Solid;
 use talaia::vec3::{dot, scale, sub};
 use talaia::view::short_name;
@@ -169,6 +169,21 @@ pub enum GeomEdit {
         solid_name: String,
         before: Box<Solid>,
         after: Box<Solid>,
+    },
+    /// Atomic solid-parameter + optional compensating placement shift (Alt-drag face edit
+    /// or one-sided parameter-shrinking suggestion).
+    EditFace {
+        solid: u32,
+        solid_name: String,
+        before_solid: Box<Solid>,
+        after_solid: Box<Solid>,
+        placement: Option<u32>,
+        mother_name: String,
+        physvol_index: usize,
+        node_name: String,
+        copy_number: i64,
+        before_tf: Option<Box<Affine>>,
+        after_tf: Option<Box<Affine>>,
     },
 }
 
@@ -506,6 +521,203 @@ impl SolidDraftSession {
     }
 }
 
+#[derive(Default)]
+struct FaceDraftSlot {
+    target: Option<(Solid, Option<Affine>)>,
+    commit: bool,
+    cancel: bool,
+}
+
+enum FaceDraftMsg {
+    Step {
+        g: Arc<Geometry>,
+        patch: SolidPatch,
+        solid: Solid,
+        tf: Option<Affine>,
+    },
+    Committed {
+        g: Arc<Geometry>,
+        patch: Option<SolidPatch>,
+        solid: Solid,
+        tf: Option<Affine>,
+    },
+    Reverted {
+        patch: SolidPatch,
+    },
+}
+
+/// Active background live-drag session owning a [`FaceDraft`].
+struct FaceDraftSession {
+    solid: u32,
+    placement: Option<u32>,
+    original_g: Arc<Geometry>,
+    original_solid: Solid,
+    original_tf: Option<Affine>,
+    latest_solid: Solid,
+    latest_tf: Option<Affine>,
+    slot: Arc<(Mutex<FaceDraftSlot>, Condvar)>,
+    rx: mpsc::Receiver<FaceDraftMsg>,
+}
+
+impl FaceDraftSession {
+    fn start(
+        g: Arc<Geometry>,
+        solid: u32,
+        placement: Option<u32>,
+        ctx: egui::Context,
+    ) -> FaceDraftSession {
+        let original_solid = g.solids[solid as usize].solid.clone();
+        let original_tf = placement.map(|p| g.placements[p as usize].transform);
+        let slot = Arc::new((Mutex::new(FaceDraftSlot::default()), Condvar::new()));
+        let s = slot.clone();
+        let (tx, rx) = mpsc::channel();
+        let g_bg = g.clone();
+        let orig_s = original_solid.clone();
+        std::thread::Builder::new()
+            .name("talaia-face-draft".into())
+            .spawn(move || {
+                let mut draft = FaceDraft::begin(&g_bg, solid, placement);
+                let mut cur_solid = orig_s;
+                let mut cur_tf = original_tf;
+                loop {
+                    let (target, commit, cancel) = {
+                        let (lock, cv) = &*s;
+                        let mut st = lock.lock().expect("face draft slot");
+                        loop {
+                            if st.cancel || st.commit || st.target.is_some() {
+                                let t = st.target.take();
+                                break (t, st.commit, st.cancel);
+                            }
+                            st = cv.wait(st).expect("face draft slot");
+                        }
+                    };
+                    if cancel {
+                        if let Ok(patch) = draft.revert() {
+                            let _ = tx.send(FaceDraftMsg::Reverted { patch });
+                        }
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let mut last_patch = None;
+                    if let Some((val, tf)) = target
+                        && let Ok(patch) = draft.set(val.clone(), tf)
+                    {
+                        cur_solid = val;
+                        if tf.is_some() {
+                            cur_tf = tf;
+                        }
+                        last_patch = Some(patch);
+                    }
+                    if commit {
+                        let g_final = Arc::new(draft.into_geometry());
+                        let _ = tx.send(FaceDraftMsg::Committed {
+                            g: g_final,
+                            patch: last_patch,
+                            solid: cur_solid,
+                            tf: cur_tf,
+                        });
+                        ctx.request_repaint();
+                        return;
+                    }
+                    if let Some(patch) = last_patch {
+                        let g_snap = Arc::new(draft.geometry().clone());
+                        if tx
+                            .send(FaceDraftMsg::Step {
+                                g: g_snap,
+                                patch,
+                                solid: cur_solid.clone(),
+                                tf: cur_tf,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            })
+            .expect("face draft thread");
+        FaceDraftSession {
+            solid,
+            placement,
+            original_g: g,
+            original_solid: original_solid.clone(),
+            original_tf,
+            latest_solid: original_solid,
+            latest_tf: original_tf,
+            slot,
+            rx,
+        }
+    }
+
+    fn set(&mut self, val: Solid, tf: Option<Affine>) {
+        self.latest_solid = val.clone();
+        if tf.is_some() {
+            self.latest_tf = tf;
+        }
+        let (lock, cv) = &*self.slot;
+        lock.lock().expect("face draft slot").target = Some((val, tf));
+        cv.notify_one();
+    }
+
+    fn poll_steps(&mut self) -> Option<(Arc<Geometry>, SolidPatch, Solid, Option<Affine>)> {
+        let mut latest = None;
+        while let Ok(msg) = self.rx.try_recv() {
+            if let FaceDraftMsg::Step {
+                g,
+                patch,
+                solid,
+                tf,
+            } = msg
+            {
+                latest = Some((g, patch, solid, tf));
+            }
+        }
+        latest
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn commit(self) -> Option<(Arc<Geometry>, Option<SolidPatch>, Solid, Option<Affine>)> {
+        {
+            let (lock, cv) = &*self.slot;
+            lock.lock().expect("face draft slot").commit = true;
+            cv.notify_one();
+        }
+        let mut last_step_patch = None;
+        while let Ok(msg) = self.rx.recv() {
+            match msg {
+                FaceDraftMsg::Step { patch, .. } => {
+                    last_step_patch = Some(patch);
+                }
+                FaceDraftMsg::Committed {
+                    g,
+                    patch,
+                    solid,
+                    tf,
+                } => {
+                    return Some((g, patch.or(last_step_patch), solid, tf));
+                }
+                FaceDraftMsg::Reverted { .. } => {}
+            }
+        }
+        None
+    }
+
+    fn cancel(self) -> Option<SolidPatch> {
+        {
+            let (lock, cv) = &*self.slot;
+            lock.lock().expect("face draft slot").cancel = true;
+            cv.notify_one();
+        }
+        while let Ok(msg) = self.rx.recv() {
+            if let FaceDraftMsg::Reverted { patch } = msg {
+                return Some(patch);
+            }
+        }
+        None
+    }
+}
+
 pub struct Document {
     pub path: PathBuf,
     pub reader: Reader,
@@ -538,6 +750,9 @@ pub struct Document {
     redo_order: Vec<UndoEntry>,
     draft: Option<DraftSession>,
     solid_draft: Option<SolidDraftSession>,
+    face_draft: Option<FaceDraftSession>,
+    /// Shown when the user Alt-drags a placement-shifting face on a shared volume/solid.
+    pub shared_face_prompt: Option<String>,
     pub gizmo_frame: GizmoFrame,
     backend_choice: BackendChoice,
     adapter: Option<wgpu::Adapter>,
@@ -671,6 +886,8 @@ impl Document {
             redo_order: Vec::new(),
             draft: None,
             solid_draft: None,
+            face_draft: None,
+            shared_face_prompt: None,
             gizmo_frame: GizmoFrame::Mother,
             backend_choice: choice,
             adapter,
@@ -728,6 +945,18 @@ impl Document {
         }
         if let Some(d) = &mut self.solid_draft
             && let Some((g, patch, _)) = d.poll_steps()
+        {
+            self.apply_live_geometry(
+                g,
+                Some(GpuPatch::Solid {
+                    patch,
+                    commit: false,
+                }),
+                true,
+            );
+        }
+        if let Some(d) = &mut self.face_draft
+            && let Some((g, patch, _, _)) = d.poll_steps()
         {
             self.apply_live_geometry(
                 g,
@@ -988,6 +1217,11 @@ impl Document {
         self.solid_draft.is_some()
     }
 
+    /// Whether a live Alt-drag face edit is currently in flight.
+    pub fn is_dragging_face(&self) -> bool {
+        self.face_draft.is_some()
+    }
+
     /// Begin a live-drag draft for placement `p`.
     pub fn begin_placement_drag(&mut self, p: u32) {
         if self.draft.is_some() {
@@ -996,6 +1230,10 @@ impl Document {
         if self.solid_draft.is_some() {
             self.cancel_solid_drag();
         }
+        if self.face_draft.is_some() {
+            self.cancel_face_drag();
+        }
+        self.shared_face_prompt = None;
         if (p as usize) >= self.g.placements.len() {
             return;
         }
@@ -1147,6 +1385,185 @@ impl Document {
         }
     }
 
+    /// Begin a live Alt-drag face edit on `solid` (and optionally `placement`).
+    pub fn begin_face_drag(&mut self, solid: u32, placement: Option<u32>) {
+        if self.draft.is_some() {
+            self.cancel_placement_drag();
+        }
+        if self.solid_draft.is_some() {
+            self.cancel_solid_drag();
+        }
+        if self.face_draft.is_some() {
+            self.cancel_face_drag();
+        }
+        self.shared_face_prompt = None;
+        if (solid as usize) >= self.g.solids.len() {
+            return;
+        }
+        if let Some(p) = placement
+            && (p as usize) >= self.g.placements.len()
+        {
+            return;
+        }
+        self.face_draft = Some(FaceDraftSession::start(
+            self.g.clone(),
+            solid,
+            placement,
+            self.ctx.clone(),
+        ));
+    }
+
+    /// Update the active face drag to `(value, placement_tf)`.
+    pub fn step_face_drag(&mut self, value: Solid, placement_tf: Option<Affine>) {
+        if let Some(d) = &mut self.face_draft {
+            d.set(value, placement_tf);
+        }
+    }
+
+    /// Commit the active face drag as one atomic undoable edit.
+    pub fn commit_face_drag(&mut self, label: Option<String>) {
+        let Some(d) = self.face_draft.take() else {
+            return;
+        };
+        let s = d.solid;
+        let p_opt = d.placement;
+        let before_solid = d.original_solid.clone();
+        let before_tf = d.original_tf;
+        let unchanged = d.latest_solid == before_solid && d.latest_tf == before_tf;
+        if unchanged {
+            let orig_g = d.original_g.clone();
+            if let Some(patch) = d.cancel() {
+                self.apply_live_geometry(
+                    orig_g,
+                    Some(GpuPatch::Solid {
+                        patch,
+                        commit: false,
+                    }),
+                    false,
+                );
+            }
+            return;
+        }
+        if let Some((g_final, patch, after_solid, after_tf)) = d.commit() {
+            let gp = patch.map(|patch| GpuPatch::Solid {
+                patch,
+                commit: true,
+            });
+            self.apply_live_geometry(g_final, gp, false);
+            let sname = self.g.solids[s as usize].name.clone();
+            let (mother_name, physvol_index, node_name, copy_number) = p_opt
+                .map(|p| placement_mother_info(&self.g, p))
+                .unwrap_or_else(|| (String::new(), 0, String::new(), 0));
+            let name = label.unwrap_or_else(|| format!("resize {}", short_name(&sname)));
+            self.push_geom_edit(
+                GeomEdit::EditFace {
+                    solid: s,
+                    solid_name: sname,
+                    before_solid: Box::new(before_solid),
+                    after_solid: Box::new(after_solid),
+                    placement: p_opt,
+                    mother_name,
+                    physvol_index,
+                    node_name,
+                    copy_number,
+                    before_tf: before_tf.map(Box::new),
+                    after_tf: after_tf.map(Box::new),
+                },
+                name,
+            );
+            if let Some(p) = p_opt.or_else(|| {
+                self.picked
+                    .as_ref()
+                    .and_then(|pk| pk.edit_path().last().copied())
+            }) {
+                self.refresh_mother_for_placement(p);
+            }
+        }
+    }
+
+    /// Cancel the active face drag and restore the original geometry & GPU octrees.
+    pub fn cancel_face_drag(&mut self) {
+        let Some(d) = self.face_draft.take() else {
+            return;
+        };
+        let orig_g = d.original_g.clone();
+        if let Some(patch) = d.cancel() {
+            self.apply_live_geometry(
+                orig_g,
+                Some(GpuPatch::Solid {
+                    patch,
+                    commit: false,
+                }),
+                false,
+            );
+        }
+    }
+
+    /// Apply a discrete atomic face edit (solid parameter + optional compensating
+    /// placement transform), e.g. from a one-click parameter-shrinking suggestion.
+    pub fn apply_face_edit(
+        &mut self,
+        solid: u32,
+        value: Solid,
+        placement: Option<(u32, Affine)>,
+        label: String,
+    ) {
+        if (solid as usize) >= self.g.solids.len() {
+            return;
+        }
+        let before_solid = self.g.solids[solid as usize].solid.clone();
+        let p_opt = placement.map(|(p, _)| p);
+        let before_tf = p_opt.map(|p| self.g.placements[p as usize].transform);
+        let after_tf = placement.map(|(_, tf)| tf);
+        if before_solid == value && before_tf == after_tf {
+            return;
+        }
+        let mut draft = FaceDraft::begin(&self.g, solid, p_opt);
+        let patch = match draft.set(value.clone(), after_tf) {
+            Ok(p) => p,
+            Err(why) => {
+                self.messages.push(format!("invalid solid edit: {why}"));
+                return;
+            }
+        };
+        let new_g = Arc::new(draft.into_geometry());
+        self.apply_live_geometry(
+            new_g,
+            Some(GpuPatch::Solid {
+                patch,
+                commit: true,
+            }),
+            false,
+        );
+        let sname = self.g.solids[solid as usize].name.clone();
+        let (mother_name, physvol_index, node_name, copy_number) = p_opt
+            .map(|p| placement_mother_info(&self.g, p))
+            .unwrap_or_else(|| (String::new(), 0, String::new(), 0));
+        self.push_geom_edit(
+            GeomEdit::EditFace {
+                solid,
+                solid_name: sname,
+                before_solid: Box::new(before_solid),
+                after_solid: Box::new(value),
+                placement: p_opt,
+                mother_name,
+                physvol_index,
+                node_name,
+                copy_number,
+                before_tf: before_tf.map(Box::new),
+                after_tf: after_tf.map(Box::new),
+            },
+            label,
+        );
+        if let Some(p) = p_opt.or_else(|| {
+            self.picked
+                .as_ref()
+                .and_then(|pk| pk.edit_path().last().copied())
+        }) {
+            self.refresh_mother_for_placement(p);
+        }
+    }
+
     /// Apply a single discrete solid parameter edit (e.g. typed in the inspector).
     pub fn set_solid(&mut self, solid: u32, value: Solid) {
         if (solid as usize) >= self.g.solids.len() {
@@ -1284,6 +1701,10 @@ impl Document {
         if self.solid_draft.is_some() {
             self.cancel_solid_drag();
         }
+        if self.face_draft.is_some() {
+            self.cancel_face_drag();
+        }
+        self.shared_face_prompt = None;
         let Some(pk) = &self.picked else {
             return;
         };
@@ -1403,6 +1824,9 @@ impl Document {
         if self.solid_draft.is_some() {
             self.commit_solid_drag();
         }
+        if self.face_draft.is_some() {
+            self.commit_face_drag(None);
+        }
         let target = dest.unwrap_or_else(|| self.default_save_path());
         let active: Vec<&GeomEdit> = self
             .undo_order
@@ -1460,6 +1884,29 @@ impl Document {
                                 solid: solid_name.clone(),
                                 value: (**after).clone(),
                             });
+                        }
+                        GeomEdit::EditFace {
+                            solid_name,
+                            after_solid,
+                            placement,
+                            mother_name,
+                            physvol_index,
+                            after_tf,
+                            ..
+                        } => {
+                            gdml_edits.push(GdmlEdit::SetSolid {
+                                solid: solid_name.clone(),
+                                value: (**after_solid).clone(),
+                            });
+                            if placement.is_some()
+                                && let Some(tf) = after_tf
+                            {
+                                gdml_edits.push(GdmlEdit::SetPlacement {
+                                    mother: mother_name.clone(),
+                                    physvol_index: *physvol_index,
+                                    transform: **tf,
+                                });
+                            }
                         }
                     }
                 }
@@ -1531,6 +1978,35 @@ impl Document {
                                 new_solid: RootSolid::from_solid(after)?,
                             });
                         }
+                        GeomEdit::EditFace {
+                            solid_name,
+                            before_solid,
+                            after_solid,
+                            placement,
+                            mother_name,
+                            node_name,
+                            copy_number,
+                            before_tf,
+                            after_tf,
+                            ..
+                        } => {
+                            root_edits.push(RootEdit::SetSolid {
+                                solid: solid_name.clone(),
+                                old_solid: RootSolid::from_solid(before_solid)?,
+                                new_solid: RootSolid::from_solid(after_solid)?,
+                            });
+                            if placement.is_some()
+                                && let (Some(btf), Some(atf)) = (before_tf, after_tf)
+                            {
+                                root_edits.push(RootEdit::MovePlacement {
+                                    mother: mother_name.clone(),
+                                    node: node_name.clone(),
+                                    copy: *copy_number,
+                                    old_matrix: RootMatrix::from_affine(btf),
+                                    new_matrix: RootMatrix::from_affine(atf),
+                                });
+                            }
+                        }
                     }
                 }
                 let source_name = self
@@ -1572,6 +2048,10 @@ impl Document {
         if self.solid_draft.is_some() {
             self.cancel_solid_drag();
         }
+        if self.face_draft.is_some() {
+            self.cancel_face_drag();
+        }
+        self.shared_face_prompt = None;
         if !self.is_dirty() {
             return;
         }
@@ -1647,6 +2127,45 @@ impl Document {
                         .as_ref()
                         .and_then(|pk| pk.edit_path().last().copied())
                     {
+                        self.refresh_mother_for_placement(p);
+                    }
+                }
+            }
+            GeomEdit::EditFace {
+                solid,
+                before_solid,
+                after_solid,
+                placement,
+                before_tf,
+                after_tf,
+                ..
+            } => {
+                let val = if forward {
+                    (**after_solid).clone()
+                } else {
+                    (**before_solid).clone()
+                };
+                let tf = if forward {
+                    after_tf.as_deref().copied()
+                } else {
+                    before_tf.as_deref().copied()
+                };
+                let mut draft = FaceDraft::begin(&self.g, *solid, *placement);
+                if let Ok(patch) = draft.set(val, tf) {
+                    let new_g = Arc::new(draft.into_geometry());
+                    self.apply_live_geometry(
+                        new_g,
+                        Some(GpuPatch::Solid {
+                            patch,
+                            commit: true,
+                        }),
+                        false,
+                    );
+                    if let Some(p) = placement.or_else(|| {
+                        self.picked
+                            .as_ref()
+                            .and_then(|pk| pk.edit_path().last().copied())
+                    }) {
                         self.refresh_mother_for_placement(p);
                     }
                 }
@@ -2351,6 +2870,7 @@ impl Document {
             },
             world_box,
             normal: None,
+            face: None,
         });
         self.refresh_local_check(true);
     }
