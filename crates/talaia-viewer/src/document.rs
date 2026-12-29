@@ -762,6 +762,8 @@ pub struct Document {
     pub max_depth: u32,
     /// What views frame: the box around the world's daughters.
     pub region: Aabb,
+    /// Cached world bounding box of the currently active `isolate` rule, if any.
+    pub isolated_box: Option<Aabb>,
     pub scene: Scene,
     /// Views saved by name (persisted in the view file, not undoable).
     pub views: Vec<SavedView>,
@@ -909,6 +911,7 @@ impl Document {
             orbit: Orbit::fit(&region, 1.5),
             max_depth,
             region,
+            isolated_box: None,
             saved_g,
             saved_geom_len: Some(0),
             saved_geom_edits: Vec::new(),
@@ -1056,7 +1059,12 @@ impl Document {
         }
         if let Some(boxed) = self.framer.latest() {
             match boxed {
-                Some(b) => self.frame_box_pending = Some(b),
+                Some(b) => {
+                    if self.scene.hiding.isolate.is_some() {
+                        self.isolated_box = Some(b);
+                    }
+                    self.frame_box_pending = Some(b);
+                }
                 None => self.messages.push("selection has no finite box to frame".into()),
             }
         }
@@ -2475,6 +2483,9 @@ impl Document {
     }
 
     fn sync_hiding(&mut self) {
+        if self.scene.hiding.isolate.is_none() {
+            self.isolated_box = None;
+        }
         match self.scene.hiding.compile(&self.g) {
             Ok(compiled) => {
                 self.compiled_hiding = Arc::new(compiled);
@@ -3005,6 +3016,30 @@ impl Document {
     /// Frame the region in the 3D view for an image of `aspect`.
     pub fn fit_3d(&mut self, aspect: f64) {
         self.orbit = Orbit::fit(&self.region, aspect);
+    }
+
+    /// Bounding box of the active isolated zone when isolating, else the full detector
+    /// region.
+    pub fn active_region(&self) -> Aabb {
+        if self.scene.hiding.isolate.is_some()
+            && let Some(b) = self
+                .isolated_box
+                .or_else(|| self.picked.as_ref().and_then(|p| p.world_box))
+                .filter(|b| !b.is_empty() && b.is_finite())
+        {
+            return b;
+        }
+        self.region
+    }
+
+    /// Default center / axis point for new sections (plane, wedge, radial slice): the
+    /// center of the isolated zone when isolating, else [`cuts::default_axis_point`].
+    pub fn section_center(&self) -> Vec3 {
+        if self.scene.hiding.isolate.is_some() {
+            self.active_region().center()
+        } else {
+            cuts::default_axis_point(&self.region)
+        }
     }
 
     /// Start an overlap/protrusion check on a background thread.

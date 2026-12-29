@@ -129,19 +129,22 @@ pub fn wedge_facing(doc: &Document, axis_point: Vec3) -> CutState {
 /// A section box keeping only the picked volume's box (with a small margin), or the
 /// middle half of the model.
 pub fn section_box(doc: &Document) -> CutState {
-    let r = &doc.region;
-    let b = doc
-        .picked
-        .as_ref()
-        .and_then(|p| p.world_box)
-        .filter(|b| !b.is_empty() && b.is_finite())
-        .unwrap_or_else(|| {
-            let c = r.center();
-            Aabb {
-                lo: [0, 1, 2].map(|k| c[k] - 0.25 * (r.hi[k] - r.lo[k])),
-                hi: [0, 1, 2].map(|k| c[k] + 0.25 * (r.hi[k] - r.lo[k])),
-            }
-        });
+    let r = doc.active_region();
+    let b = if doc.scene.hiding.isolate.is_some() {
+        r
+    } else {
+        doc.picked
+            .as_ref()
+            .and_then(|p| p.world_box)
+            .filter(|b| !b.is_empty() && b.is_finite())
+            .unwrap_or_else(|| {
+                let c = r.center();
+                Aabb {
+                    lo: [0, 1, 2].map(|k| c[k] - 0.25 * (r.hi[k] - r.lo[k])),
+                    hi: [0, 1, 2].map(|k| c[k] + 0.25 * (r.hi[k] - r.lo[k])),
+                }
+            })
+    };
     let pad = 0.02 * (0..3).map(|k| b.hi[k] - b.lo[k]).fold(0.0, f64::max);
     CutState::Box {
         lo: b.lo.map(|x| x - pad),

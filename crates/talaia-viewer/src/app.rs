@@ -1521,13 +1521,16 @@ fn section_menu_ui(ui: &mut egui::Ui, doc: &mut Document) {
     let mut select_cut: Option<Option<usize>> = None;
 
     ui.horizontal_wrapped(|ui| {
-        let focus = doc
-            .picked
-            .as_ref()
-            .map_or(doc.region.center(), |p| p.point);
+        let focus = if doc.scene.hiding.isolate.is_some() {
+            doc.section_center()
+        } else {
+            doc.picked
+                .as_ref()
+                .map_or(doc.region.center(), |p| p.point)
+        };
         if ui
             .button("+ plane")
-            .on_hover_text("Through the picked point (or centre), cutting away the side facing you")
+            .on_hover_text("Through the isolated zone centre (or picked point), cutting away the side facing you")
             .clicked()
         {
             add_cut = Some(cuts::plane_facing(doc, focus));
@@ -1537,7 +1540,7 @@ fn section_menu_ui(ui: &mut egui::Ui, doc: &mut Document) {
             .on_hover_text("A quarter wedge about z, open towards you")
             .clicked()
         {
-            let p = cuts::default_axis_point(&doc.region);
+            let p = doc.section_center();
             add_cut = Some(cuts::wedge_facing(doc, p));
         }
         if ui
@@ -2014,7 +2017,7 @@ fn slice_ui(
             .clicked()
             && !is_radial
         {
-            let p = cuts::default_axis_point(&doc.region);
+            let p = doc.section_center();
             doc.slice.set_radial(Radial::about_z(p, 0.0), aspect);
         }
         let (lo, hi) = doc.slice.at_range();
@@ -2288,7 +2291,7 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
             ui.close();
         }
         if ui.button("Radial slice through here").clicked() {
-            let axis_pt = cuts::default_axis_point(&doc.region);
+            let axis_pt = doc.section_center();
             let aspect = doc.slice.last_aspect;
             doc.slice.radial_through(p, axis_pt, aspect);
             ui.close();
