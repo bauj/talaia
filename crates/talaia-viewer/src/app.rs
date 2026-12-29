@@ -1104,6 +1104,9 @@ impl ViewerApp {
                         inspector::Asked::IsolateVolume(name) => {
                             doc.apply(Edit::Isolate(Some(Rule::Volumes(vec![name]))));
                         }
+                        inspector::Asked::IsolateVolumes(names) => {
+                            doc.apply(Edit::Isolate(Some(Rule::Volumes(names))));
+                        }
                         inspector::Asked::GhostVolume(name) => {
                             doc.apply(Edit::GhostRule(Rule::Volumes(vec![name])));
                         }
@@ -2072,9 +2075,9 @@ fn slice_ui(
 
 fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
     let target = doc.context_target.clone();
-    if let Some(pk) = &target
-        && let Some(v) = pk.volume(&doc.g)
-    {
+    let target_v = target.as_ref().and_then(|pk| pk.volume(&doc.g));
+    let picked_v = doc.picked.as_ref().and_then(|pk| pk.volume(&doc.g));
+    if let Some(v) = target_v {
         let (vname, mname) = {
             let vol = &doc.g.volumes[v as usize];
             let mname = match vol.kind {
@@ -2097,6 +2100,16 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
         {
             doc.apply(Edit::Isolate(Some(Rule::Volumes(vec![vname.clone()]))));
             ui.close();
+        }
+        if let Some(pv) = picked_v
+            && pv != v
+        {
+            let pvname = doc.g.volumes[pv as usize].name.clone();
+            let pshort = short_name(&pvname).to_string();
+            if ui.button(format!("Isolate selected {pshort}")).clicked() {
+                doc.apply(Edit::Isolate(Some(Rule::Volumes(vec![pvname]))));
+                ui.close();
+            }
         }
         if doc.compiled_hiding.is_ghost(v) {
             if ui.button(format!("Unghost {short}")).clicked() {

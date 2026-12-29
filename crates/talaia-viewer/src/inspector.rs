@@ -22,6 +22,8 @@ pub enum Asked {
     HideVolume(String),
     /// Isolate this volume and everything inside it.
     IsolateVolume(String),
+    /// Isolate a set of volumes together (e.g. an overlapping pair or local problem).
+    IsolateVolumes(Vec<String>),
     /// Make this volume a semi-transparent ghost shell.
     GhostVolume(String),
     /// Stop drawing this volume as a ghost shell.
@@ -107,12 +109,17 @@ pub fn ui(
             if l.status == Status::Overlap && !l.involved.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("Select:").small().weak());
+                    let mut all_names: Vec<String> = Vec::new();
                     for rel in &l.involved {
                         let Some(&leaf_p) = rel.last() else {
                             continue;
                         };
                         let pl = &g.placements[leaf_p as usize];
-                        let vname = short_name(&g.volumes[pl.volume as usize].name);
+                        let full = &g.volumes[pl.volume as usize].name;
+                        if !all_names.contains(full) {
+                            all_names.push(full.clone());
+                        }
+                        let vname = short_name(full);
                         let lbl = format!("{vname} [{}]", pl.copy_number);
                         if ui
                             .small_button(lbl)
@@ -123,6 +130,14 @@ pub fn ui(
                             path.extend_from_slice(rel);
                             asked = Some(Asked::PickPath(path, Some(pk.point)));
                         }
+                    }
+                    if !all_names.is_empty()
+                        && ui
+                            .small_button("Isolate overlap")
+                            .on_hover_text("Show only the overlapping volumes in 3D and slice")
+                            .clicked()
+                    {
+                        asked = Some(Asked::IsolateVolumes(all_names));
                     }
                 });
             }
@@ -422,15 +437,41 @@ pub fn ui(
                     );
                 } else {
                     let n = chk.problems.len();
-                    ui.colored_label(
-                        crate::problems::OVERLAP_COLOUR,
-                        format!(
-                            "⚠ {n} local problem{}",
-                            if n == 1 { "" } else { "s" }
-                        ),
-                    );
+                    let self_vol_name = g.volumes[pl.volume as usize].name.clone();
+                    let mut all_prob_vols = vec![self_vol_name.clone()];
+                    for prob in &chk.problems {
+                        let partner = match prob.kind {
+                            LocalProblemKind::Overlap { other_volume, .. } => other_volume,
+                            LocalProblemKind::Protrusion => prob.mother,
+                            LocalProblemKind::DaughterProtrusion {
+                                daughter_volume, ..
+                            } => daughter_volume,
+                        };
+                        let pname = &g.volumes[partner as usize].name;
+                        if !all_prob_vols.contains(pname) {
+                            all_prob_vols.push(pname.clone());
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            crate::problems::OVERLAP_COLOUR,
+                            format!(
+                                "⚠ {n} local problem{}",
+                                if n == 1 { "" } else { "s" }
+                            ),
+                        );
+                        if ui
+                            .small_button("Isolate problem")
+                            .on_hover_text(
+                                "Show only the volumes involved in these local problems",
+                            )
+                            .clicked()
+                        {
+                            asked = Some(Asked::IsolateVolumes(all_prob_vols));
+                        }
+                    });
                     for prob in chk.problems.iter().take(4) {
-                        let (desc, col, target_path) = match prob.kind {
+                        let (desc, col, target_path, partner_v) = match prob.kind {
                             LocalProblemKind::Overlap {
                                 other_volume,
                                 other_placement,
@@ -451,12 +492,14 @@ pub fn ui(
                                     ),
                                     crate::problems::OVERLAP_COLOUR,
                                     tp,
+                                    other_volume,
                                 )
                             }
                             LocalProblemKind::Protrusion => (
                                 format!("protrudes mother ({:.2} mm)", prob.depth),
                                 crate::problems::PROTRUSION_COLOUR,
                                 prefix_to_volume(g, &edit_path, prob.mother),
+                                prob.mother,
                             ),
                             LocalProblemKind::DaughterProtrusion {
                                 daughter_volume,
@@ -476,23 +519,34 @@ pub fn ui(
                                     ),
                                     crate::problems::PROTRUSION_COLOUR,
                                     tp,
+                                    daughter_volume,
                                 )
                             }
                         };
-                        let resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!("  • {desc}")).small().color(col),
-                            )
-                            .sense(egui::Sense::click()),
-                        );
-                        if let Some(tp) = target_path {
-                            let resp = resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Click to select this volume");
-                            if resp.clicked() {
-                                asked = Some(Asked::PickPath(tp, prob.world_point));
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("  • {desc}")).small().color(col),
+                                )
+                                .sense(egui::Sense::click()),
+                            );
+                            if let Some(tp) = target_path {
+                                let resp = resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Click to select this volume");
+                                if resp.clicked() {
+                                    asked = Some(Asked::PickPath(tp, prob.world_point));
+                                }
                             }
-                        }
+                            if n > 1 && ui.small_button("Iso").on_hover_text("Isolate just these two volumes").clicked() {
+                                let mut pair = vec![self_vol_name.clone()];
+                                let pn = g.volumes[partner_v as usize].name.clone();
+                                if !pair.contains(&pn) {
+                                    pair.push(pn);
+                                }
+                                asked = Some(Asked::IsolateVolumes(pair));
+                            }
+                        });
                     }
                     if !local_fixes.is_empty() {
                         ui.add_space(2.0);
