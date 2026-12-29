@@ -11,10 +11,15 @@ A fast, exact CSG geometry engine, overlap checker, renderer, and interactive vi
   - **ROOT** (`TGeoManager`) via a small PyROOT exporter (`tools/root-export/export.py`) to Talaia's versioned `.talaia.json` format (`talaia-root`), preserving `MANY` flags, raw shapes, and `TGeoMaterial` or `TGeoMedium` naming (`--root-materials`). The viewer can also open `.root` files directly when PyROOT is available.
 - **Exact geometry queries:** point location (`locate`), ray tracing (`trace`), exact 2D cross-sections (`slice`), tight instance bounding boxes (`bbox`), and selection rules.
 - **Overlap & protrusion checking (`check`):** deterministic line-lattice and edge-based checks, tested against ROOT's `TGeoChecker` on full detector geometries (ATLAS, ALICE, D0).
-- **3D rendering (`render`):** exact CPU ray caster and fast `wgpu`/WGSL GPU ray tracer (Vulkan / Metal / D3D12), with flat or physically shaded material looks (`--colour realistic`) inferred from elemental composition.
-- **Interactive viewer (`talaia-viewer`):** `egui` desktop app with side-by-side 3D and exact 2D axis/radial slice views, GPU G-buffer display stack with camera reprojection, picking/inspector, Find/Materials/Problems/Places sidebar, hide/isolate/level/air rules, cutaways (planes, wedges, section box, cut-at-slice) with 3D handles, background overlap checks & 3D problem overlay, two-point and through-layers ruler with CSV export, named saved views, pins, portable `.view.json` view files (`--state`), and undo/redo.
+- **3D rendering (`render`):** exact CPU ray caster and fast `wgpu`/WGSL GPU ray tracer (Vulkan / Metal / D3D12), with flat or physically shaded material looks (`--colour realistic`) inferred from elemental composition and semi-transparent ghost shells (`--ghost`).
+- **Interactive viewer (`talaia-viewer`):** `egui` desktop app with side-by-side 3D and exact 2D axis/radial slice views, live `CPU | GPU` backend switching, GPU G-buffer display stack with camera reprojection, picking/inspector, Find/Materials/Problems/Places sidebar, hide/isolate/ghost/level/air rules, cutaways (planes, wedges with 3D axis move & rotation handles, section box, cut-at-slice), moveable 3D XYZ triad widget in both views, background overlap checks & 3D problem overlay, two-point and through-layers ruler with CSV export, named saved views, pins, portable `.view.json` view files (`--state`), and unified undo/redo.
+- **Interactive geometry editing & write-back:**
+  - **Live placement editing:** 3D move/rotate gizmo (`T`, Mother/Local frame), 2D slice drag, Inspector numeric fields, and **Make unique** (cloning the minimal shared mother chain along a placement path).
+  - **Live solid editing:** Inspector parameter editing for all 18 primitive kinds, **Alt-drag face editing** in 3D and 2D slice (updating solid parameters + compensating placement shift atomically), and **boolean tree inspection & operand editing** (operand transforms in Inspector & 3D gizmo + inline operand primitive editing) — all patched directly into GPU pool slack with zero re-upload and zero shader recompile.
+  - **Overlap-breaking workflow:** live local overlap/protrusion checks during drags (including daughter protrusions when shrinking a mother), pre-verified one-click **Move** and **Resize/Trim/Grow** fix suggestions, auto-ghosted partner isolation, and automatic background mother re-check.
+  - **Write-back:** lossless byte-span GDML patching (preserving comments, formatting, units, and `<define>`) and portable ROOT `.edits.json` + PyROOT applier (`tools/root-export/apply.py`), with Save/Discard tracking.
 
-**Planned next:** ghost shading, live geometry editing with GDML/ROOT write-back, and tally/score overlays.
+**Planned next:** incremental cache rebuilds with byte identity, viewer UI remake, and tally/score overlays.
 
 ## Quick start
 
@@ -68,7 +73,7 @@ Other subcommands: `locate`, `trace`, `bbox`, `materials`. Run `talaia --help` o
 | `crates/talaia-cli` | `talaia` command-line tool |
 | `crates/talaia-viewer` | `talaia-viewer` interactive desktop app (`egui` + `wgpu`) |
 | `crates/talaia-oracle` | Shared test harness comparing against ROOT |
-| `tools/root-export` | PyROOT exporter (`export.py`) |
+| `tools/root-export` | PyROOT exporter (`export.py`) and edit applier (`apply.py`) |
 | `docs/design.md` | Architecture, conventions, benchmarks, and roadmap |
 
 ## Tests
