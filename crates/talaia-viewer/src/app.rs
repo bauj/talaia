@@ -2133,6 +2133,7 @@ fn slice_ui(
     response.context_menu(|ui| view_context_menu(ui, doc));
     let mpp = doc.slice.state.width / response.rect.width().max(1.0) as f64;
     let snap_radius = (16.0 * mpp).max(1e-3);
+    let alt_down = ui.input(|i| i.modifiers.alt);
     if let Some(p) = events.hovered {
         doc.pick_slice(p, false);
         if doc.tool == Tool::Ruler && doc.ruler_mode == RulerMode::Layers {
@@ -2140,13 +2141,27 @@ fn slice_ui(
         } else {
             doc.ruler_slice_hover = None;
         }
+        if alt_down && !doc.is_dragging_face() {
+            doc.probe_face_slice(p, snap_radius);
+        } else if !alt_down {
+            doc.face_slice_hover = None;
+        }
     } else if matches!(doc.hovered, Some((Where::Slice, _))) {
         doc.hovered = None;
         doc.ruler_slice_hover = None;
+        doc.face_slice_hover = None;
+    } else if !alt_down {
+        doc.face_slice_hover = None;
     }
     let slice_face_taken =
         placement_gizmo.input_face_slice(&events, &response, snap_radius, doc);
-    placement_gizmo.overlay_face_slice(&response, &slice_painter);
+    placement_gizmo.overlay_face_slice(
+        &doc.slice.state,
+        response.rect,
+        &response,
+        doc,
+        &slice_painter,
+    );
     if !slice_face_taken {
         match doc.tool {
             Tool::Select => {

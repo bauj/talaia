@@ -847,9 +847,12 @@ pub struct Document {
     pub ruler_note: Option<String>,
     /// Snapped slice boundary `(point, inward_normal)` under the cursor in Layers mode.
     pub ruler_slice_hover: Option<(Vec3, Vec3)>,
+    /// Snapped slice face `(point, outward_normal, label)` under the cursor while Alt is held.
+    pub face_slice_hover: Option<(Vec3, Vec3, String)>,
     ruler_worker: Latest<Result<Ruler, String>>,
     ruler_anchor_worker: Latest<Option<Vec3>>,
     ruler_probe_worker: Latest<Option<(Vec3, Vec3)>>,
+    face_slice_probe_worker: Latest<Option<(Vec3, Vec3, String)>>,
     /// News for the status bar.
     pub messages: Vec<String>,
     /// Fit the 3D view at the next frame (its size is known only then).
@@ -959,9 +962,11 @@ impl Document {
             ruler_anchor: None,
             ruler_note: None,
             ruler_slice_hover: None,
+            face_slice_hover: None,
             ruler_worker: Latest::new("ruler", Some(ctx.clone())),
             ruler_anchor_worker: Latest::new("ruler-anchor", Some(ctx.clone())),
             ruler_probe_worker: Latest::new("ruler-probe", Some(ctx.clone())),
+            face_slice_probe_worker: Latest::new("face-slice-probe", Some(ctx.clone())),
             messages,
             fit_pending: true,
             frame_box_pending: None,
@@ -1071,6 +1076,9 @@ impl Document {
         }
         if let Some(probed) = self.ruler_probe_worker.latest() {
             self.ruler_slice_hover = probed;
+        }
+        if let Some(probed) = self.face_slice_probe_worker.latest() {
+            self.face_slice_hover = probed;
         }
         if let Some(infos) = self.pin_worker.latest()
             && infos.len() == self.scene.pins.len()
@@ -2848,6 +2856,24 @@ impl Document {
         let depth = self.compiled_hiding.depth();
         self.ruler_probe_worker
             .send(move || ruler::slice_boundary_at(&g, &frame, p, radius, depth));
+    }
+
+    /// Probe the nearest solid face in the 2D slice for Alt-hover face-drag preview.
+    pub fn probe_face_slice(&self, p: Vec3, radius: f64) {
+        let g = self.g.clone();
+        let frame = self.slice.frame();
+        let depth = self.compiled_hiding.depth();
+        self.face_slice_probe_worker.send(move || {
+            let (pk, face, world_normal) =
+                pick::pick_slice_face(&g, frame.u, frame.v, p, radius, depth)?;
+            let ep = pk.edit_path();
+            let (w2s, _) = crate::edit::face_solid_frame(&g, &ep, face.solid)?;
+            let s = &g.solids[face.solid as usize].solid;
+            let lp = w2s.apply(pk.point);
+            let ln = talaia::vec3::normalize(w2s.apply_dir(world_normal));
+            let lbl = talaia::solid::face_label(s, face.face, lp, ln)?;
+            Some((pk.point, world_normal, lbl))
+        });
     }
 
     /// Reverse the normal direction of an active `Layers` ruler and re-measure.

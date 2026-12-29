@@ -118,7 +118,7 @@ fn find_operand_transform(g: &Geometry, root: u32, target: u32) -> Option<Affine
 
 /// Resolve `(world_to_solid, optional_placement_for_shift)` for face `face_solid` hit on
 /// instance `path`.
-fn face_solid_frame(
+pub(crate) fn face_solid_frame(
     g: &Geometry,
     path: &[u32],
     face_solid: u32,
@@ -975,13 +975,58 @@ impl PlacementGizmo {
         true
     }
 
-    /// Draw live face-drag HUD in the 2D slice view.
-    pub fn overlay_face_slice(&self, response: &egui::Response, painter: &egui::Painter) {
-        if let Some(d) = &self.face_drag_slice
-            && !d.hud.is_empty()
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            draw_hud_pill(painter, pos + egui::vec2(14.0, -18.0), &d.hud);
+    /// Draw Alt-hover face normal indicator or live face-drag HUD in the 2D slice view.
+    pub fn overlay_face_slice(
+        &self,
+        state: &crate::slice::SliceState,
+        rect: egui::Rect,
+        response: &egui::Response,
+        doc: &Document,
+        painter: &egui::Painter,
+    ) {
+        let col = egui::Color32::from_rgb(80, 220, 255);
+        let draw_slice_arrow = |pt: Vec3, n: Vec3| {
+            let frame = state.frame();
+            let mpp = state.width / rect.width().max(1.0) as f64;
+            let c = rect.center();
+            let ([u, v], _) = frame.coords(pt);
+            let pa = egui::pos2(
+                c.x + ((u - state.centre[0]) / mpp) as f32,
+                c.y - ((v - state.centre[1]) / mpp) as f32,
+            );
+            let du = dot(n, frame.u) as f32;
+            let dv = dot(n, frame.v) as f32;
+            let dir2 = egui::vec2(du, -dv);
+            let len = dir2.length();
+            if len > 1e-4 {
+                let pb = pa + dir2 * (28.0 / len);
+                painter.line_segment([pa, pb], egui::Stroke::new(2.5, col));
+                painter.circle_filled(pb, 4.0, col);
+            }
+            painter.circle_filled(pa, 3.5, col);
+        };
+        if let Some(d) = &self.face_drag_slice {
+            draw_slice_arrow(d.start_world, d.world_normal);
+            if !d.hud.is_empty()
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                draw_hud_pill(painter, pos + egui::vec2(14.0, -18.0), &d.hud);
+            }
+            return;
+        }
+        let alt = response.ctx.input(|i| i.modifiers.alt);
+        if !alt {
+            return;
+        }
+        if let Some((pt, n, lbl)) = &doc.face_slice_hover {
+            draw_slice_arrow(*pt, *n);
+            if let Some(pos) = response.hover_pos() {
+                draw_hud_pill(
+                    painter,
+                    pos + egui::vec2(14.0, -18.0),
+                    &format!("Alt-drag: {lbl}"),
+                );
+            }
         }
     }
 }
