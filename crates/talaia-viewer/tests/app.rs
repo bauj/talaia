@@ -1594,3 +1594,82 @@ fn solid_fix_suggestion_clears_overlap_and_undoes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn make_unique_replaces_isolated_volume_with_clone_and_undoes() {
+    let _one = serial();
+    let dir = std::env::temp_dir().join(format!("talaia_iso_unique_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gdml_path = dir.join("shared.gdml");
+    let gdml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <materials>
+    <material name="G4_AIR" Z="7"><D value="0.0012"/><atom value="14.0"/></material>
+    <material name="Iron" Z="26"><D value="7.87"/><atom value="55.85"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="200" y="200" z="200" lunit="mm"/>
+    <box name="BlkBox" x="20" y="20" z="20" lunit="mm"/>
+  </solids>
+  <structure>
+    <volume name="Blk"><materialref ref="Iron"/><solidref ref="BlkBox"/></volume>
+    <volume name="World">
+      <materialref ref="G4_AIR"/>
+      <solidref ref="WorldBox"/>
+      <physvol name="Blk_0"><volumeref ref="Blk"/><position name="p0" x="-30" y="0" z="0" unit="mm"/></physvol>
+      <physvol name="Blk_1"><volumeref ref="Blk"/><position name="p1" x="30" y="0" z="0" unit="mm"/></physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>
+"#;
+    std::fs::write(&gdml_path, gdml).unwrap();
+
+    let p_clone = gdml_path.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 650.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(cc, Some(p_clone.clone()), BackendChoice::Cpu, DevOptions::default())
+        });
+    step_until(&mut h, "geometry to open", |a| {
+        a.document().is_some() || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    // Isolate `Blk` (2 instances), pick Blk_1, and click Make solid unique.
+    {
+        let doc = h.state_mut().document_mut().unwrap();
+        doc.apply(Edit::Isolate(Some(talaia_scene::Rule::Volumes(vec![
+            "Blk".into(),
+        ]))));
+        doc.pick_path(vec![1], Some([30.0, 0.0, 0.0]));
+        doc.make_unique_solid_picked();
+    }
+    h.run_steps(2);
+    {
+        let doc = h.state().document().unwrap();
+        assert_eq!(
+            doc.scene.hiding.isolate,
+            Some(talaia_scene::Rule::Volumes(vec!["Blk_u1".into()]))
+        );
+        // Blk_u1 (placement 1) is visible; original Blk (placement 0) is hidden by isolation.
+        assert!(doc.compiled_hiding.is_path_visible(&doc.g, &[1]));
+        assert!(!doc.compiled_hiding.is_path_visible(&doc.g, &[0]));
+    }
+
+    // Undo restores original `isolate = Blk`.
+    h.state_mut().document_mut().unwrap().undo();
+    h.run_steps(1);
+    {
+        let doc = h.state().document().unwrap();
+        assert_eq!(
+            doc.scene.hiding.isolate,
+            Some(talaia_scene::Rule::Volumes(vec!["Blk".into()]))
+        );
+        assert!(doc.compiled_hiding.is_path_visible(&doc.g, &[0]));
+        assert!(doc.compiled_hiding.is_path_visible(&doc.g, &[1]));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

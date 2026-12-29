@@ -181,6 +181,8 @@ pub enum GeomEdit {
         after_g: Arc<Geometry>,
         before_path: Vec<u32>,
         after_path: Vec<u32>,
+        before_hiding: Box<talaia_scene::Hiding>,
+        after_hiding: Box<talaia_scene::Hiding>,
         steps: Vec<UniqueStepRecord>,
         cloned: Vec<(String, String)>,
         cloned_solid: Option<(String, String)>,
@@ -1695,6 +1697,11 @@ impl Document {
                         cloned.iter().map(|(_, n)| short_name(n)).collect();
                     format!("make unique ({})", names.join(", "))
                 };
+                let before_hiding = Box::new(self.scene.hiding.clone());
+                if let Some(iso) = &mut self.scene.hiding.isolate {
+                    rewrite_rule_for_clones(iso, &cloned, None);
+                }
+                let after_hiding = Box::new(self.scene.hiding.clone());
                 self.swap_geometry_full(after_g.clone(), Some(&after_path));
                 self.messages.push(desc.clone());
                 self.push_geom_edit(
@@ -1703,6 +1710,8 @@ impl Document {
                         after_g,
                         before_path,
                         after_path,
+                        before_hiding,
+                        after_hiding,
                         steps,
                         cloned,
                         cloned_solid: None,
@@ -1767,6 +1776,11 @@ impl Document {
                 } else {
                     format!("make unique ({})", parts.join(", "))
                 };
+                let before_hiding = Box::new(self.scene.hiding.clone());
+                if let Some(iso) = &mut self.scene.hiding.isolate {
+                    rewrite_rule_for_clones(iso, &cloned, cloned_solid.as_ref());
+                }
+                let after_hiding = Box::new(self.scene.hiding.clone());
                 self.swap_geometry_full(after_g.clone(), Some(&after_path));
                 self.messages.push(desc.clone());
                 self.push_geom_edit(
@@ -1775,6 +1789,8 @@ impl Document {
                         after_g,
                         before_path,
                         after_path,
+                        before_hiding,
+                        after_hiding,
                         steps,
                         cloned,
                         cloned_solid,
@@ -2120,13 +2136,16 @@ impl Document {
                 after_g,
                 before_path,
                 after_path,
+                before_hiding,
+                after_hiding,
                 ..
             } => {
-                let (g, path) = if forward {
-                    (after_g.clone(), after_path.as_slice())
+                let (g, path, hiding) = if forward {
+                    (after_g.clone(), after_path.as_slice(), (**after_hiding).clone())
                 } else {
-                    (before_g.clone(), before_path.as_slice())
+                    (before_g.clone(), before_path.as_slice(), (**before_hiding).clone())
                 };
+                self.scene.hiding = hiding;
                 self.swap_geometry_full(g, Some(path));
             }
             GeomEdit::EditSolid {
@@ -3393,4 +3412,43 @@ fn splice_mother_check(run: &mut CheckRun, m: MotherRecheck) {
     let (ms, mbs): (Vec<_>, Vec<_>) = mpairs.into_iter().unzip();
     run.check.many = ms;
     run.many_boxes = mbs;
+}
+
+/// Replace cloned volume/solid names inside an active `isolate` rule so making an
+/// isolated shared volume unique keeps only the newly unique clone (plus any isolated
+/// partner volumes) visible.
+fn rewrite_rule_for_clones(
+    rule: &mut Rule,
+    cloned_vols: &[(String, String)],
+    cloned_solid: Option<&(String, String)>,
+) {
+    match rule {
+        Rule::Volumes(names) => {
+            for name in names.iter_mut() {
+                if let Some((_, new_name)) = cloned_vols
+                    .iter()
+                    .find(|(orig, _)| orig == name || short_name(orig) == name.as_str())
+                {
+                    *name = new_name.clone();
+                }
+            }
+        }
+        Rule::Solids(names) => {
+            if let Some((orig, new_name)) = cloned_solid {
+                for name in names.iter_mut() {
+                    if orig == name || short_name(orig) == name.as_str() {
+                        *name = new_name.clone();
+                    }
+                }
+            }
+        }
+        Rule::Inside(inner) | Rule::Not(inner) => {
+            rewrite_rule_for_clones(inner, cloned_vols, cloned_solid);
+        }
+        Rule::And(a, b) | Rule::Or(a, b) => {
+            rewrite_rule_for_clones(a, cloned_vols, cloned_solid);
+            rewrite_rule_for_clones(b, cloned_vols, cloned_solid);
+        }
+        _ => {}
+    }
 }
