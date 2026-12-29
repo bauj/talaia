@@ -1256,7 +1256,9 @@ fn placed_from(g: &Geometry) -> impl Fn(u32) -> Option<Vec<u32>> + Sync + '_ {
 mod edges;
 pub use edges::{START_LINES_ACROSS, UNMET_LINES_ACROSS};
 pub mod local;
-pub use local::{FixSuggestion, LocalCheck, LocalProblem, LocalProblemKind};
+pub use local::{
+    FixSuggestion, LocalCheck, LocalProblem, LocalProblemKind, SolidFixSuggestion,
+};
 
 #[cfg(test)]
 mod tests;

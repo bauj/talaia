@@ -8,8 +8,9 @@
 //! during interactive placement drags and for pre-verifying candidate translation fixes.
 
 use super::*;
-use crate::draft::PlacementDraft;
+use crate::draft::{FaceDraft, PlacementDraft, placement_with_local_shift};
 use crate::edges::Segment;
+use crate::solid::Solid;
 use crate::vec3::sub;
 
 /// Lattice probes per pair for local checks.
@@ -83,6 +84,24 @@ pub struct FixSuggestion {
     /// Magnitude `|delta_mother|` in mm.
     pub distance_mm: f64,
     /// Total number of local problems remaining after applying this translation (0 = clean).
+    pub remaining_problems: usize,
+}
+
+/// A pre-verified solid-parameter edit (optionally paired with a compensating placement
+/// shift for one-sided face trims) that clears the deepest local problem.
+#[derive(Clone, Debug)]
+pub struct SolidFixSuggestion {
+    /// Human-readable description (e.g. `"Trim +X face"`, `"Shrink rmax"`, `"Grow dz"`).
+    pub label: String,
+    /// Solid index to edit.
+    pub solid: u32,
+    /// Resulting solid parameters.
+    pub new_solid: Solid,
+    /// Optional compensating placement `(placement_id, new_transform)` for one-sided trims.
+    pub placement: Option<(u32, Affine)>,
+    /// Magnitude of the dimension change (mm).
+    pub delta_mm: f64,
+    /// Total number of local problems remaining after applying this edit (0 = clean).
     pub remaining_problems: usize,
 }
 
@@ -423,6 +442,121 @@ impl Geometry {
             a.remaining_problems
                 .cmp(&b.remaining_problems)
                 .then_with(|| a.distance_mm.total_cmp(&b.distance_mm))
+        });
+        suggestions.truncate(MAX_SUGGESTIONS);
+        suggestions
+    }
+
+    /// Compute up to [`MAX_SUGGESTIONS`] pre-verified solid-parameter edits (and one-sided
+    /// face trims when `allow_shift` is true) that clear the deepest problem in `local`.
+    ///
+    /// Covers all 18 primitive kinds: shrinks parameters for `Overlap` / `Protrusion`, and
+    /// grows the mother solid's parameters for `DaughterProtrusion`.
+    pub fn suggest_solid_fixes(
+        &self,
+        placement: u32,
+        local: &LocalCheck,
+        min_depth: f64,
+        allow_shift: bool,
+    ) -> Vec<SolidFixSuggestion> {
+        let Some(target) = local.problems.first() else {
+            return Vec::new();
+        };
+        if (placement as usize) >= self.placements.len() {
+            return Vec::new();
+        }
+        let vol = self.placements[placement as usize].volume;
+        let VolumeKind::Solid { solid: solid_id, .. } = self.volumes[vol as usize].kind else {
+            return Vec::new();
+        };
+        let orig_solid = self.solids[solid_id as usize].solid.clone();
+        let orig_tf = self.placements[placement as usize].transform;
+
+        let grow = matches!(target.kind, LocalProblemKind::DaughterProtrusion { .. });
+        // Transform problem point into `solid_id`'s local frame.
+        let local_pt = if grow {
+            // For DaughterProtrusion, `target.point` is already in `vol`'s (mother's) frame!
+            target.point
+        } else {
+            let level_to_direct = self.level_to_direct_mother(local.mother, placement);
+            orig_tf.apply(level_to_direct.apply(target.point))
+        };
+
+        let candidates = solid_fix_candidates(&orig_solid, local_pt, grow, allow_shift && !grow);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let margin = min_depth.max(1e-3);
+        let max_delta = (32.0 * target.depth).max(100.0);
+        let mut suggestions: Vec<SolidFixSuggestion> = Vec::new();
+
+        for cand in candidates {
+            let shift_p = cand.shifts_placement.then_some(placement);
+            let mut draft = FaceDraft::begin(self, solid_id, shift_p);
+            let clears_target = |chk: &LocalCheck| -> bool {
+                !chk.problems.iter().any(|p| p.kind == target.kind)
+            };
+            let try_amount = |draft: &mut FaceDraft, amt: f64| -> Option<(Solid, Option<Affine>, LocalCheck)> {
+                let (ns, lshift) = (cand.make)(amt)?;
+                let ntf = lshift.map(|sh| placement_with_local_shift(&orig_tf, sh));
+                draft.set(ns.clone(), ntf).ok()?;
+                let chk = draft
+                    .geometry()
+                    .check_placement_and_daughters(placement, None, min_depth);
+                Some((ns, ntf, chk))
+            };
+
+            let mut lo = 0.0;
+            let mut hi = (target.depth + 2.0 * margin).min(max_delta);
+            let mut cleared = false;
+            if let Some((_, _, chk)) = try_amount(&mut draft, hi) {
+                cleared = clears_target(&chk);
+            }
+            for _ in 0..BRACKET_DOUBLINGS {
+                if cleared || hi >= max_delta {
+                    break;
+                }
+                lo = hi;
+                hi = (hi * 2.0).min(max_delta);
+                if let Some((_, _, chk)) = try_amount(&mut draft, hi) {
+                    cleared = clears_target(&chk);
+                }
+            }
+            if !cleared {
+                continue;
+            }
+            for _ in 0..BISECT_STEPS {
+                let mid = 0.5 * (lo + hi);
+                if let Some((_, _, chk)) = try_amount(&mut draft, mid)
+                    && clears_target(&chk)
+                {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let delta = hi + margin;
+            let Some((new_solid, new_tf, final_chk)) = try_amount(&mut draft, delta) else {
+                continue;
+            };
+            if !clears_target(&final_chk) {
+                continue;
+            }
+            suggestions.push(SolidFixSuggestion {
+                label: cand.label,
+                solid: solid_id,
+                new_solid,
+                placement: new_tf.map(|tf| (placement, tf)),
+                delta_mm: delta,
+                remaining_problems: final_chk.problems.len(),
+            });
+        }
+
+        suggestions.sort_by(|a, b| {
+            a.remaining_problems
+                .cmp(&b.remaining_problems)
+                .then_with(|| a.delta_mm.total_cmp(&b.delta_mm))
         });
         suggestions.truncate(MAX_SUGGESTIONS);
         suggestions
@@ -833,6 +967,828 @@ fn to_world(tf: Option<&Affine>, pt: Vec3, bbox: Aabb) -> (Option<Vec3>, Option<
     (Some(wpt), Some(wbox))
 }
 
+type SolidFixMaker = Box<dyn Fn(f64) -> Option<(Solid, Option<Vec3>)>>;
+
+struct SolidFixCand {
+    label: String,
+    shifts_placement: bool,
+    make: SolidFixMaker,
+}
+
+/// Generate candidate solid-parameter edits for any of the 18 primitive kinds.
+fn solid_fix_candidates(
+    orig: &Solid,
+    local_pt: Vec3,
+    grow: bool,
+    allow_shift: bool,
+) -> Vec<SolidFixCand> {
+    const MIN: f64 = 1e-3;
+    let verb = if grow { "Grow" } else { "Shrink" };
+    let sign_delta = if grow { 1.0 } else { -1.0 };
+    let mut out: Vec<SolidFixCand> = Vec::new();
+
+    let push_sym = |out: &mut Vec<SolidFixCand>,
+                    label: String,
+                    f: Box<dyn Fn(f64) -> Option<Solid>>| {
+        out.push(SolidFixCand {
+            label,
+            shifts_placement: false,
+            make: Box::new(move |amt| f(amt).map(|s| (s, None))),
+        });
+    };
+
+    let push_shift = |out: &mut Vec<SolidFixCand>,
+                      label: String,
+                      f: Box<dyn Fn(f64) -> Option<(Solid, Vec3)>>| {
+        out.push(SolidFixCand {
+            label,
+            shifts_placement: true,
+            make: Box::new(move |amt| f(amt).map(|(s, sh)| (s, Some(sh)))),
+        });
+    };
+
+    match orig.clone() {
+        Solid::Box { dx, dy, dz } => {
+            for (axis, name, cur) in [(0, "dx", dx), (1, "dy", dy), (2, "dz", dz)] {
+                let sgn = if local_pt[axis] >= 0.0 { 1.0 } else { -1.0 };
+                if allow_shift {
+                    let side = match (axis, sgn > 0.0) {
+                        (0, true) => "+X",
+                        (0, false) => "-X",
+                        (1, true) => "+Y",
+                        (1, false) => "-Y",
+                        (2, true) => "+Z",
+                        _ => "-Z",
+                    };
+                    push_shift(
+                        &mut out,
+                        format!("Trim {side} face"),
+                        Box::new(move |amt| {
+                            let nh = cur - 0.5 * amt;
+                            if nh < MIN {
+                                return None;
+                            }
+                            let mut h = [dx, dy, dz];
+                            h[axis] = nh;
+                            let mut sh = [0.0; 3];
+                            sh[axis] = -sgn * 0.5 * amt;
+                            Some((
+                                Solid::Box {
+                                    dx: h[0],
+                                    dy: h[1],
+                                    dz: h[2],
+                                },
+                                sh,
+                            ))
+                        }),
+                    );
+                }
+                push_sym(
+                    &mut out,
+                    format!("{verb} {name}"),
+                    Box::new(move |amt| {
+                        let nh = cur + sign_delta * amt;
+                        if nh < MIN {
+                            return None;
+                        }
+                        let mut h = [dx, dy, dz];
+                        h[axis] = nh;
+                        Some(Solid::Box {
+                            dx: h[0],
+                            dy: h[1],
+                            dz: h[2],
+                        })
+                    }),
+                );
+            }
+        }
+        Solid::Tube {
+            rmin,
+            rmax,
+            dz,
+            phi,
+        } => {
+            push_sym(
+                &mut out,
+                format!("{verb} rmax"),
+                Box::new(move |amt| {
+                    let nr = rmax + sign_delta * amt;
+                    (nr > rmin + MIN).then_some(Solid::Tube {
+                        rmin,
+                        rmax: nr,
+                        dz,
+                        phi,
+                    })
+                }),
+            );
+            if !grow && rmin > 0.0 {
+                push_sym(
+                    &mut out,
+                    "Grow rmin".into(),
+                    Box::new(move |amt| {
+                        let nr = rmin + amt;
+                        (nr < rmax - MIN).then_some(Solid::Tube {
+                            rmin: nr,
+                            rmax,
+                            dz,
+                            phi,
+                        })
+                    }),
+                );
+            }
+            if allow_shift {
+                let sgn = if local_pt[2] >= 0.0 { 1.0 } else { -1.0 };
+                let side = if sgn > 0.0 { "+Z" } else { "-Z" };
+                push_shift(
+                    &mut out,
+                    format!("Trim {side} end"),
+                    Box::new(move |amt| {
+                        let ndz = dz - 0.5 * amt;
+                        (ndz >= MIN).then_some((
+                            Solid::Tube {
+                                rmin,
+                                rmax,
+                                dz: ndz,
+                                phi,
+                            },
+                            [0.0, 0.0, -sgn * 0.5 * amt],
+                        ))
+                    }),
+                );
+            }
+            push_sym(
+                &mut out,
+                format!("{verb} dz"),
+                Box::new(move |amt| {
+                    let ndz = dz + sign_delta * amt;
+                    (ndz >= MIN).then_some(Solid::Tube {
+                        rmin,
+                        rmax,
+                        dz: ndz,
+                        phi,
+                    })
+                }),
+            );
+        }
+        Solid::Cone {
+            rmin1,
+            rmax1,
+            rmin2,
+            rmax2,
+            dz,
+            phi,
+        } => {
+            push_sym(
+                &mut out,
+                format!("{verb} rmax1/2"),
+                Box::new(move |amt| {
+                    let n1 = rmax1 + sign_delta * amt;
+                    let n2 = rmax2 + sign_delta * amt;
+                    (n1 >= rmin1 && n2 >= rmin2 && (n1 > MIN || n2 > MIN)).then_some(Solid::Cone {
+                        rmin1,
+                        rmax1: n1,
+                        rmin2,
+                        rmax2: n2,
+                        dz,
+                        phi,
+                    })
+                }),
+            );
+            if !grow && (rmin1 > 0.0 || rmin2 > 0.0) {
+                push_sym(
+                    &mut out,
+                    "Grow rmin1/2".into(),
+                    Box::new(move |amt| {
+                        let n1 = rmin1 + amt;
+                        let n2 = rmin2 + amt;
+                        (n1 <= rmax1 - MIN && n2 <= rmax2 - MIN).then_some(Solid::Cone {
+                            rmin1: n1,
+                            rmax1,
+                            rmin2: n2,
+                            rmax2,
+                            dz,
+                            phi,
+                        })
+                    }),
+                );
+            }
+            if allow_shift {
+                let sgn = if local_pt[2] >= 0.0 { 1.0 } else { -1.0 };
+                let side = if sgn > 0.0 { "+Z" } else { "-Z" };
+                push_shift(
+                    &mut out,
+                    format!("Trim {side} end"),
+                    Box::new(move |amt| {
+                        let ndz = dz - 0.5 * amt;
+                        (ndz >= MIN).then_some((
+                            Solid::Cone {
+                                rmin1,
+                                rmax1,
+                                rmin2,
+                                rmax2,
+                                dz: ndz,
+                                phi,
+                            },
+                            [0.0, 0.0, -sgn * 0.5 * amt],
+                        ))
+                    }),
+                );
+            }
+            push_sym(
+                &mut out,
+                format!("{verb} dz"),
+                Box::new(move |amt| {
+                    let ndz = dz + sign_delta * amt;
+                    (ndz >= MIN).then_some(Solid::Cone {
+                        rmin1,
+                        rmax1,
+                        rmin2,
+                        rmax2,
+                        dz: ndz,
+                        phi,
+                    })
+                }),
+            );
+        }
+        Solid::CutTube {
+            rmin,
+            rmax,
+            dz,
+            phi,
+            low,
+            high,
+        } => {
+            push_sym(
+                &mut out,
+                format!("{verb} rmax"),
+                Box::new(move |amt| {
+                    let nr = rmax + sign_delta * amt;
+                    (nr > rmin + MIN).then_some(Solid::CutTube {
+                        rmin,
+                        rmax: nr,
+                        dz,
+                        phi,
+                        low,
+                        high,
+                    })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} dz"),
+                Box::new(move |amt| {
+                    let ndz = dz + sign_delta * amt;
+                    (ndz >= MIN).then_some(Solid::CutTube {
+                        rmin,
+                        rmax,
+                        dz: ndz,
+                        phi,
+                        low,
+                        high,
+                    })
+                }),
+            );
+        }
+        Solid::Sphere {
+            rmin,
+            rmax,
+            phi,
+            theta_start,
+            theta_delta,
+        } => {
+            push_sym(
+                &mut out,
+                format!("{verb} rmax"),
+                Box::new(move |amt| {
+                    let nr = rmax + sign_delta * amt;
+                    (nr > rmin + MIN).then_some(Solid::Sphere {
+                        rmin,
+                        rmax: nr,
+                        phi,
+                        theta_start,
+                        theta_delta,
+                    })
+                }),
+            );
+            if !grow && rmin > 0.0 {
+                push_sym(
+                    &mut out,
+                    "Grow rmin".into(),
+                    Box::new(move |amt| {
+                        let nr = rmin + amt;
+                        (nr < rmax - MIN).then_some(Solid::Sphere {
+                            rmin: nr,
+                            rmax,
+                            phi,
+                            theta_start,
+                            theta_delta,
+                        })
+                    }),
+                );
+            }
+        }
+        Solid::Torus {
+            rmin,
+            rmax,
+            rtor,
+            phi,
+        } => {
+            push_sym(
+                &mut out,
+                format!("{verb} rmax"),
+                Box::new(move |amt| {
+                    let nr = rmax + sign_delta * amt;
+                    (nr > rmin + MIN && nr < rtor - MIN).then_some(Solid::Torus {
+                        rmin,
+                        rmax: nr,
+                        rtor,
+                        phi,
+                    })
+                }),
+            );
+        }
+        Solid::Eltube { dx, dy, dz } => {
+            push_sym(
+                &mut out,
+                format!("{verb} dx"),
+                Box::new(move |amt| {
+                    let ndx = dx + sign_delta * amt;
+                    (ndx >= MIN).then_some(Solid::Eltube { dx: ndx, dy, dz })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} dy"),
+                Box::new(move |amt| {
+                    let ndy = dy + sign_delta * amt;
+                    (ndy >= MIN).then_some(Solid::Eltube { dx, dy: ndy, dz })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} dz"),
+                Box::new(move |amt| {
+                    let ndz = dz + sign_delta * amt;
+                    (ndz >= MIN).then_some(Solid::Eltube { dx, dy, dz: ndz })
+                }),
+            );
+        }
+        Solid::Ellipsoid {
+            ax,
+            by,
+            cz,
+            zlo,
+            zhi,
+        } => {
+            push_sym(
+                &mut out,
+                format!("{verb} ax"),
+                Box::new(move |amt| {
+                    let v = ax + sign_delta * amt;
+                    (v >= MIN).then_some(Solid::Ellipsoid { ax: v, by, cz, zlo, zhi })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} by"),
+                Box::new(move |amt| {
+                    let v = by + sign_delta * amt;
+                    (v >= MIN).then_some(Solid::Ellipsoid { ax, by: v, cz, zlo, zhi })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} cz"),
+                Box::new(move |amt| {
+                    let v = cz + sign_delta * amt;
+                    (v >= MIN).then_some(Solid::Ellipsoid { ax, by, cz: v, zlo, zhi })
+                }),
+            );
+        }
+        Solid::Trd {
+            dx1,
+            dx2,
+            dy1,
+            dy2,
+            dz,
+        } => {
+            push_sym(
+                &mut out,
+                format!("{verb} dx1/2"),
+                Box::new(move |amt| {
+                    let (a, b) = (dx1 + sign_delta * amt, dx2 + sign_delta * amt);
+                    (a >= MIN && b >= MIN).then_some(Solid::Trd {
+                        dx1: a,
+                        dx2: b,
+                        dy1,
+                        dy2,
+                        dz,
+                    })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} dy1/2"),
+                Box::new(move |amt| {
+                    let (a, b) = (dy1 + sign_delta * amt, dy2 + sign_delta * amt);
+                    (a >= MIN && b >= MIN).then_some(Solid::Trd {
+                        dx1,
+                        dx2,
+                        dy1: a,
+                        dy2: b,
+                        dz,
+                    })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} dz"),
+                Box::new(move |amt| {
+                    let v = dz + sign_delta * amt;
+                    (v >= MIN).then_some(Solid::Trd {
+                        dx1,
+                        dx2,
+                        dy1,
+                        dy2,
+                        dz: v,
+                    })
+                }),
+            );
+        }
+        Solid::Para {
+            dx,
+            dy,
+            dz,
+            alpha,
+            theta,
+            phi,
+        } => {
+            push_sym(
+                &mut out,
+                format!("{verb} dx"),
+                Box::new(move |amt| {
+                    let v = dx + sign_delta * amt;
+                    (v >= MIN).then_some(Solid::Para {
+                        dx: v,
+                        dy,
+                        dz,
+                        alpha,
+                        theta,
+                        phi,
+                    })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} dy"),
+                Box::new(move |amt| {
+                    let v = dy + sign_delta * amt;
+                    (v >= MIN).then_some(Solid::Para {
+                        dx,
+                        dy: v,
+                        dz,
+                        alpha,
+                        theta,
+                        phi,
+                    })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} dz"),
+                Box::new(move |amt| {
+                    let v = dz + sign_delta * amt;
+                    (v >= MIN).then_some(Solid::Para {
+                        dx,
+                        dy,
+                        dz: v,
+                        alpha,
+                        theta,
+                        phi,
+                    })
+                }),
+            );
+        }
+        Solid::Trap {
+            dz,
+            theta,
+            phi,
+            dy1,
+            dx1,
+            dx2,
+            alpha1,
+            dy2,
+            dx3,
+            dx4,
+            alpha2,
+        } => {
+            push_sym(
+                &mut out,
+                format!("{verb} dx"),
+                Box::new(move |amt| {
+                    let (a, b, c, d) = (
+                        dx1 + sign_delta * amt,
+                        dx2 + sign_delta * amt,
+                        dx3 + sign_delta * amt,
+                        dx4 + sign_delta * amt,
+                    );
+                    (a >= MIN && b >= MIN && c >= MIN && d >= MIN).then_some(Solid::Trap {
+                        dz,
+                        theta,
+                        phi,
+                        dy1,
+                        dx1: a,
+                        dx2: b,
+                        alpha1,
+                        dy2,
+                        dx3: c,
+                        dx4: d,
+                        alpha2,
+                    })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} dy"),
+                Box::new(move |amt| {
+                    let (a, b) = (dy1 + sign_delta * amt, dy2 + sign_delta * amt);
+                    (a >= MIN && b >= MIN).then_some(Solid::Trap {
+                        dz,
+                        theta,
+                        phi,
+                        dy1: a,
+                        dx1,
+                        dx2,
+                        alpha1,
+                        dy2: b,
+                        dx3,
+                        dx4,
+                        alpha2,
+                    })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} dz"),
+                Box::new(move |amt| {
+                    let v = dz + sign_delta * amt;
+                    (v >= MIN).then_some(Solid::Trap {
+                        dz: v,
+                        theta,
+                        phi,
+                        dy1,
+                        dx1,
+                        dx2,
+                        alpha1,
+                        dy2,
+                        dx3,
+                        dx4,
+                        alpha2,
+                    })
+                }),
+            );
+        }
+        Solid::Arb8 { vertices, dz } => {
+            push_sym(
+                &mut out,
+                format!("{verb} dz"),
+                Box::new(move |amt| {
+                    let v = dz + sign_delta * amt;
+                    (v >= MIN).then_some(Solid::Arb8 { vertices, dz: v })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} xy"),
+                Box::new(move |amt| {
+                    let cx = vertices.iter().map(|v| v[0]).sum::<f64>() / 8.0;
+                    let cy = vertices.iter().map(|v| v[1]).sum::<f64>() / 8.0;
+                    let mut nv = vertices;
+                    for p in &mut nv {
+                        let rx = p[0] - cx;
+                        let ry = p[1] - cy;
+                        let r = rx.hypot(ry);
+                        if r > 1e-6 {
+                            let nr = (r + sign_delta * amt).max(MIN);
+                            p[0] = cx + rx * (nr / r);
+                            p[1] = cy + ry * (nr / r);
+                        }
+                    }
+                    Some(Solid::Arb8 { vertices: nv, dz })
+                }),
+            );
+        }
+        Solid::Polycone { phi, planes } => {
+            let p1 = planes.clone();
+            push_sym(
+                &mut out,
+                format!("{verb} rmax"),
+                Box::new(move |amt| {
+                    let mut np = p1.clone();
+                    for pl in &mut np {
+                        let nr = pl.rmax + sign_delta * amt;
+                        if nr < pl.rmin + MIN {
+                            return None;
+                        }
+                        pl.rmax = nr;
+                    }
+                    Some(Solid::Polycone { phi, planes: np })
+                }),
+            );
+            if planes.len() >= 2 {
+                let p2 = planes.clone();
+                let end_idx = if (local_pt[2] - planes[0].z).abs()
+                    < (local_pt[2] - planes.last().unwrap().z).abs()
+                {
+                    0
+                } else {
+                    planes.len() - 1
+                };
+                push_sym(
+                    &mut out,
+                    format!("{verb} z[{end_idx}]"),
+                    Box::new(move |amt| {
+                        let mut np = p2.clone();
+                        let up = np.last().unwrap().z >= np[0].z;
+                        let dir = if (end_idx == 0) == up { -1.0 } else { 1.0 };
+                        np[end_idx].z += dir * sign_delta * amt;
+                        Some(Solid::Polycone { phi, planes: np })
+                    }),
+                );
+            }
+        }
+        Solid::Polyhedra { phi, sides, planes } => {
+            let p1 = planes.clone();
+            push_sym(
+                &mut out,
+                format!("{verb} rmax"),
+                Box::new(move |amt| {
+                    let mut np = p1.clone();
+                    for pl in &mut np {
+                        let nr = pl.rmax + sign_delta * amt;
+                        if nr < pl.rmin + MIN {
+                            return None;
+                        }
+                        pl.rmax = nr;
+                    }
+                    Some(Solid::Polyhedra {
+                        phi,
+                        sides,
+                        planes: np,
+                    })
+                }),
+            );
+        }
+        Solid::Xtru { polygon, sections } => {
+            if sections.len() >= 2 {
+                let poly1 = polygon.clone();
+                let secs1 = sections.clone();
+                let end_idx = if (local_pt[2] - sections[0].z).abs()
+                    < (local_pt[2] - sections.last().unwrap().z).abs()
+                {
+                    0
+                } else {
+                    sections.len() - 1
+                };
+                push_sym(
+                    &mut out,
+                    format!("{verb} z[{end_idx}]"),
+                    Box::new(move |amt| {
+                        let mut ns = secs1.clone();
+                        let dir = if end_idx == 0 { -1.0 } else { 1.0 };
+                        ns[end_idx].z += dir * sign_delta * amt;
+                        Some(Solid::Xtru {
+                            polygon: poly1.clone(),
+                            sections: ns,
+                        })
+                    }),
+                );
+                let poly2 = polygon.clone();
+                let secs2 = sections.clone();
+                push_sym(
+                    &mut out,
+                    format!("{verb} xy"),
+                    Box::new(move |amt| {
+                        let cx = poly2.iter().map(|v| v[0]).sum::<f64>() / poly2.len() as f64;
+                        let cy = poly2.iter().map(|v| v[1]).sum::<f64>() / poly2.len() as f64;
+                        let mut np = poly2.clone();
+                        for p in &mut np {
+                            let rx = p[0] - cx;
+                            let ry = p[1] - cy;
+                            let r = rx.hypot(ry);
+                            if r > 1e-6 {
+                                let nr = (r + sign_delta * amt).max(MIN);
+                                p[0] = cx + rx * (nr / r);
+                                p[1] = cy + ry * (nr / r);
+                            }
+                        }
+                        Some(Solid::Xtru {
+                            polygon: np,
+                            sections: secs2.clone(),
+                        })
+                    }),
+                );
+            }
+        }
+        Solid::Hype {
+            rmin,
+            rmax,
+            inst,
+            outst,
+            dz,
+        } => {
+            push_sym(
+                &mut out,
+                format!("{verb} rmax"),
+                Box::new(move |amt| {
+                    let nr = rmax + sign_delta * amt;
+                    (nr > rmin + MIN).then_some(Solid::Hype {
+                        rmin,
+                        rmax: nr,
+                        inst,
+                        outst,
+                        dz,
+                    })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} dz"),
+                Box::new(move |amt| {
+                    let ndz = dz + sign_delta * amt;
+                    (ndz >= MIN).then_some(Solid::Hype {
+                        rmin,
+                        rmax,
+                        inst,
+                        outst,
+                        dz: ndz,
+                    })
+                }),
+            );
+        }
+        Solid::Paraboloid { rlo, rhi, dz } => {
+            push_sym(
+                &mut out,
+                format!("{verb} rlo/rhi"),
+                Box::new(move |amt| {
+                    let a = (rlo + sign_delta * amt).max(0.0);
+                    let b = (rhi + sign_delta * amt).max(0.0);
+                    ((a - b).abs() >= MIN).then_some(Solid::Paraboloid {
+                        rlo: a,
+                        rhi: b,
+                        dz,
+                    })
+                }),
+            );
+            push_sym(
+                &mut out,
+                format!("{verb} dz"),
+                Box::new(move |amt| {
+                    let v = dz + sign_delta * amt;
+                    (v >= MIN).then_some(Solid::Paraboloid { rlo, rhi, dz: v })
+                }),
+            );
+        }
+        Solid::Elcone { dx, dy, zmax, zcut } => {
+            push_sym(
+                &mut out,
+                format!("{verb} zcut"),
+                Box::new(move |amt| {
+                    let v = (zcut + sign_delta * amt).clamp(MIN, zmax);
+                    Some(Solid::Elcone {
+                        dx,
+                        dy,
+                        zmax,
+                        zcut: v,
+                    })
+                }),
+            );
+        }
+        Solid::GenericPolycone { phi, points } => {
+            let pts = points.clone();
+            push_sym(
+                &mut out,
+                format!("{verb} r"),
+                Box::new(move |amt| {
+                    let r_mid = pts.iter().map(|p| p[0]).sum::<f64>() / pts.len().max(1) as f64;
+                    let mut np = pts.clone();
+                    for p in &mut np {
+                        if p[0] >= r_mid {
+                            p[0] = (p[0] + sign_delta * amt).max(0.0);
+                        }
+                    }
+                    Some(Solid::GenericPolycone { phi, points: np })
+                }),
+            );
+        }
+        Solid::HalfSpace { .. }
+        | Solid::Unsupported { .. }
+        | Solid::Transformed { .. }
+        | Solid::Boolean { .. } => {}
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,5 +1922,66 @@ mod tests {
         assert!(!fixes.is_empty());
         // Best suggestion must leave 0 problems (not the +X move that collides with BoxC).
         assert_eq!(fixes[0].remaining_problems, 0, "fixes={fixes:?}");
+    }
+
+    #[test]
+    fn solid_fix_suggestions_clear_box_overlap_tube_overlap_and_daughter_protrusion() {
+        use crate::geometry::{Builder, Placement, Volume};
+        use crate::solid::Phi;
+
+        // 1. Overlapping boxes: one-sided trim and symmetric shrink both clear cleanly.
+        let (g, ids) = make_boxes_scene(&[
+            ("BoxA", [10.0, 10.0, 10.0], [0.0, 0.0, 0.0]),
+            ("BoxB", [10.0, 10.0, 10.0], [16.0, 0.0, 0.0]),
+        ]);
+        let p_b = ids[1];
+        let chk = g.check_placement_and_daughters(p_b, Some(&[p_b]), REPORT_DEPTH);
+        let sfixes = g.suggest_solid_fixes(p_b, &chk, REPORT_DEPTH, true);
+        assert!(!sfixes.is_empty(), "expected solid fixes for overlapping boxes");
+        assert_eq!(sfixes[0].remaining_problems, 0, "sfixes={sfixes:?}");
+        // One-sided trim should shrink dx by ~2 mm (total face move ~4 mm).
+        assert!(sfixes[0].delta_mm < 5.0, "best={:?}", sfixes[0]);
+
+        // 2. Concentric overlapping tubes: TubeOuter (r=10..20) overlaps TubeInner (r=0..12) by 2 mm.
+        let mut b = Builder::new();
+        let air = b.add_material("Air");
+        let iron = b.add_material("Iron");
+        let sw = b.add_solid("World", &Solid::Box { dx: 100.0, dy: 100.0, dz: 100.0 });
+        let s_in = b.add_solid("Inner", &Solid::Tube { rmin: 0.0, rmax: 12.0, dz: 20.0, phi: Phi::FULL });
+        let s_out = b.add_solid("Outer", &Solid::Tube { rmin: 10.0, rmax: 20.0, dz: 20.0, phi: Phi::FULL });
+        let v_in = b.add_volume(Volume { name: "InV".into(), kind: VolumeKind::Solid { solid: s_in, material: iron }, placements: 0..0 });
+        let v_out = b.add_volume(Volume { name: "OutV".into(), kind: VolumeKind::Solid { solid: s_out, material: iron }, placements: 0..0 });
+        let r = b.add_placements([
+            Placement { name: "In_0".into(), copy_number: 0, volume: v_in, transform: Affine::IDENTITY, many: false },
+            Placement { name: "Out_0".into(), copy_number: 0, volume: v_out, transform: Affine::IDENTITY, many: false },
+        ]);
+        let p_in = r.start;
+        let vw = b.add_volume(Volume { name: "World".into(), kind: VolumeKind::Solid { solid: sw, material: air }, placements: r });
+        let gt = b.build(vw).unwrap();
+        let chkt = gt.check_placement_and_daughters(p_in, Some(&[p_in]), REPORT_DEPTH);
+        let tfixes = gt.suggest_solid_fixes(p_in, &chkt, REPORT_DEPTH, true);
+        assert!(!tfixes.is_empty(), "expected tube shrink suggestion");
+        assert_eq!(tfixes[0].remaining_problems, 0, "tfixes={tfixes:?}");
+        assert!(tfixes[0].delta_mm >= 2.0 && tfixes[0].delta_mm < 2.5, "best={:?}", tfixes[0]);
+
+        // 3. DaughterProtrusion: Mother (dx=10) contains Daughter (dx=14) -> grow mother dx +4 mm!
+        let mut bm = Builder::new();
+        let air = bm.add_material("Air");
+        let iron = bm.add_material("Iron");
+        let sw = bm.add_solid("World", &Solid::Box { dx: 100.0, dy: 100.0, dz: 100.0 });
+        let sm = bm.add_solid("MotherB", &Solid::Box { dx: 10.0, dy: 20.0, dz: 20.0 });
+        let sd = bm.add_solid("DaughB", &Solid::Box { dx: 14.0, dy: 10.0, dz: 10.0 });
+        let vd = bm.add_volume(Volume { name: "Daugh".into(), kind: VolumeKind::Solid { solid: sd, material: iron }, placements: 0..0 });
+        let rd = bm.add_placements([Placement { name: "D_0".into(), copy_number: 0, volume: vd, transform: Affine::IDENTITY, many: false }]);
+        let vm = bm.add_volume(Volume { name: "Mother".into(), kind: VolumeKind::Solid { solid: sm, material: iron }, placements: rd });
+        let rw = bm.add_placements([Placement { name: "M_0".into(), copy_number: 0, volume: vm, transform: Affine::IDENTITY, many: false }]);
+        let p_m = rw.start;
+        let vw = bm.add_volume(Volume { name: "World".into(), kind: VolumeKind::Solid { solid: sw, material: air }, placements: rw });
+        let gm = bm.build(vw).unwrap();
+        let chkm = gm.check_placement_and_daughters(p_m, Some(&[p_m]), REPORT_DEPTH);
+        assert!(chkm.problems.iter().any(|p| matches!(p.kind, LocalProblemKind::DaughterProtrusion { .. })));
+        let mfixes = gm.suggest_solid_fixes(p_m, &chkm, REPORT_DEPTH, false);
+        assert!(!mfixes.is_empty(), "expected mother-grow suggestion");
+        assert_eq!(mfixes[0].remaining_problems, 0, "mfixes={mfixes:?}");
     }
 }

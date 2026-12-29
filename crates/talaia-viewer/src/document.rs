@@ -7,7 +7,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
-use talaia::check::{Check, CheckOptions, FixSuggestion, LocalCheck, REPORT_DEPTH};
+use talaia::check::{
+    Check, CheckOptions, FixSuggestion, LocalCheck, REPORT_DEPTH, SolidFixSuggestion,
+};
 use talaia::draft::{DraftPatch, FaceDraft, PlacementDraft, SolidDraft, SolidPatch};
 use talaia::solid::Solid;
 use talaia::vec3::{dot, scale, sub};
@@ -820,7 +822,9 @@ pub struct Document {
     /// Live local check & overlap-breaking suggestions for the picked/edited placement.
     pub local_check: Option<LocalCheck>,
     pub local_fixes: Vec<FixSuggestion>,
-    local_check_worker: Latest<(LocalCheck, Vec<FixSuggestion>)>,
+    pub local_solid_fixes: Vec<SolidFixSuggestion>,
+    #[allow(clippy::type_complexity)]
+    local_check_worker: Latest<(LocalCheck, Vec<FixSuggestion>, Vec<SolidFixSuggestion>)>,
     mother_recheck_worker: Latest<MotherRecheck>,
     /// Draw found problem boxes and slice-seen overlap markers over the 3D view.
     pub problems_on_top: bool,
@@ -938,6 +942,7 @@ impl Document {
             check_task: None,
             local_check: None,
             local_fixes: Vec::new(),
+            local_solid_fixes: Vec::new(),
             local_check_worker: Latest::new("local-check", Some(ctx.clone())),
             mother_recheck_worker: Latest::new("mother-recheck", Some(ctx.clone())),
             problems_on_top: false,
@@ -1016,7 +1021,7 @@ impl Document {
                 }
             }
         }
-        if let Some((chk, fixes)) = self.local_check_worker.latest() {
+        if let Some((chk, fixes, solid_fixes)) = self.local_check_worker.latest() {
             let current_p = self
                 .picked
                 .as_ref()
@@ -1024,6 +1029,7 @@ impl Document {
             if current_p == Some(chk.placement) {
                 self.local_check = Some(chk);
                 self.local_fixes = fixes;
+                self.local_solid_fixes = solid_fixes;
             }
         }
         if let Some(m) = self.mother_recheck_worker.latest()
@@ -2239,17 +2245,20 @@ impl Document {
         let Some(pk) = &self.picked else {
             self.local_check = None;
             self.local_fixes.clear();
+            self.local_solid_fixes.clear();
             return;
         };
         let ep = pk.edit_path();
         let Some(&p) = ep.last() else {
             self.local_check = None;
             self.local_fixes.clear();
+            self.local_solid_fixes.clear();
             return;
         };
         if (p as usize) >= self.g.placements.len() {
             self.local_check = None;
             self.local_fixes.clear();
+            self.local_solid_fixes.clear();
             return;
         }
         let g = self.g.clone();
@@ -2259,12 +2268,22 @@ impl Document {
             .map_or(REPORT_DEPTH, |r| r.min_depth);
         self.local_check_worker.send(move || {
             let chk = g.check_placement_and_daughters(p, Some(&ep), min_depth);
-            let fixes = if with_fixes && !chk.problems.is_empty() {
-                g.suggest_placement_fixes(p, &chk, min_depth)
+            let (fixes, solid_fixes) = if with_fixes && !chk.problems.is_empty() {
+                let pf = g.suggest_placement_fixes(p, &chk, min_depth);
+                let vol = g.placements[p as usize].volume;
+                let allow_shift = g.placement_instance_count(p) <= 1
+                    && match g.volumes[vol as usize].kind {
+                        talaia::geometry::VolumeKind::Solid { solid, .. } => {
+                            g.solid_usage(solid).0 <= 1
+                        }
+                        talaia::geometry::VolumeKind::Assembly => false,
+                    };
+                let sf = g.suggest_solid_fixes(p, &chk, min_depth, allow_shift);
+                (pf, sf)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
-            (chk, fixes)
+            (chk, fixes, solid_fixes)
         });
     }
 
@@ -2721,6 +2740,8 @@ impl Document {
         self.picked = None;
         self.local_check = None;
         self.local_fixes.clear();
+        self.local_solid_fixes.clear();
+        self.edit_operand = None;
     }
 
     pub fn clear_ruler(&mut self) {

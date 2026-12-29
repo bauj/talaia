@@ -1180,6 +1180,7 @@ impl ViewerApp {
                     doc.edit_operand,
                     doc.local_check.as_ref(),
                     &doc.local_fixes,
+                    &doc.local_solid_fixes,
                 ) {
                     match asked {
                         inspector::Asked::Ancestor(n) => doc.pick_ancestor(n),
@@ -1221,6 +1222,12 @@ impl ViewerApp {
                         inspector::Asked::CommitSolidDrag => doc.commit_solid_drag(),
                         inspector::Asked::SetSolid(s, val) => doc.set_solid(s, val),
                         inspector::Asked::SelectOperand(op) => doc.edit_operand = op,
+                        inspector::Asked::ApplyFaceEdit {
+                            solid,
+                            new_solid,
+                            placement,
+                            label,
+                        } => doc.apply_face_edit(solid, *new_solid, placement, label),
                     }
                 }
             });

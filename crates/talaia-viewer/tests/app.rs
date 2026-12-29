@@ -1517,3 +1517,80 @@ fn boolean_tree_operand_edit_undo_and_save_round_trip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn solid_fix_suggestion_clears_overlap_and_undoes() {
+    let _one = serial();
+    let dir = std::env::temp_dir().join(format!("talaia_solid_fix_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gdml_path = dir.join("tubes.gdml");
+    let gdml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <materials>
+    <material name="G4_AIR" Z="7"><D value="0.0012"/><atom value="14.0"/></material>
+    <material name="Iron" Z="26"><D value="7.87"/><atom value="55.85"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="200" y="200" z="200" lunit="mm"/>
+    <tube name="InnerTube" rmin="0" rmax="12" z="40" deltaphi="360" lunit="mm" aunit="deg"/>
+    <tube name="OuterTube" rmin="10" rmax="20" z="40" deltaphi="360" lunit="mm" aunit="deg"/>
+  </solids>
+  <structure>
+    <volume name="InnerV"><materialref ref="Iron"/><solidref ref="InnerTube"/></volume>
+    <volume name="OuterV"><materialref ref="Iron"/><solidref ref="OuterTube"/></volume>
+    <volume name="World">
+      <materialref ref="G4_AIR"/>
+      <solidref ref="WorldBox"/>
+      <physvol name="Inner_0"><volumeref ref="InnerV"/></physvol>
+      <physvol name="Outer_0"><volumeref ref="OuterV"/></physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>
+"#;
+    std::fs::write(&gdml_path, gdml).unwrap();
+
+    let p_clone = gdml_path.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 650.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(cc, Some(p_clone.clone()), BackendChoice::Cpu, DevOptions::default())
+        });
+    step_until(&mut h, "geometry to open", |a| {
+        a.document().is_some() || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    // Pick Inner_0 (placement 0) and wait for local_solid_fixes.
+    {
+        let doc = h.state_mut().document_mut().unwrap();
+        doc.pick_path(vec![0], Some([5.0, 0.0, 0.0]));
+    }
+    step_until(&mut h, "solid fix suggestions to land", |a| {
+        a.document()
+            .is_some_and(|d| d.local_check.is_some() && !d.local_solid_fixes.is_empty())
+    });
+
+    let fix = h.state().document().unwrap().local_solid_fixes[0].clone();
+    assert_eq!(fix.remaining_problems, 0);
+    h.state_mut().document_mut().unwrap().apply_face_edit(
+        fix.solid,
+        fix.new_solid,
+        fix.placement,
+        fix.label,
+    );
+    step_until(&mut h, "local check to turn clear", |a| {
+        a.document()
+            .is_some_and(|d| d.local_check.as_ref().is_some_and(|c| c.problems.is_empty()))
+    });
+
+    // Undo restores the overlap.
+    h.state_mut().document_mut().unwrap().undo();
+    step_until(&mut h, "local check to report overlap again", |a| {
+        a.document()
+            .is_some_and(|d| d.local_check.as_ref().is_some_and(|c| !c.problems.is_empty()))
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2,7 +2,7 @@
 //! picked. Its path level by level (each level picks that ancestor), its volume, solid
 //! and material, the placement's transform in its mother, and the point.
 
-use talaia::check::{FixSuggestion, LocalCheck, LocalProblemKind};
+use talaia::check::{FixSuggestion, LocalCheck, LocalProblemKind, SolidFixSuggestion};
 use talaia::geometry::VolumeKind;
 use talaia::solid::{Phi, Solid};
 use talaia::view::short_name;
@@ -63,6 +63,13 @@ pub enum Asked {
     SetSolid(u32, Solid),
     /// Select (or deselect) an operand inside a boolean solid tree.
     SelectOperand(Option<OperandTarget>),
+    /// Apply a pre-verified solid-parameter (and optional compensating shift) fix.
+    ApplyFaceEdit {
+        solid: u32,
+        new_solid: Box<Solid>,
+        placement: Option<(u32, Affine)>,
+        label: String,
+    },
 }
 
 fn row(ui: &mut egui::Ui, key: &str, value: impl Into<egui::WidgetText>) {
@@ -95,6 +102,7 @@ pub fn ui(
     edit_operand: Option<OperandTarget>,
     local_check: Option<&LocalCheck>,
     local_fixes: &[FixSuggestion],
+    local_solid_fixes: &[SolidFixSuggestion],
 ) -> Option<Asked> {
     let Some(pk) = picked else {
         ui.weak("Click a volume in either view to inspect it.");
@@ -566,7 +574,7 @@ pub fn ui(
                             }
                         });
                     }
-                    if !local_fixes.is_empty() {
+                    if !local_fixes.is_empty() || !local_solid_fixes.is_empty() {
                         ui.add_space(2.0);
                         ui.label(egui::RichText::new("Suggested fixes").small().weak());
                         for fix in local_fixes {
@@ -588,6 +596,33 @@ pub fn ui(
                                 .clicked()
                             {
                                 asked = Some(Asked::SetPlacementTransform(p, fix.transform));
+                            }
+                        }
+                        for sfix in local_solid_fixes {
+                            let status = if sfix.remaining_problems == 0 {
+                                "clears all".to_string()
+                            } else {
+                                format!("{} left", sfix.remaining_problems)
+                            };
+                            let lbl = format!(
+                                "{} {:.2} mm — {status}",
+                                sfix.label, sfix.delta_mm
+                            );
+                            if ui
+                                .small_button(lbl.clone())
+                                .on_hover_text(if sfix.placement.is_some() {
+                                    "Adjusts solid parameter and shifts placement so opposite face stays fixed"
+                                } else {
+                                    "Adjusts solid parameter symmetrically"
+                                })
+                                .clicked()
+                            {
+                                asked = Some(Asked::ApplyFaceEdit {
+                                    solid: sfix.solid,
+                                    new_solid: Box::new(sfix.new_solid.clone()),
+                                    placement: sfix.placement,
+                                    label: lbl,
+                                });
                             }
                         }
                     }
