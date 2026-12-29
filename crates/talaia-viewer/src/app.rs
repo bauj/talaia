@@ -1835,7 +1835,15 @@ fn view3d_ui(
             doc.fit_3d(w as f64 / h as f64);
         }
     }
-    let over_gizmo = gizmo::ui(ui, rect, &mut doc.orbit);
+    let mut over_gizmo = gizmo::ui(ui, rect, &mut doc.orbit);
+    if doc.show_axes_3d
+        && let Some(tr) = gizmo::triad_rect(rect, doc.axes_offset_3d)
+        && ui
+            .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+            .is_some_and(|p| tr.contains(p))
+    {
+        over_gizmo = true;
+    }
     if !over_gizmo {
         navigation::navigate_3d(ui, &response, rect, doc);
     }
@@ -1937,10 +1945,6 @@ fn view3d_ui(
     );
     let look = doc.look_3d();
     doc.view3d.frame(&painter, rect, cam.clone(), look);
-    // World-origin XYZ coordinate frame axes (toggleable from Display menu).
-    if doc.show_axes_3d {
-        gizmo::draw_origin_axes_3d(&proj, crate::handles::handle_size(doc) * 1.15, &painter);
-    }
     // Cut outlines, 3D slice plane rectangle, and interactive handles.
     cut_handles.overlay(&proj, &response, doc, &painter);
     // 3D placement move/rotate gizmo (when Move tool is active) and Alt-drag face overlay.
@@ -1987,6 +1991,20 @@ fn view3d_ui(
     }
     if let Some(p) = doc.drag_pivot.and_then(to_screen) {
         painter.circle_stroke(p, 5.0, egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 150, 255)));
+    }
+    if doc.show_axes_3d {
+        let [f, r, u] = cam.basis();
+        let out_n = [-f[0], -f[1], -f[2]];
+        gizmo::triad_widget(
+            ui,
+            "axes_3d",
+            rect,
+            r,
+            u,
+            out_n,
+            false,
+            &mut doc.axes_offset_3d,
+        );
     }
 }
 
@@ -2121,9 +2139,21 @@ fn slice_ui(
     let look = doc.look_slice();
     let (events, response) = doc.slice.ui(ui, look);
     let slice_painter = ui.painter_at(response.rect);
-    if doc.show_axes_slice {
-        gizmo::draw_axes_slice(&doc.slice.state, response.rect, &slice_painter);
-    }
+    let over_slice_axes = if doc.show_axes_slice {
+        let fr = doc.slice.state.frame();
+        gizmo::triad_widget(
+            ui,
+            "axes_slice",
+            response.rect,
+            fr.u,
+            fr.v,
+            fr.n,
+            true,
+            &mut doc.axes_offset_slice,
+        )
+    } else {
+        false
+    };
     ruler::draw_slice(
         &doc.slice.state,
         response.rect,
@@ -2168,8 +2198,8 @@ fn slice_ui(
     } else if !alt_down {
         doc.face_slice_hover = None;
     }
-    let slice_face_taken =
-        placement_gizmo.input_face_slice(&events, &response, snap_radius, doc);
+    let slice_face_taken = !over_slice_axes
+        && placement_gizmo.input_face_slice(&events, &response, snap_radius, doc);
     placement_gizmo.overlay_face_slice(
         &doc.slice.state,
         response.rect,
@@ -2177,7 +2207,7 @@ fn slice_ui(
         doc,
         &slice_painter,
     );
-    if !slice_face_taken {
+    if !over_slice_axes && !slice_face_taken {
         match doc.tool {
             Tool::Select => {
                 if let Some(p) = events.clicked {

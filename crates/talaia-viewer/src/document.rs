@@ -806,10 +806,14 @@ pub struct Document {
     gpu_fallback_reason: Option<String>,
     /// Show cut outlines and handles in the 3D view (selected cut is always shown).
     pub show_cuts: bool,
-    /// Show world-origin XYZ coordinate frame axes in the 3D view (default on).
+    /// Show moveable bottom-left XYZ triad in the 3D view (default on).
     pub show_axes_3d: bool,
-    /// Show coordinate frame axes & corner triad in the 2D slice view (default on).
+    /// Show moveable bottom-left 3D XYZ triad in the 2D slice view (default on).
     pub show_axes_slice: bool,
+    /// Bottom-left offset (points) of the moveable XYZ triad in the 3D view.
+    pub axes_offset_3d: egui::Vec2,
+    /// Bottom-left offset (points) of the moveable XYZ triad in the 2D slice view.
+    pub axes_offset_slice: egui::Vec2,
     /// Show the 2D slice plane rectangle and handles in the 3D view.
     pub slice_in_3d: bool,
     /// True while the user is dragging/editing the slice plane position/angle in its header.
@@ -948,6 +952,8 @@ impl Document {
             show_cuts: true,
             show_axes_3d: true,
             show_axes_slice: true,
+            axes_offset_3d: egui::vec2(10.0, 10.0),
+            axes_offset_slice: egui::vec2(10.0, 10.0),
             slice_in_3d: false,
             slice_moving: false,
             cut_at_slice: false,
