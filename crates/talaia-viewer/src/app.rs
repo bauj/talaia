@@ -634,6 +634,26 @@ impl ViewerApp {
                         self.settings.sidebar_open = Some(open_sb);
                         self.settings.save();
                     }
+                    if let Screen::Ready(doc) = &mut self.screen {
+                        ui.separator();
+                        let on_cpu = doc.backend_choice() == BackendChoice::Cpu;
+                        if ui
+                            .selectable_label(!on_cpu, "3D backend: GPU (fast)")
+                            .on_hover_text("Fast f32 GPU ray tracer")
+                            .clicked()
+                        {
+                            self.choice = BackendChoice::Auto;
+                            doc.set_backend_choice(BackendChoice::Auto);
+                        }
+                        if ui
+                            .selectable_label(on_cpu, "3D backend: CPU (exact, shows overlaps)")
+                            .on_hover_text("Exact f64 CPU ray tracer; draws magenta overlap stripes")
+                            .clicked()
+                        {
+                            self.choice = BackendChoice::Cpu;
+                            doc.set_backend_choice(BackendChoice::Cpu);
+                        }
+                    }
                     ui.separator();
                     let cur = self.settings.theme();
                     for (t, name) in [
@@ -969,17 +989,30 @@ impl ViewerApp {
                         doc.view3d.backend_name(),
                         if doc.gpu_pending() { " (GPU compiling…)" } else { "" }
                     );
-                    ui.label(chip).on_hover_text(format!(
-                        "preview {:.1} ms ({} so far), full {:.1} ms ({}), composing {:.1} ms\n\
-                         preview scale {} (GPU) / {} (CPU)",
-                        1e3 * s.preview_s,
-                        s.previews,
-                        1e3 * s.full_s,
-                        s.fulls,
-                        1e3 * s.compose_s,
-                        doc.view3d.preview_scale_gpu,
-                        doc.view3d.preview_scale_cpu
-                    ));
+                    if ui
+                        .small_button(chip)
+                        .on_hover_text(format!(
+                            "Click to switch between GPU (fast) and CPU (exact, shows overlaps)\n\
+                             preview {:.1} ms ({} so far), full {:.1} ms ({}), composing {:.1} ms\n\
+                             preview scale {} (GPU) / {} (CPU)",
+                            1e3 * s.preview_s,
+                            s.previews,
+                            1e3 * s.full_s,
+                            s.fulls,
+                            1e3 * s.compose_s,
+                            doc.view3d.preview_scale_gpu,
+                            doc.view3d.preview_scale_cpu
+                        ))
+                        .clicked()
+                    {
+                        let next = if doc.backend_choice() == BackendChoice::Cpu {
+                            BackendChoice::Auto
+                        } else {
+                            BackendChoice::Cpu
+                        };
+                        self.choice = next;
+                        doc.set_backend_choice(next);
+                    }
                     ui.separator();
                     if let Some((step, secs)) = doc.check_running() {
                         if ui.small_button("Cancel").clicked() {

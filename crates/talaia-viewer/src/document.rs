@@ -1872,6 +1872,9 @@ impl Document {
     /// Upload the current visibility to the GPU if available, falling back to CPU when
     /// the rules or active cuts exceed the GPU's limits and switching back once they fit.
     fn sync_gpu_visibility(&mut self, ctx: &egui::Context) {
+        if self.backend_choice == BackendChoice::Cpu {
+            return;
+        }
         let Some(ready) = &self.gpu_ready else {
             return;
         };
@@ -1911,6 +1914,49 @@ impl Document {
                         self.g.clone(),
                         Some(ctx.clone()),
                     )));
+                }
+            }
+        }
+    }
+
+    pub fn backend_choice(&self) -> BackendChoice {
+        self.backend_choice
+    }
+
+    /// Switch the 3D tracing backend live between GPU and exact CPU.
+    pub fn set_backend_choice(&mut self, choice: BackendChoice) {
+        self.backend_choice = choice;
+        let ctx = self.ctx.clone();
+        match choice {
+            BackendChoice::Cpu => {
+                self.gpu = None;
+                self.gpu_fallback = false;
+                if self.view3d.on_gpu() {
+                    self.view3d.set_backend(Box::new(CpuBackend::new(
+                        self.g.clone(),
+                        Some(ctx),
+                    )));
+                }
+                self.messages
+                    .push("switched 3D backend to CPU (exact)".into());
+            }
+            BackendChoice::Auto | BackendChoice::Gpu => {
+                if self.gpu_ready.is_some() {
+                    self.gpu_fallback = false;
+                    self.sync_gpu_visibility(&ctx);
+                } else if self.gpu.is_none() {
+                    if let Some(a) = self.adapter.clone() {
+                        let g = self.g.clone();
+                        let allow_sw = choice == BackendChoice::Gpu;
+                        self.gpu = Some(Task::spawn(
+                            "gpu-prepare",
+                            Some(ctx),
+                            move |_, send| send(backend::prepare_gpu(&g, &a, allow_sw)),
+                        ));
+                        self.messages.push("preparing GPU backend…".into());
+                    } else {
+                        self.messages.push("no GPU adapter available".into());
+                    }
                 }
             }
         }
