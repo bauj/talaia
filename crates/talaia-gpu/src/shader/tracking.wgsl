@@ -116,6 +116,7 @@ fn locate(start: u32, t: f32) -> Located {
         let lv = volume_level(level_volume(l - 1u));
         var e = NONE;
         if lv != NONE {
+            g_search_inside = inside_x(l - 1u);
             e = find_entry(lv, Ray(r.o + t * r.d, r.d));
         }
         if e == NONE {

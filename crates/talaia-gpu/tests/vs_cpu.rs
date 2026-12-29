@@ -716,3 +716,97 @@ fn solid_patch_matches_fresh_upload() {
         }
     }
 }
+
+#[test]
+fn hidden_overlapping_sibling_does_not_mask_isolated_volume() {
+    use talaia::geometry::{Builder, Placement, Volume, VolumeKind};
+    use talaia::solid::Solid;
+    use talaia::Affine;
+
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let mut b = Builder::new();
+    let air = b.add_material("Air");
+    let iron = b.add_material("Iron");
+    let s_world = b.add_solid(
+        "World",
+        &Solid::Box {
+            dx: 200.0,
+            dy: 200.0,
+            dz: 200.0,
+        },
+    );
+    let s_cone = b.add_solid(
+        "Block",
+        &Solid::Box {
+            dx: 40.0,
+            dy: 40.0,
+            dz: 40.0,
+        },
+    );
+    let v_first = b.add_volume(Volume {
+        name: "First".into(),
+        kind: VolumeKind::Solid {
+            solid: s_cone,
+            material: iron,
+        },
+        placements: 0..0,
+    });
+    let v_second = b.add_volume(Volume {
+        name: "Second".into(),
+        kind: VolumeKind::Solid {
+            solid: s_cone,
+            material: iron,
+        },
+        placements: 0..0,
+    });
+    // Coincident ONLY siblings: First is defined before Second.
+    let r = b.add_placements([
+        Placement {
+            name: "First_0".into(),
+            copy_number: 0,
+            volume: v_first,
+            transform: Affine::IDENTITY,
+            many: false,
+        },
+        Placement {
+            name: "Second_0".into(),
+            copy_number: 0,
+            volume: v_second,
+            transform: Affine::IDENTITY,
+            many: false,
+        },
+    ]);
+    let v_world = b.add_volume(Volume {
+        name: "World".into(),
+        kind: VolumeKind::Solid {
+            solid: s_world,
+            material: air,
+        },
+        placements: r,
+    });
+    let g = b.build(v_world).unwrap();
+
+    // Hide World and First, isolate Second.
+    let mut vis = Visibility::all(&g);
+    vis.drawn[v_world as usize] = false;
+    vis.drawn[v_first as usize] = false;
+    vis.drawn[v_second as usize] = true;
+
+    let cam = talaia::Camera::fit(&g.solids[s_cone as usize].bbox, [-0.6, -0.7, 0.4], 64, 64);
+    let e = g.export();
+    let gg = GpuGeometry::new(gpu, &e).expect("upload");
+    gg.set_visibility(gpu, &e, &GpuVisibility::new(&g, &e, &vis).expect("vis"))
+        .expect("set vis");
+    let frame = gg.render(gpu, &cam).expect("render");
+    let hits_second = frame
+        .hits
+        .iter()
+        .filter(|h| gg.hit_volume(h) == Some(v_second))
+        .count();
+    assert!(
+        hits_second > 500,
+        "expected Second to be visible when First is hidden, got {hits_second} hits"
+    );
+}

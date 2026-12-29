@@ -40,9 +40,12 @@ fn has_grid(lb: u32) -> bool {
 // unsupported one may hold the point, or NONE.
 const PROBLEM: u32 = 0x80000000u;
 
-// Candidates seen so far by `find_entry`: the lowest ONLY entry holding the
-// point, the MANY one that wins (`many_wins`), an unsupported one.
+// Candidates seen so far by `find_entry`: the lowest worth-entering ONLY entry
+// holding the point, the lowest hidden ONLY entry (so a hidden daughter still
+// carves a hole in a visible mother, without masking a visible overlapping
+// sibling), the MANY one that wins (`many_wins`), an unsupported one.
 var<private> f_only: u32;
+var<private> f_only_hidden: u32;
 var<private> f_many: u32;
 var<private> f_unsup: u32;
 
@@ -51,6 +54,10 @@ fn consider(e: u32, r: Ray) {
         return;
     }
     let many = entry_many(e);
+    let worth = worth_entering(e);
+    if !many && !worth && (f_only != NONE || e >= f_only_hidden) {
+        return;
+    }
     if many && f_many != NONE && !many_wins(e, f_many) {
         return;
     }
@@ -60,8 +67,10 @@ fn consider(e: u32, r: Ray) {
         case 1u: {
             if many {
                 f_many = e;
-            } else {
+            } else if worth {
                 f_only = e;
+            } else {
+                f_only_hidden = e;
             }
         }
         case 2u: {
@@ -75,11 +84,13 @@ fn consider(e: u32, r: Ray) {
 
 // The daughter entry of level `lv` holding the point `r.o` (the ray in the
 // level's frame, at the point): MANY rules 1–2 (design.md, section 6). An
-// ONLY daughter wins; otherwise the MANY one `many_wins` picks.
-// Rule 1 holds as the level is only searched inside its volume. Overlapping
-// ONLY daughters are not detected: the lowest index wins.
+// ONLY daughter wins (preferring worth-entering entries over hidden ones so a
+// hidden overlapping sibling does not erase an isolated volume); otherwise the
+// MANY one `many_wins` picks.
+// Rule 1 holds as the level is only searched inside its volume.
 fn find_entry(lv: u32, r: Ray) -> u32 {
     f_only = NONE;
+    f_only_hidden = NONE;
     f_many = NONE;
     f_unsup = NONE;
     let lb = level_base(lv);
@@ -129,6 +140,9 @@ fn find_entry(lv: u32, r: Ray) -> u32 {
     }
     if f_only != NONE {
         return f_only;
+    }
+    if f_only_hidden != NONE {
+        return f_only_hidden;
     }
     if f_many != NONE {
         return f_many;
