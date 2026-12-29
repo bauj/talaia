@@ -185,6 +185,20 @@ impl Geometry {
         self.volumes[v as usize].placements.start
     }
 
+    /// Return the placement chain inside `mother`'s level ending at `target_placement`
+    /// (length 1 for direct daughters, > 1 when inside an assembly).
+    pub fn entry_chain(&self, mother: u32, target_placement: u32) -> Option<Vec<u32>> {
+        let li = self.search.level_index(mother)?;
+        let lvl = &self.search.levels[li as usize];
+        for e in &lvl.entries {
+            let chain = lvl.chain(e);
+            if chain.last() == Some(&target_placement) {
+                return Some(chain.to_vec());
+            }
+        }
+        None
+    }
+
     /// How many physical instances of logical volume `v` exist below the world.
     pub fn instance_count(&self, v: u32) -> u64 {
         self.instance_ids()

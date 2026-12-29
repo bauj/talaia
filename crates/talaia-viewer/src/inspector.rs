@@ -16,6 +16,8 @@ use crate::pick::{Picked, instance_box, placements_of};
 pub enum Asked {
     /// Pick the ancestor whose path is this long (a prefix of the pick's).
     Ancestor(usize),
+    /// Pick a specific placement path (e.g. clicking an overlapping sibling or daughter).
+    PickPath(Vec<u32>, Option<[f64; 3]>),
     /// Hide this volume and everything inside it.
     HideVolume(String),
     /// Isolate this volume and everything inside it.
@@ -102,6 +104,28 @@ pub fn ui(
                 ui.visuals().warn_fg_color,
                 format!("{}: {}", l.status.name(), talaia::describe(g, l)),
             );
+            if l.status == Status::Overlap && !l.involved.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Select:").small().weak());
+                    for rel in &l.involved {
+                        let Some(&leaf_p) = rel.last() else {
+                            continue;
+                        };
+                        let pl = &g.placements[leaf_p as usize];
+                        let vname = short_name(&g.volumes[pl.volume as usize].name);
+                        let lbl = format!("{vname} [{}]", pl.copy_number);
+                        if ui
+                            .small_button(lbl)
+                            .on_hover_text("Select this overlapping volume in the inspector")
+                            .clicked()
+                        {
+                            let mut path = l.path.clone();
+                            path.extend_from_slice(rel);
+                            asked = Some(Asked::PickPath(path, Some(pk.point)));
+                        }
+                    }
+                });
+            }
         }
 
         if let Some(v) = pk.volume(g) {
@@ -406,31 +430,69 @@ pub fn ui(
                         ),
                     );
                     for prob in chk.problems.iter().take(4) {
-                        let (desc, col) = match prob.kind {
-                            LocalProblemKind::Overlap { other_volume, .. } => (
-                                format!(
-                                    "overlap with {} ({:.2} mm)",
-                                    short_name(&g.volumes[other_volume as usize].name),
-                                    prob.depth
-                                ),
-                                crate::problems::OVERLAP_COLOUR,
-                            ),
+                        let (desc, col, target_path) = match prob.kind {
+                            LocalProblemKind::Overlap {
+                                other_volume,
+                                other_placement,
+                            } => {
+                                let tp = prefix_to_volume(g, &edit_path, prob.mother).and_then(
+                                    |mut base| {
+                                        let chain =
+                                            resolve_entry_chain(g, prob.mother, other_placement)?;
+                                        base.extend_from_slice(&chain);
+                                        Some(base)
+                                    },
+                                );
+                                (
+                                    format!(
+                                        "overlap with {} ({:.2} mm)",
+                                        short_name(&g.volumes[other_volume as usize].name),
+                                        prob.depth
+                                    ),
+                                    crate::problems::OVERLAP_COLOUR,
+                                    tp,
+                                )
+                            }
                             LocalProblemKind::Protrusion => (
                                 format!("protrudes mother ({:.2} mm)", prob.depth),
                                 crate::problems::PROTRUSION_COLOUR,
+                                prefix_to_volume(g, &edit_path, prob.mother),
                             ),
                             LocalProblemKind::DaughterProtrusion {
-                                daughter_volume, ..
-                            } => (
-                                format!(
-                                    "daughter {} protrudes ({:.2} mm)",
-                                    short_name(&g.volumes[daughter_volume as usize].name),
-                                    prob.depth
-                                ),
-                                crate::problems::PROTRUSION_COLOUR,
-                            ),
+                                daughter_volume,
+                                daughter_placement,
+                            } => {
+                                let tp = resolve_entry_chain(g, prob.mother, daughter_placement)
+                                    .map(|chain| {
+                                        let mut base = edit_path.clone();
+                                        base.extend_from_slice(&chain);
+                                        base
+                                    });
+                                (
+                                    format!(
+                                        "daughter {} protrudes ({:.2} mm)",
+                                        short_name(&g.volumes[daughter_volume as usize].name),
+                                        prob.depth
+                                    ),
+                                    crate::problems::PROTRUSION_COLOUR,
+                                    tp,
+                                )
+                            }
                         };
-                        ui.label(egui::RichText::new(format!("  • {desc}")).small().color(col));
+                        let resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("  • {desc}")).small().color(col),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if let Some(tp) = target_path {
+                            let resp = resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Click to select this volume");
+                            if resp.clicked() {
+                                asked = Some(Asked::PickPath(tp, prob.world_point));
+                            }
+                        }
                     }
                     if !local_fixes.is_empty() {
                         ui.add_space(2.0);
@@ -476,6 +538,22 @@ pub fn ui(
         );
     });
     asked
+}
+
+fn prefix_to_volume(g: &Geometry, path: &[u32], target_v: u32) -> Option<Vec<u32>> {
+    if g.world == target_v {
+        return Some(Vec::new());
+    }
+    for (k, &p) in path.iter().enumerate() {
+        if g.placements[p as usize].volume == target_v {
+            return Some(path[..=k].to_vec());
+        }
+    }
+    None
+}
+
+fn resolve_entry_chain(g: &Geometry, mother_v: u32, target_p: u32) -> Option<Vec<u32>> {
+    g.entry_chain(mother_v, target_p)
 }
 
 /// Interactive drag state accumulated across DragValues in the Solid section.

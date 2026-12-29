@@ -1097,6 +1097,7 @@ impl ViewerApp {
                 ) {
                     match asked {
                         inspector::Asked::Ancestor(n) => doc.pick_ancestor(n),
+                        inspector::Asked::PickPath(path, pt) => doc.pick_path(path, pt),
                         inspector::Asked::HideVolume(name) => {
                             doc.apply(Edit::HideRule(with_contents(Rule::Volumes(vec![name]))));
                         }

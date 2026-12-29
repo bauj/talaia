@@ -2211,6 +2211,27 @@ impl Document {
         self.refresh_local_check(true);
     }
 
+    /// Pick a specific placement path (e.g. clicking an overlapping sibling or daughter in
+    /// the inspector).
+    pub fn pick_path(&mut self, path: Vec<u32>, point: Option<Vec3>) {
+        let world_box = pick::instance_box(&self.g, &path);
+        let pt = point
+            .or_else(|| world_box.map(|b| b.center()))
+            .or_else(|| self.picked.as_ref().map(|p| p.point))
+            .unwrap_or([0.0; 3]);
+        self.picked = Some(Picked {
+            point: pt,
+            label: talaia::Label {
+                status: talaia::Status::Inside,
+                path,
+                involved: Vec::new(),
+            },
+            world_box,
+            normal: None,
+        });
+        self.refresh_local_check(true);
+    }
+
     /// Frame the region in the 3D view for an image of `aspect`.
     pub fn fit_3d(&mut self, aspect: f64) {
         self.orbit = Orbit::fit(&self.region, aspect);
