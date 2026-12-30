@@ -488,15 +488,12 @@ fn run_gpu_batch(
     };
     let (w, h) = (job.width(), job.height());
     if batch.preview {
-        // Keep each GPU compute submission short (~4–8 ms) so eframe can run
-        // reprojection and present at 60 FPS between slices, and abort a sluggish
-        // preview once a newer camera is waiting.
+        // Keep each GPU compute submission short (~3–8 ms) so eframe can run
+        // reprojection and present at 60 FPS between slices, while always letting a
+        // started preview finish so `low_buf` never goes stale.
         let mut slices = 2usize;
         loop {
             if s.slot.lock().expect("slot").closed {
-                return false;
-            }
-            if t.elapsed() >= Duration::from_millis(30) && should_abort(s) {
                 return false;
             }
             let step_t = Instant::now();

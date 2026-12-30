@@ -299,8 +299,8 @@ impl View3d {
     /// draw the image over `rect`.
     pub fn frame(&mut self, painter: &egui::Painter, rect: egui::Rect, camera: Camera, look: Look) {
         self.look = Some(look.clone());
-        self.ask(camera.clone());
         self.land(&camera);
+        self.ask(camera.clone());
         if let Some(disp) = &mut self.display {
             let t = Instant::now();
             let id = disp.render(
@@ -366,9 +366,13 @@ impl View3d {
             self.preview_only = false;
             self.full_sent = false;
         } else if !self.full_sent {
+            let preview_landed = self
+                .shot
+                .as_ref()
+                .is_some_and(|s| s.generation == self.generation);
             let elapsed = self.last_move.elapsed();
-            if elapsed >= STILL_DELAY {
-                // Still long enough: the whole view at full resolution.
+            if preview_landed && elapsed >= STILL_DELAY {
+                // Still long enough and this camera's preview is in `low_buf`: trace full.
                 self.backend.start(Batch {
                     generation: self.generation,
                     camera,
@@ -376,7 +380,9 @@ impl View3d {
                     hiding: self.hiding.clone(),
                 });
                 self.full_sent = true;
-            } else if let Some(ctx) = &self.repaint {
+            } else if elapsed < STILL_DELAY
+                && let Some(ctx) = &self.repaint
+            {
                 ctx.request_repaint_after(STILL_DELAY - elapsed);
             }
         }
