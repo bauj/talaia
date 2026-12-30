@@ -1887,3 +1887,94 @@ fn picking_long_volume_does_not_retrace_3d_view() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn inspector_path_context_menu_isolates_ancestor() {
+    let _g = serial();
+    let dir = std::env::temp_dir().join(format!("talaia-app-path-ctx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gdml_path = dir.join("nested.gdml");
+    std::fs::write(
+        &gdml_path,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <materials>
+    <material name="G4_AIR" Z="7"><D value="0.0012"/><atom value="14.0"/></material>
+    <material name="G4_Si" Z="14"><D value="2.33"/><atom value="28.08"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="200" y="200" z="200" lunit="mm"/>
+    <box name="OuterBox" x="100" y="100" z="100" lunit="mm"/>
+    <box name="InnerBox" x="20" y="20" z="20" lunit="mm"/>
+  </solids>
+  <structure>
+    <volume name="InnerVol">
+      <materialref ref="G4_Si"/>
+      <solidref ref="InnerBox"/>
+    </volume>
+    <volume name="OuterVol">
+      <materialref ref="G4_AIR"/>
+      <solidref ref="OuterBox"/>
+      <physvol name="InnerPV">
+        <volumeref ref="InnerVol"/>
+      </physvol>
+    </volume>
+    <volume name="World">
+      <materialref ref="G4_AIR"/>
+      <solidref ref="WorldBox"/>
+      <physvol name="OuterPV">
+        <volumeref ref="OuterVol"/>
+      </physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>"#,
+    )
+    .unwrap();
+
+    let open_path = gdml_path.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 720.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(
+                cc,
+                Some(open_path.clone()),
+                BackendChoice::Cpu,
+                DevOptions::default(),
+            )
+        });
+    step_until(&mut h, "nested.gdml to load", |a| {
+        a.document().is_some_and(|d| !d.busy() && d.camera.is_some()) || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    // Pick InnerVol at the origin (path: [OuterPV, InnerPV]).
+    let path = {
+        let doc = h.state().document().unwrap();
+        doc.g.locate_point([0.0, 0.0, 0.0]).path
+    };
+    assert_eq!(path.len(), 2);
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .pick_path(path, Some([0.0, 0.0, 0.0]));
+    h.run_steps(2);
+
+    // Right-click the ancestor OuterPV entry in the Inspector's Path list and click Isolate
+    // (the popup menu's button is the last "Isolate" button in the tree).
+    h.get_by_label_contains("OuterPV").click_secondary();
+    h.run_steps(2);
+    let btns: Vec<_> = h.get_all_by_label("Isolate").collect();
+    assert!(btns.len() >= 2, "expected context menu Isolate button");
+    btns.last().unwrap().click();
+    h.run_steps(2);
+
+    let doc = h.state().document().unwrap();
+    assert_eq!(
+        doc.scene.hiding.isolate,
+        Some(talaia_scene::Rule::Volumes(vec!["OuterVol".into()]))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

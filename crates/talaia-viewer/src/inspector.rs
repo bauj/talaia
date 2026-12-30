@@ -243,12 +243,14 @@ pub fn ui(
         }
         for (k, &p) in l.path.iter().enumerate() {
             let pl = &g.placements[p as usize];
+            let v = pl.volume;
+            let vname = &g.volumes[v as usize].name;
             let text = format!(
                 "{}{}[{}]  {}",
                 "  ".repeat(k + 1),
                 short_name(&pl.name),
                 pl.copy_number,
-                short_name(&g.volumes[pl.volume as usize].name)
+                short_name(vname)
             );
             let last = k + 1 == l.path.len();
             let t = if last {
@@ -256,13 +258,38 @@ pub fn ui(
             } else {
                 egui::RichText::new(text)
             };
-            if ui
+            let resp = ui
                 .add(egui::Label::new(t).sense(egui::Sense::click()))
-                .on_hover_text("pick this instance")
-                .clicked()
-            {
+                .on_hover_text("Click to pick · Right-click to isolate, hide, or ghost");
+            if resp.clicked() {
                 asked = Some(Asked::Ancestor(k + 1));
             }
+            resp.context_menu(|ui| {
+                ui.label(egui::RichText::new(short_name(vname)).strong());
+                ui.separator();
+                if ui.button("Isolate").clicked() {
+                    asked = Some(Asked::IsolateVolume(vname.clone()));
+                    ui.close();
+                }
+                if ui.button("Hide").clicked() {
+                    asked = Some(Asked::HideVolume(vname.clone()));
+                    ui.close();
+                }
+                if hiding.is_ghost(v) {
+                    if ui.button("Unghost").clicked() {
+                        asked = Some(Asked::UnghostVolume(vname.clone()));
+                        ui.close();
+                    }
+                } else if ui.button("Ghost").clicked() {
+                    asked = Some(Asked::GhostVolume(vname.clone()));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Pick").clicked() {
+                    asked = Some(Asked::Ancestor(k + 1));
+                    ui.close();
+                }
+            });
         }
         if ui.small_button("Copy path").clicked() {
             ui.ctx().copy_text(g.path_text(&l.path));
