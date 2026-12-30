@@ -185,8 +185,64 @@ fn ring_angle(
     Some((pos - from).dot(dir) as f64 / (per_unit * rho))
 }
 
+/// Near-plane distance (mm) used to clip 3D cut overlays in perspective mode so polygons
+/// and edges stay visible when corners pass behind the camera eye.
+const NEAR_EPS: f64 = 1e-3;
+
+fn near_depth(cam: &Camera, p: Vec3) -> f64 {
+    let [f, _, _] = cam.basis();
+    dot(sub(p, cam.eye), f)
+}
+
+fn clip_segment_near(cam: &Camera, a: Vec3, b: Vec3) -> Option<(Vec3, Vec3)> {
+    if cam.ortho.is_some() {
+        return Some((a, b));
+    }
+    let da = near_depth(cam, a) - NEAR_EPS;
+    let db = near_depth(cam, b) - NEAR_EPS;
+    match (da >= 0.0, db >= 0.0) {
+        (true, true) => Some((a, b)),
+        (false, false) => None,
+        (true, false) => {
+            let t = da / (da - db);
+            Some((a, add(a, scale(sub(b, a), t))))
+        }
+        (false, true) => {
+            let t = da / (da - db);
+            Some((add(a, scale(sub(b, a), t)), b))
+        }
+    }
+}
+
+fn clip_polygon_near(cam: &Camera, poly: &[Vec3]) -> Vec<Vec3> {
+    if cam.ortho.is_some() || poly.is_empty() {
+        return poly.to_vec();
+    }
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let da = near_depth(cam, a) - NEAR_EPS;
+        let db = near_depth(cam, b) - NEAR_EPS;
+        if da >= 0.0 {
+            out.push(a);
+            if db < 0.0 {
+                let t = da / (da - db);
+                out.push(add(a, scale(sub(b, a), t)));
+            }
+        } else if db >= 0.0 {
+            let t = da / (da - db);
+            out.push(add(a, scale(sub(b, a), t)));
+        }
+    }
+    out
+}
+
 fn seg(proj: &Proj<'_>, painter: &egui::Painter, a: Vec3, b: Vec3, stroke: egui::Stroke) {
-    if let (Some(p), Some(q)) = (proj.to_screen(a), proj.to_screen(b)) {
+    if let Some((ca, cb)) = clip_segment_near(proj.cam, a, b)
+        && let (Some(p), Some(q)) = (proj.to_screen(ca), proj.to_screen(cb))
+    {
         painter.line_segment([p, q], stroke);
     }
 }
@@ -681,7 +737,11 @@ fn outline(doc: &Document, k: usize) -> Vec<(Vec3, Vec3)> {
 }
 
 fn on_screen(proj: &Proj<'_>, poly: &[Vec3]) -> Option<Vec<egui::Pos2>> {
-    poly.iter().map(|&p| proj.to_screen(p)).collect()
+    let clipped = clip_polygon_near(proj.cam, poly);
+    if clipped.len() < 3 {
+        return None;
+    }
+    clipped.iter().map(|&p| proj.to_screen(p)).collect()
 }
 
 impl CutHandles {
@@ -938,11 +998,11 @@ impl CutHandles {
             if let Grip::Ring(k) | Grip::SliceRing(k) = h.grip {
                 let width = if hot { 4.0 } else { 2.0 };
                 let colour = AXIS_COLOURS[k].gamma_multiply(if hot { 1.0 } else { 0.8 });
-                let pts: Vec<egui::Pos2> = ring_points(h.base, k, norm(sub(h.at, h.base)))
-                    .into_iter()
-                    .filter_map(|p| proj.to_screen(p))
-                    .collect();
-                painter.add(egui::Shape::line(pts, egui::Stroke::new(width, colour)));
+                let ring = ring_points(h.base, k, norm(sub(h.at, h.base)));
+                let stroke = egui::Stroke::new(width, colour);
+                for w in ring.windows(2) {
+                    seg(proj, painter, w[0], w[1], stroke);
+                }
                 continue;
             }
             let ink = if h.cut == SLICE {
@@ -973,5 +1033,49 @@ impl CutHandles {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cam() -> Camera {
+        Camera {
+            eye: [0.0, 0.0, 0.0],
+            target: [100.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            fov_deg: 45.0,
+            ortho: None,
+            width: 800,
+            height: 600,
+            reach: 1000.0,
+            cut: talaia::Cutaway::default(),
+        }
+    }
+
+    #[test]
+    fn polygon_with_corners_behind_eye_clips_instead_of_disappearing() {
+        let cam = test_cam();
+        let proj = Proj {
+            cam: &cam,
+            rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
+            ppp: 1.0,
+        };
+        // Quad straddling the camera eye at x = 0: two corners behind (x = -50), two in front (x = +50).
+        let quad = [
+            [-50.0, -50.0, 0.0],
+            [50.0, -50.0, 0.0],
+            [50.0, 50.0, 0.0],
+            [-50.0, 50.0, 0.0],
+        ];
+        let pts = on_screen(&proj, &quad).expect("clipped quad should stay visible");
+        assert_eq!(pts.len(), 4);
+        assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+
+        // Segment crossing the eye clips to [NEAR_EPS, 50].
+        let (ca, cb) = clip_segment_near(&cam, [-50.0, 0.0, 0.0], [50.0, 0.0, 0.0]).unwrap();
+        assert!((ca[0] - NEAR_EPS).abs() < 1e-9);
+        assert!((cb[0] - 50.0).abs() < 1e-9);
     }
 }
