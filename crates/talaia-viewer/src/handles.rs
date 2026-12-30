@@ -21,7 +21,7 @@ use crate::view3d::{PICKED, project};
 const GRAB: f32 = 9.0;
 
 /// Length of a plane's normal arrow and radius of rings/wedge handles on screen (points).
-const HANDLE_POINTS: f64 = 90.0;
+const HANDLE_POINTS: f64 = 70.0;
 
 /// Granularity of a ring turn in degrees (Shift or Alt turns freely).
 const STEP_DEG: f64 = 15.0;
@@ -101,18 +101,64 @@ pub struct CutHandles {
     drag: Option<Drag>,
 }
 
-/// World-space radius (mm) matching [`HANDLE_POINTS`] screen points at the orbit target.
-pub fn handle_size(doc: &Document) -> f64 {
-    let s = doc.orbit.state;
-    let half = s.distance * (0.5 * s.fov_deg).to_radians().tan();
-    HANDLE_POINTS * 2.0 * half / doc.view3d_height.max(1.0) as f64
+/// Characteristic world-space scale of an `Aabb` (geometric mean of positive extents,
+/// falling back to max extent for flat/degenerate boxes).
+pub(crate) fn box_scale(b: &talaia::Aabb) -> Option<f64> {
+    if b.is_empty() || !b.is_finite() {
+        return None;
+    }
+    let dx = (b.hi[0] - b.lo[0]).max(0.0);
+    let dy = (b.hi[1] - b.lo[1]).max(0.0);
+    let dz = (b.hi[2] - b.lo[2]).max(0.0);
+    let prod = dx * dy * dz;
+    let s = if prod > 0.0 {
+        prod.cbrt()
+    } else {
+        dx.max(dy).max(dz)
+    };
+    (s > 0.0 && s.is_finite()).then_some(s)
+}
+
+fn handle_size_for(
+    orbit: &crate::camera::Orbit,
+    view_height: f32,
+    at: Vec3,
+    max_world: Option<f64>,
+) -> f64 {
+    let s = orbit.state;
+    let depth = if s.ortho {
+        s.distance
+    } else {
+        let d = dot(sub(at, orbit.eye()), orbit.forward());
+        if d > NEAR_EPS { d } else { s.distance }
+    };
+    let half = depth * (0.5 * s.fov_deg).to_radians().tan();
+    let screen_r = HANDLE_POINTS * 2.0 * half / view_height.max(1.0) as f64;
+    match max_world {
+        Some(cap) if cap > 0.0 && cap.is_finite() => screen_r.min(cap),
+        _ => screen_r,
+    }
+}
+
+/// World-space radius (mm) matching [`HANDLE_POINTS`] screen points at `at`, optionally
+/// capped to `max_world` so gizmos shrink naturally with the geometry when zooming out.
+pub fn handle_size_capped(doc: &Document, at: Vec3, max_world: Option<f64>) -> f64 {
+    handle_size_for(&doc.orbit, doc.view3d_height, at, max_world)
+}
+
+/// World-space radius (mm) for cut gizmos at `at`: steady screen size when zoomed in,
+/// capped relative to the active region so cut planes/wedges never dwarf the scene when
+/// zoomed out.
+pub fn handle_size_at(doc: &Document, at: Vec3) -> f64 {
+    let cap = box_scale(&doc.active_region()).map(|s| 0.16 * s);
+    handle_size_capped(doc, at, cap)
 }
 
 fn slice_geometry(doc: &Document) -> (Vec3, Vec3, Vec3) {
     let c = doc.slice.corners();
     let mid = [0, 1, 2].map(|k| 0.25 * (c[0][k] + c[1][k] + c[2][k] + c[3][k]));
     let f = doc.slice.frame();
-    let off = (3.0 * handle_size(doc)).min(0.3 * doc.slice.state.width);
+    let off = (3.0 * handle_size_at(doc, mid)).min(0.3 * doc.slice.state.width);
     (add(mid, scale(normalize(f.u), off)), mid, normalize(f.n))
 }
 
@@ -274,13 +320,11 @@ fn shown(doc: &Document, k: usize) -> bool {
     doc.scene.cut_on(k) && (doc.show_cuts || doc.cut_selected == Some(k))
 }
 
-fn wedge_centre(doc: &Document, c: &CutState) -> Vec3 {
-    let CutState::Wedge { point, axis, .. } = *c else {
+fn wedge_centre(c: &CutState) -> Vec3 {
+    let CutState::Wedge { point, .. } = *c else {
         unreachable!("a wedge")
     };
-    let a = normalize(axis);
-    let h = dot(sub(doc.orbit.state.target, point), a);
-    add(point, scale(a, h))
+    point
 }
 
 fn wedge_basis(c: &CutState) -> (Vec3, Vec3, Vec3) {
@@ -304,13 +348,13 @@ fn wedge_handle(c: &CutState, base: Vec3, r: f64, to_side: bool) -> Vec3 {
 
 fn handles(doc: &Document) -> Vec<Handle> {
     let mut out = Vec::new();
-    let r = handle_size(doc);
     for (k, c) in doc.scene.cuts.iter().enumerate() {
         if !shown(doc, k) {
             continue;
         }
         match *c {
             CutState::Plane { point, .. } => {
+                let r = handle_size_at(doc, point);
                 if doc.cut_selected == Some(k) {
                     rings(&mut out, k, false, point, r);
                 }
@@ -322,7 +366,8 @@ fn handles(doc: &Document) -> Vec<Handle> {
                 });
             }
             CutState::Wedge { .. } => {
-                let base = wedge_centre(doc, c);
+                let base = wedge_centre(c);
+                let r = handle_size_at(doc, base);
                 if doc.cut_selected == Some(k) {
                     rings(&mut out, k, false, base, r);
                 }
@@ -366,6 +411,7 @@ fn handles(doc: &Document) -> Vec<Handle> {
     }
     if doc.slice_shown_in_3d() {
         let (edge, _, _) = slice_geometry(doc);
+        let r = handle_size_at(doc, edge);
         if doc.slice_selected {
             rings(&mut out, SLICE, true, edge, r);
         }
@@ -478,35 +524,21 @@ fn dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Option<Cut
             },
             Grip::WedgeCenter,
         ) => {
-            let a = normalize(axis);
-            // Project cursor onto the plane perpendicular to the wedge axis (falling back
-            // to screen-plane motion projected perpendicular to `a` when viewed edge-on).
-            let shift = {
-                let ray_plane = (|| {
-                    let (i0, j0) = proj.pixel(d.from)?;
-                    let (i1, j1) = proj.pixel(pos)?;
-                    let (o0, dir0) = (proj.cam.origin(i0, j0), proj.cam.direction(i0, j0));
-                    let (o1, dir1) = (proj.cam.origin(i1, j1), proj.cam.direction(i1, j1));
-                    let ds0 = dot(dir0, a);
-                    let ds1 = dot(dir1, a);
-                    if ds0.abs() < 0.15 || ds1.abs() < 0.15 {
-                        return None;
-                    }
-                    let p0 = add(o0, scale(dir0, dot(sub(h.base, o0), a) / ds0));
-                    let p1 = add(o1, scale(dir1, dot(sub(h.base, o1), a) / ds1));
-                    Some(sub(p1, p0))
-                })();
-                match ray_plane {
-                    Some(s) => s,
-                    None => {
-                        let [_, right, up] = proj.cam.basis();
-                        let tx = move_along(right).unwrap_or(0.0);
-                        let ty = move_along(up).unwrap_or(0.0);
-                        let raw = add(scale(right, tx), scale(up, ty));
-                        sub(raw, scale(a, dot(raw, a)))
-                    }
-                }
-            };
+            // Move `point` freely in the view plane passing through `h.base`, so dragging
+            // can both translate the wedge axis and slide the gizmo anchor along the axis.
+            let [view_n, _, _] = proj.cam.basis();
+            let (i0, j0) = proj.pixel(d.from)?;
+            let (i1, j1) = proj.pixel(pos)?;
+            let (o0, dir0) = (proj.cam.origin(i0, j0), proj.cam.direction(i0, j0));
+            let (o1, dir1) = (proj.cam.origin(i1, j1), proj.cam.direction(i1, j1));
+            let ds0 = dot(dir0, view_n);
+            let ds1 = dot(dir1, view_n);
+            if ds0.abs() < 1e-9 || ds1.abs() < 1e-9 {
+                return None;
+            }
+            let p0 = add(o0, scale(dir0, dot(sub(h.base, o0), view_n) / ds0));
+            let p1 = add(o1, scale(dir1, dot(sub(h.base, o1), view_n) / ds1));
+            let shift = sub(p1, p0);
             CutState::Wedge {
                 point: add(point, shift),
                 axis,
@@ -640,10 +672,10 @@ fn slice_dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Opti
 }
 
 fn surfaces(doc: &Document, k: usize) -> Vec<(Vec<Vec3>, bool)> {
-    let r = handle_size(doc);
     let c = &doc.scene.cuts[k];
     match *c {
         CutState::Plane { point, normal } => {
+            let r = handle_size_at(doc, point);
             let n = normalize(normal);
             let helper = if n[2].abs() < 0.9 {
                 [0.0, 0.0, 1.0]
@@ -652,7 +684,7 @@ fn surfaces(doc: &Document, k: usize) -> Vec<(Vec<Vec3>, bool)> {
             };
             let u = normalize(cross(n, helper));
             let v = cross(n, u);
-            let h = 2.0 * r;
+            let h = 1.5 * r;
             let at = |a: f64, b: f64| add(point, add(scale(u, a * h), scale(v, b * h)));
             vec![(
                 vec![at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)],
@@ -660,13 +692,14 @@ fn surfaces(doc: &Document, k: usize) -> Vec<(Vec<Vec3>, bool)> {
             )]
         }
         CutState::Wedge { from, to, .. } => {
-            let base = wedge_centre(doc, c);
+            let base = wedge_centre(c);
+            let r = handle_size_at(doc, base);
             let (a, e0, e90) = wedge_basis(c);
             let on = |deg: f64, rad: f64| {
                 let (s, co) = deg.to_radians().sin_cos();
                 add(base, scale(add(scale(e0, co), scale(e90, s)), rad))
             };
-            let rad = 1.6 * r;
+            let rad = 1.25 * r;
             let steps = (((to - from).abs() / 6.0).ceil() as usize).clamp(2, 60);
             let mut sector = vec![base];
             for i in 0..=steps {
@@ -886,7 +919,6 @@ impl CutHandles {
             Some(d) => Some(d.handle.cut),
             None => pointer.and_then(|p| Self::cut_under(proj, doc, p)),
         };
-        let rad = handle_size(doc);
 
         // Slice plane rectangle in 3D.
         if doc.slice_shown_in_3d() {
@@ -941,7 +973,8 @@ impl CutHandles {
             }
             match *c {
                 CutState::Wedge { axis, .. } => {
-                    let base = wedge_centre(doc, c);
+                    let base = wedge_centre(c);
+                    let rad = handle_size_at(doc, base);
                     let a = normalize(axis);
                     seg(proj, painter, sub(base, scale(a, rad)), add(base, scale(a, rad)), line);
                 }
@@ -979,6 +1012,7 @@ impl CutHandles {
             arrows.push((edge, n, COLOUR_SLICE));
         }
         for (from, n, colour) in arrows {
+            let rad = handle_size_at(doc, from);
             seg(
                 proj,
                 painter,
@@ -1077,5 +1111,79 @@ mod tests {
         let (ca, cb) = clip_segment_near(&cam, [-50.0, 0.0, 0.0], [50.0, 0.0, 0.0]).unwrap();
         assert!((ca[0] - NEAR_EPS).abs() < 1e-9);
         assert!((cb[0] - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn handle_size_for_tracks_gizmo_depth_in_perspective() {
+        let mut orbit = crate::camera::Orbit {
+            state: crate::camera::CameraState {
+                target: [0.0, 0.0, 0.0],
+                distance: 100.0,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                fov_deg: 45.0,
+                ortho: false,
+            },
+            radius: 100.0,
+        };
+        let at = [0.0, 0.0, 0.0];
+        let r0 = handle_size_for(&orbit, 600.0, at, None);
+        // Shift target far behind `at` while keeping the eye at the same position:
+        // `at` is still 100 mm in front of the eye, so its world-space handle radius must
+        // stay identical in perspective mode.
+        let eye = orbit.eye();
+        let fw = orbit.forward();
+        orbit.state.distance = 1000.0;
+        orbit.state.target = add(eye, scale(fw, 1000.0));
+        let r1 = handle_size_for(&orbit, 600.0, at, None);
+        assert!((r0 - r1).abs() < 1e-9, "r0={r0} r1={r1}");
+
+        // In ortho mode, handle size scales with orbit.state.distance (the ortho frustum).
+        orbit.state.ortho = true;
+        let r_ortho = handle_size_for(&orbit, 600.0, at, None);
+        assert!((r_ortho - 10.0 * r0).abs() < 1e-9);
+
+        // When zoomed far out, max_world caps the gizmo so it shrinks with the geometry.
+        let r_capped = handle_size_for(&orbit, 600.0, at, Some(5.0));
+        assert!((r_capped - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wedge_center_drag_moves_freely_in_view_plane() {
+        let cam = test_cam();
+        let proj = Proj {
+            cam: &cam,
+            rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
+            ppp: 1.0,
+        };
+        let start = CutState::Wedge {
+            point: [100.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            zero: [1.0, 0.0, 0.0],
+            from: 0.0,
+            to: 90.0,
+        };
+        assert_eq!(wedge_centre(&start), [100.0, 0.0, 0.0]);
+        let drag = Drag {
+            handle: Handle {
+                cut: 0,
+                grip: Grip::WedgeCenter,
+                at: [100.0, 0.0, 0.0],
+                base: [100.0, 0.0, 0.0],
+            },
+            start,
+            before_scene: None,
+            slice: None,
+            from: egui::pos2(400.0, 300.0),
+            pressed: [100.0, 0.0, 0.0],
+        };
+        // Drag upward on screen (+Z in world space, along the wedge axis) and right (-Y).
+        let next = dragged(&proj, &drag, egui::pos2(450.0, 200.0), false).unwrap();
+        let CutState::Wedge { point, .. } = next else {
+            unreachable!()
+        };
+        assert!((point[0] - 100.0).abs() < 1e-6, "stays in view plane x=100");
+        assert!(point[2] > 1.0, "moves along wedge axis (+Z): {point:?}");
+        assert!(point[1].abs() > 1.0, "moves perpendicular to axis (Y): {point:?}");
     }
 }

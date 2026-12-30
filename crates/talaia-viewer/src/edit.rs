@@ -8,7 +8,7 @@ use talaia::vec3::{add, cross, dot, norm, normalize, scale, sub};
 use talaia::{Affine, Depth, Geometry, Vec3};
 
 use crate::document::{Document, GizmoFrame, OperandSide, Where};
-use crate::handles::{Proj, handle_size};
+use crate::handles::{Proj, box_scale, handle_size_capped};
 use crate::pick;
 use crate::ruler::Tool;
 
@@ -427,10 +427,14 @@ impl PlacementGizmo {
             }
             return false;
         }
-        let Some((target, anchor, axes, w2m, cur_tf, _)) = gizmo_frame_world(doc) else {
+        let Some((target, anchor, axes, w2m, cur_tf, op_box)) = gizmo_frame_world(doc) else {
             return false;
         };
-        let r = handle_size(doc);
+        let cap = op_box
+            .or_else(|| doc.picked.as_ref().and_then(|p| p.world_box))
+            .and_then(|b| box_scale(&b))
+            .map(|s| 0.75 * s);
+        let r = handle_size_capped(doc, anchor, cap);
 
         if let Some(drag) = &mut self.drag_3d {
             if response.drag_stopped_by(egui::PointerButton::Primary)
@@ -589,7 +593,11 @@ impl PlacementGizmo {
                 }
             }
         }
-        let r = handle_size(doc);
+        let cap = op_box
+            .or_else(|| doc.picked.as_ref().and_then(|p| p.world_box))
+            .and_then(|b| box_scale(&b))
+            .map(|s| 0.75 * s);
+        let r = handle_size_capped(doc, anchor, cap);
         let hovered = if let Some(d) = &self.drag_3d {
             Some(d.grip)
         } else {
@@ -821,7 +829,8 @@ impl PlacementGizmo {
         }
         let shift_p = fe0.shifts_placement.then_some(placement_opt).flatten();
         let start_tf = shift_p.map(|p| doc.g.placements[p as usize].transform);
-        let step = handle_size(doc).max(1.0);
+        let cap = pk.world_box.and_then(|b| box_scale(&b)).map(|s| 0.75 * s);
+        let step = handle_size_capped(doc, pk.point, cap).max(1.0);
         doc.begin_face_drag(face.solid, shift_p);
         self.face_drag_3d = Some(FaceDrag3d {
             orig_solid,
@@ -875,7 +884,8 @@ impl PlacementGizmo {
                 let lp = w2s.apply(pk.point);
                 let ln = normalize(w2s.apply_dir(world_normal));
                 if let Some(lbl) = face_label(s, face.face, lp, ln) {
-                    let step = handle_size(doc) * 0.55;
+                    let cap = pk.world_box.and_then(|b| box_scale(&b)).map(|s| 0.75 * s);
+                    let step = handle_size_capped(doc, pk.point, cap) * 0.55;
                     if let (Some(a), Some(b)) = (
                         proj.to_screen(pk.point),
                         proj.to_screen(add(pk.point, scale(world_normal, step))),
