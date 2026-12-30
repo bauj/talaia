@@ -1821,10 +1821,21 @@ fn view3d_ui(
     maximised: &mut Option<Where>,
 ) {
     let mut fit = false;
+    let mut fit_selection = false;
     let sec_label = section_label(doc);
     header(ui, Where::View3d, maximised, |ui| {
         ui.strong("3D");
         fit = ui.small_button("Fit").clicked();
+        let has_selection = doc
+            .picked
+            .as_ref()
+            .and_then(|p| p.world_box)
+            .is_some_and(|b| !b.is_empty() && b.is_finite())
+            || doc.selection.is_some();
+        fit_selection = ui
+            .add_enabled(has_selection, egui::Button::new("Fit sel.").small())
+            .on_hover_text("Fit to selection: frame the 3D view on the selected volume or Find rule")
+            .clicked();
         let mut ortho = doc.orbit.state.ortho;
         if ui.toggle_value(&mut ortho, "Ortho").changed() {
             doc.orbit.state.ortho = ortho;
@@ -1858,6 +1869,8 @@ fn view3d_ui(
         } else {
             doc.fit_3d(w as f64 / h as f64);
         }
+    } else if fit_selection {
+        doc.fit_selection_3d(w as f64 / h as f64);
     }
     let mut over_gizmo = gizmo::ui(ui, rect, &mut doc.orbit);
     if doc.show_axes_3d

@@ -3067,6 +3067,23 @@ impl Document {
         self.orbit = Orbit::fit(&self.region, aspect);
     }
 
+    /// Frame the 3D view on the currently picked volume's box (or active Find rule),
+    /// keeping the current perspective/ortho mode.
+    pub fn fit_selection_3d(&mut self, aspect: f64) {
+        if let Some(b) = self
+            .picked
+            .as_ref()
+            .and_then(|p| p.world_box)
+            .filter(|b| !b.is_empty() && b.is_finite())
+        {
+            let ortho = self.orbit.state.ortho;
+            self.orbit = Orbit::fit(&b, aspect);
+            self.orbit.state.ortho = ortho;
+        } else if self.selection.is_some() {
+            self.frame_target();
+        }
+    }
+
     /// Bounding box of the active isolated zone when isolating, else the full detector
     /// region.
     pub fn active_region(&self) -> Aabb {

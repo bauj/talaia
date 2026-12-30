@@ -753,11 +753,18 @@ fn ghost_shading_ui_undo_and_view_file() {
         .select_rule(rule)
         .unwrap();
     h.step();
+    let gen_before = h
+        .state()
+        .document()
+        .and_then(|d| d.view3d.shot())
+        .map_or(0, |s| s.generation);
     shortcut(&mut h, egui::Key::G, egui::Modifiers::NONE);
     step_until(&mut h, "ghosted 3D frame to finish", |a| {
         a.document().is_some_and(|d| {
             d.compiled_hiding.has_ghosts()
-                && d.view3d.shot().is_some_and(|s| s.complete && !s.preview)
+                && d.view3d
+                    .shot()
+                    .is_some_and(|s| s.complete && !s.preview && s.generation > gen_before)
         })
     });
     {
