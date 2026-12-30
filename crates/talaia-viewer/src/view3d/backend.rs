@@ -488,11 +488,18 @@ fn run_gpu_batch(
     };
     let (w, h) = (job.width(), job.height());
     if batch.preview {
-        let mut slices = 4usize;
+        // Keep each GPU compute submission short (~4–8 ms) so eframe can run
+        // reprojection and present at 60 FPS between slices, and abort a sluggish
+        // preview once a newer camera is waiting.
+        let mut slices = 2usize;
         loop {
             if s.slot.lock().expect("slot").closed {
                 return false;
             }
+            if t.elapsed() >= Duration::from_millis(30) && should_abort(s) {
+                return false;
+            }
+            let step_t = Instant::now();
             let prog = match job.step(gpu, slices) {
                 Ok(p) => p,
                 Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
@@ -500,7 +507,12 @@ fn run_gpu_batch(
             if prog.done {
                 break;
             }
-            slices = (2 * slices).min(32);
+            let step_ms = step_t.elapsed().as_secs_f64() * 1e3;
+            if step_ms < 3.0 {
+                slices = (slices * 2).min(16);
+            } else if step_ms > 8.0 {
+                slices = (slices / 2).max(1);
+            }
         }
         let (raw, ghosts) = match job.read_hits_and_ghosts(gpu) {
             Ok(h) => h,

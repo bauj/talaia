@@ -17,6 +17,18 @@ use std::time::{Duration, Instant};
 /// scrolling and brief pauses while panning stay on fast previews.
 const STILL_DELAY: Duration = Duration::from_millis(150);
 
+/// Target time for a preview trace (seconds): adaptive preview scale shrinks on heavy
+/// views and grows on light ones to stay near 60 FPS while orbiting.
+const PREVIEW_BUDGET_S: f64 = 0.018;
+const PREVIEW_SCALE_GPU_RANGE: (f64, f64) = (0.20, 0.60);
+const PREVIEW_SCALE_CPU_RANGE: (f64, f64) = (0.15, 0.40);
+
+fn adapt_preview_scale(current: f64, measured_s: f64, range: (f64, f64)) -> f64 {
+    let dt = measured_s.max(0.002);
+    let ideal = (current * (PREVIEW_BUDGET_S / dt).sqrt()).clamp(range.0, range.1);
+    (0.65 * current + 0.35 * ideal).clamp(range.0, range.1)
+}
+
 use talaia::hit::NO_HIT;
 use talaia::{Camera, Geometry, Hits, Vec3};
 use talaia_render::colours::{ColourBy, Paint};
@@ -377,6 +389,19 @@ impl View3d {
                     if f.preview {
                         self.stats.preview_s = f.seconds;
                         self.stats.previews += 1;
+                        if self.backend.is_gpu() {
+                            self.preview_scale_gpu = adapt_preview_scale(
+                                self.preview_scale_gpu,
+                                f.seconds,
+                                PREVIEW_SCALE_GPU_RANGE,
+                            );
+                        } else {
+                            self.preview_scale_cpu = adapt_preview_scale(
+                                self.preview_scale_cpu,
+                                f.seconds,
+                                PREVIEW_SCALE_CPU_RANGE,
+                            );
+                        }
                     } else if f.complete {
                         self.stats.full_s = f.seconds;
                         self.stats.fulls += 1;
@@ -655,5 +680,13 @@ mod tests {
                 assert!((y - (j as f64 + 0.5)).abs() < 1e-6, "{y} {j}");
             }
         }
+    }
+
+    #[test]
+    fn adaptive_preview_scale_shrinks_when_slow_and_grows_when_fast() {
+        let slow = adapt_preview_scale(0.5, 0.120, PREVIEW_SCALE_GPU_RANGE);
+        assert!(slow < 0.5 && slow >= PREVIEW_SCALE_GPU_RANGE.0);
+        let fast = adapt_preview_scale(0.25, 0.004, PREVIEW_SCALE_GPU_RANGE);
+        assert!(fast > 0.25 && fast <= PREVIEW_SCALE_GPU_RANGE.1);
     }
 }

@@ -1889,7 +1889,11 @@ fn view3d_ui(
         ppp,
     };
     if !over_gizmo && !handle_taken {
-        if let Some((i, j)) = response.hover_pos().and_then(|p| proj.pixel(p)) {
+        if response.dragged() {
+            if matches!(doc.hovered, Some((Where::View3d, _))) {
+                doc.hovered = None;
+            }
+        } else if let Some((i, j)) = response.hover_pos().and_then(|p| proj.pixel(p)) {
             doc.pick_3d(i, j, false);
         } else if matches!(doc.hovered, Some((Where::View3d, _))) {
             doc.hovered = None;
