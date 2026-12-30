@@ -1784,7 +1784,8 @@ fn solid_fix_candidates(
         Solid::HalfSpace { .. }
         | Solid::Unsupported { .. }
         | Solid::Transformed { .. }
-        | Solid::Boolean { .. } => {}
+        | Solid::Boolean { .. }
+        | Solid::MultiUnion(_) => {}
     }
     out
 }

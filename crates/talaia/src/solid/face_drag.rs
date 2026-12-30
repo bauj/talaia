@@ -1297,7 +1297,8 @@ pub fn apply_face_drag(
         Solid::HalfSpace { .. }
         | Solid::Unsupported { .. }
         | Solid::Transformed { .. }
-        | Solid::Boolean { .. } => None,
+        | Solid::Boolean { .. }
+        | Solid::MultiUnion(_) => None,
     }
 }
 

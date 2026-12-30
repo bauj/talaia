@@ -485,5 +485,6 @@ fn shape_name(s: &Shape) -> &'static str {
         Shape::Scaled { .. } => "scaledSolid",
         Shape::Reflected { .. } => "reflectedSolid",
         Shape::Boolean(_) => "boolean",
+        Shape::MultiUnion(_) => "multiUnion",
     }
 }

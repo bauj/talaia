@@ -112,6 +112,14 @@ fn find_operand_transform(g: &Geometry, root: u32, target: u32) -> Option<Affine
             }
             None
         }
+        Solid::MultiUnion(ref nodes) => {
+            for &(child, t) in nodes {
+                if let Some(inner) = find_operand_transform(g, child, target) {
+                    return Some(inner.compose(&t));
+                }
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -161,21 +169,17 @@ fn gizmo_frame_world(
     let pk = doc.picked.as_ref()?;
     let path = pk.edit_path();
 
-    // If a boolean operand is selected inside the picked volume's solid, attach to it.
+    // If a boolean or multiUnion operand is selected inside the picked volume's solid, attach to it.
     if let Some(op) = doc.edit_operand
         && let Some(vol) = pk.volume(&doc.g)
         && let VolumeKind::Solid { solid: vol_solid, .. } = doc.g.volumes[vol as usize].kind
         && vol_solid == op.root_solid
-        && let Solid::Boolean { ta, tb, .. } = doc.g.solids[op.bool_solid as usize].solid
+        && let Some(tf) = operand_tf(&doc.g.solids[op.bool_solid as usize].solid, op.side)
         && let Some(root_to_bool) = find_operand_transform(&doc.g, op.root_solid, op.bool_solid)
     {
         let w2v = pick::world_to_local(&doc.g, &path);
         let w2b = root_to_bool.compose(&w2v);
         let b2w = w2b.inverse();
-        let tf = match op.side {
-            OperandSide::Left => ta,
-            OperandSide::Right => tb,
-        };
         let op_box_local = doc.g.solids[op.operand_solid as usize].bbox;
         let op_to_world = b2w.compose(&tf.inverse());
         let op_world_box = (op_box_local.is_finite() && !op_box_local.is_empty())
@@ -228,26 +232,37 @@ fn gizmo_frame_world(
     Some((GizmoTarget::Placement(p), anchor, axes, w2m, tf, None))
 }
 
+fn operand_tf(s: &Solid, side: OperandSide) -> Option<Affine> {
+    match (s, side) {
+        (Solid::Boolean { ta, .. }, OperandSide::Left) => Some(*ta),
+        (Solid::Boolean { tb, .. }, OperandSide::Right) => Some(*tb),
+        (Solid::MultiUnion(nodes), OperandSide::Node(i)) => nodes.get(i).map(|&(_, t)| t),
+        _ => None,
+    }
+}
+
 fn with_operand_tf(orig: &Solid, side: OperandSide, tf: Affine) -> Solid {
-    if let Solid::Boolean { op, a, b, ta, tb } = *orig {
-        match side {
-            OperandSide::Left => Solid::Boolean {
-                op,
-                a,
-                b,
-                ta: tf,
-                tb,
-            },
-            OperandSide::Right => Solid::Boolean {
-                op,
-                a,
-                b,
-                ta,
-                tb: tf,
-            },
+    match (orig, side) {
+        (Solid::Boolean { op, a, b, tb, .. }, OperandSide::Left) => Solid::Boolean {
+            op: *op,
+            a: *a,
+            b: *b,
+            ta: tf,
+            tb: *tb,
+        },
+        (Solid::Boolean { op, a, b, ta, .. }, OperandSide::Right) => Solid::Boolean {
+            op: *op,
+            a: *a,
+            b: *b,
+            ta: *ta,
+            tb: tf,
+        },
+        (Solid::MultiUnion(nodes), OperandSide::Node(i)) if i < nodes.len() => {
+            let mut next = nodes.clone();
+            next[i].1 = tf;
+            Solid::MultiUnion(next)
         }
-    } else {
-        orig.clone()
+        _ => orig.clone(),
     }
 }
 

@@ -960,6 +960,65 @@ fn apply_set_solid(src: &str, solid_name: &str, value: &Solid) -> Result<String,
                 }
             }
         }
+        Solid::MultiUnion(nodes) => {
+            let node_els: Vec<_> = el
+                .children
+                .iter()
+                .filter(|c| c.name == "multiUnionNode")
+                .collect();
+            if node_els.len() != nodes.len() {
+                return Err(format!(
+                    "solid '{solid_name}' has {} <multiUnionNode> elements in GDML but {} in edit",
+                    node_els.len(),
+                    nodes.len()
+                ));
+            }
+            for (node_el, &(_, t)) in node_els.iter().zip(nodes.iter()) {
+                let mut inserts = Vec::new();
+                patch_pos_rot_pair(
+                    src,
+                    node_el,
+                    "position",
+                    "positionref",
+                    "rotation",
+                    "rotationref",
+                    t.local_to_parent_origin(),
+                    t.to_boolean_euler_deg(),
+                    &mut patches,
+                    &mut inserts,
+                )?;
+                if !inserts.is_empty() {
+                    let close_tag = "</multiUnionNode>";
+                    let el_text = &src[node_el.span.clone()];
+                    let close_rel = el_text.rfind(close_tag).ok_or_else(|| {
+                        format!("multiUnionNode in '{solid_name}' has no {close_tag}")
+                    })?;
+                    let close_pos = node_el.span.start + close_rel;
+                    let parent_indent = line_indent(src, node_el.span.start);
+                    let child_indent = node_el
+                        .children
+                        .first()
+                        .map(|c| line_indent(src, c.span.start).to_string())
+                        .unwrap_or_else(|| format!("{parent_indent}  "));
+                    let line_start = src[..close_pos].rfind('\n').map_or(close_pos, |i| i + 1);
+                    let before_close = &src[line_start..close_pos];
+                    let mut snippet = String::new();
+                    if before_close.trim().is_empty() {
+                        for line in &inserts {
+                            snippet.push_str(&child_indent);
+                            snippet.push_str(line);
+                            snippet.push('\n');
+                        }
+                        patches.push((line_start..line_start, snippet));
+                    } else {
+                        for line in &inserts {
+                            snippet.push_str(line);
+                        }
+                        patches.push((close_pos..close_pos, snippet));
+                    }
+                }
+            }
+        }
         Solid::Transformed { transform, .. } => {
             if let Some(sc_el) = el.child("scale") {
                 let m = transform.lin_inv();
@@ -1535,6 +1594,114 @@ mod tests {
         for k in 0..3 {
             assert!((p_exp[k] - p_got[k]).abs() < 1e-6);
             assert!((r_exp[k] - r_got[k]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn multi_union_matches_chained_union_and_writes_back() {
+        let src = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <define>
+    <position name="p1" x="20" y="5" z="0" unit="mm"/>
+    <rotation name="r1" x="0" y="0" z="30" unit="deg"/>
+  </define>
+  <materials>
+    <material name="Air" Z="7"><D value="0.0012"/><atom value="14.0"/></material>
+    <material name="Iron" Z="26"><D value="7.87"/><atom value="55.85"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="200" y="200" z="200" lunit="mm"/>
+    <box name="B1" x="20" y="10" z="10" lunit="mm"/>
+    <box name="B2" x="20" y="10" z="10" lunit="mm"/>
+    <box name="B3" x="10" y="10" z="10" lunit="mm"/>
+    <multiUnion name="MU">
+      <multiUnionNode name="n0">
+        <solid ref="B1"/>
+      </multiUnionNode>
+      <multiUnionNode name="n1">
+        <solid ref="B2"/>
+        <positionref ref="p1"/>
+        <rotationref ref="r1"/>
+      </multiUnionNode>
+      <multiUnionNode name="n2">
+        <solid ref="B3"/>
+        <position x="0" y="-20" z="5" unit="mm"/>
+        <rotation x="15" y="0" z="0" unit="deg"/>
+      </multiUnionNode>
+    </multiUnion>
+    <union name="U01">
+      <first ref="B1"/>
+      <second ref="B2"/>
+      <positionref ref="p1"/>
+      <rotationref ref="r1"/>
+    </union>
+    <union name="U012">
+      <first ref="U01"/>
+      <second ref="B3"/>
+      <position x="0" y="-20" z="5" unit="mm"/>
+      <rotation x="15" y="0" z="0" unit="deg"/>
+    </union>
+  </solids>
+  <structure>
+    <volume name="MUV"><materialref ref="Iron"/><solidref ref="MU"/></volume>
+    <volume name="World">
+      <materialref ref="Air"/>
+      <solidref ref="WorldBox"/>
+      <physvol name="MU_0"><volumeref ref="MUV"/></physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>
+"#;
+        let doc0 = read_str(src).unwrap();
+        let (g0, _) = build(&doc0).unwrap();
+        let s_mu = g0.solids.iter().position(|s| s.name == "MU").unwrap() as u32;
+        let s_u = g0.solids.iter().position(|s| s.name == "U012").unwrap() as u32;
+
+        // Point-for-point identity between <multiUnion> and chained <union> (same operand convention).
+        for ix in -8..=8 {
+            for iy in -8..=8 {
+                for iz in -4..=4 {
+                    let q = [ix as f64 * 4.7, iy as f64 * 4.7, iz as f64 * 4.7];
+                    assert_eq!(g0.contains(s_mu, q), g0.contains(s_u, q), "at {q:?}");
+                }
+            }
+        }
+
+        // Lossless write-back: update node 0 (inserts position/rotation) and node 1 (replaces refs).
+        let Solid::MultiUnion(mut nodes) = g0.solids[s_mu as usize].solid.clone() else {
+            panic!("expected multiUnion");
+        };
+        nodes[0].1 = Affine::IDENTITY.with_mother_translation([-15.0, 2.0, 0.0]);
+        nodes[1].1 = Affine::IDENTITY
+            .with_mother_translation([30.0, -5.0, 4.0])
+            .with_boolean_euler_deg([5.0, 15.0, 45.0]);
+        let out = apply_edits(
+            src,
+            &[GdmlEdit::SetSolid {
+                solid: "MU".into(),
+                value: Solid::MultiUnion(nodes.clone()),
+            }],
+        )
+        .unwrap();
+        assert!(out.contains("<position name=\"p1\""));
+        assert!(!out.contains("<positionref ref=\"p1\"/>\n        <rotationref ref=\"r1\"/>\n      </multiUnionNode>\n      <multiUnionNode name=\"n2\">"));
+
+        let doc1 = read_str(&out).unwrap();
+        let (g1, _) = build(&doc1).unwrap();
+        let Solid::MultiUnion(got_nodes) = &g1.solids[s_mu as usize].solid else {
+            panic!("expected multiUnion");
+        };
+        assert_eq!(got_nodes.len(), nodes.len());
+        for (exp, got) in nodes.iter().zip(got_nodes.iter()) {
+            let pe = exp.1.local_to_parent_origin();
+            let pg = got.1.local_to_parent_origin();
+            let re = exp.1.to_boolean_euler_deg();
+            let rg = got.1.to_boolean_euler_deg();
+            for k in 0..3 {
+                assert!((pe[k] - pg[k]).abs() < 1e-6);
+                assert!((re[k] - rg[k]).abs() < 1e-6);
+            }
         }
     }
 }

@@ -241,6 +241,7 @@ impl Geometry {
             let dep = match self.solids[i].solid {
                 Solid::Transformed { solid: s, .. } => affected[s as usize],
                 Solid::Boolean { a, b, .. } => affected[a as usize] || affected[b as usize],
+                Solid::MultiUnion(ref nodes) => nodes.iter().any(|&(s, _)| affected[s as usize]),
                 _ => false,
             };
             if dep {
@@ -370,6 +371,15 @@ impl Builder {
                 BoolOp::Subtraction => of(*a, ta),
                 BoolOp::Intersection => of(*a, ta).or_else(|| of(*b, tb)),
             },
+            Solid::MultiUnion(nodes) => {
+                let mut iter = nodes.iter();
+                let (first_s, first_t) = iter.next()?;
+                let mut h = of(*first_s, first_t)?;
+                for (s, t) in iter {
+                    h = h.with(&of(*s, t)?);
+                }
+                Some(h)
+            }
             _ => Hull::of(s),
         }
     }
@@ -382,6 +392,13 @@ impl Builder {
             Solid::Boolean { a, b, ta, tb, .. } => {
                 let mut e = of(*a, ta);
                 e.extend(of(*b, tb));
+                e
+            }
+            Solid::MultiUnion(nodes) => {
+                let mut e = Vec::new();
+                for (s, t) in nodes {
+                    e.extend(of(*s, t));
+                }
                 e
             }
             _ => edges::of(s).unwrap_or_default(),
@@ -424,6 +441,24 @@ impl Builder {
                     BoolOp::Subtraction => (Expr::And(vec![ea, eb.not()]), ba),
                 })
             }
+            Solid::MultiUnion(nodes) => {
+                if nodes.is_empty() {
+                    return Err("multiUnion has no nodes".into());
+                }
+                let mut kids = Vec::with_capacity(nodes.len());
+                let mut bbox: Option<Aabb> = None;
+                for (child, t) in nodes {
+                    let e = self.earlier(*child)?.clone();
+                    let e = self.moved(&e, t)?;
+                    kids.push(e);
+                    let b = self.solids[*child as usize].bbox.transformed(&t.inverse());
+                    bbox = Some(match bbox {
+                        Some(acc) => acc.union(&b),
+                        None => b,
+                    });
+                }
+                Ok((Expr::Or(kids), bbox.unwrap()))
+            }
             _ => {
                 let e = solid::lower(s, &mut self.shapes)?;
                 Ok((e, solid::bbox(s)))
@@ -441,6 +476,20 @@ impl Builder {
                 .solids
                 .get(*a as usize)
                 .map_or(Aabb::INFINITE, |i| i.bbox.transformed(&ta.inverse())),
+            Solid::MultiUnion(nodes) => {
+                let mut b: Option<Aabb> = None;
+                for (child, t) in nodes {
+                    let cb = self
+                        .solids
+                        .get(*child as usize)
+                        .map_or(Aabb::INFINITE, |i| i.bbox.transformed(&t.inverse()));
+                    b = Some(match b {
+                        Some(acc) => acc.union(&cb),
+                        None => cb,
+                    });
+                }
+                b.unwrap_or(Aabb::INFINITE)
+            }
             _ => solid::bbox(s),
         }
     }

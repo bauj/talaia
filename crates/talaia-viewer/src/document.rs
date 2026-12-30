@@ -135,11 +135,13 @@ pub enum GizmoFrame {
     Local,
 }
 
-/// Which operand of a [`Solid::Boolean`] is currently selected for editing.
+/// Which operand of a [`Solid::Boolean`] or [`Solid::MultiUnion`] is currently selected
+/// for editing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperandSide {
     Left,
     Right,
+    Node(usize),
 }
 
 /// Active boolean operand target in the inspector and 3D gizmo.

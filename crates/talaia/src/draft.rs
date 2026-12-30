@@ -290,6 +290,7 @@ fn collect_dependent_solids(g: &Geometry, root: u32) -> Vec<u32> {
         let dep = match g.solids[i].solid {
             Solid::Transformed { solid: s, .. } => affected[s as usize],
             Solid::Boolean { a, b, .. } => affected[a as usize] || affected[b as usize],
+            Solid::MultiUnion(ref nodes) => nodes.iter().any(|&(s, _)| affected[s as usize]),
             _ => false,
         };
         if dep {
@@ -379,6 +380,28 @@ impl RelowerCtx<'_> {
                 self.exprs.insert(sid, res.0.clone());
                 Ok(res)
             }
+            Solid::MultiUnion(nodes) => {
+                if nodes.is_empty() {
+                    return Err("multiUnion has no nodes".into());
+                }
+                let mut kids = Vec::with_capacity(nodes.len());
+                let mut bbox: Option<Aabb> = None;
+                for (child, t) in nodes {
+                    let e = self.ensure_expr(child)?;
+                    let e = self.move_expr(&e, &t)?;
+                    kids.push(e);
+                    let b = self.geom.solids[child as usize]
+                        .bbox
+                        .transformed(&t.inverse());
+                    bbox = Some(match bbox {
+                        Some(acc) => acc.union(&b),
+                        None => b,
+                    });
+                }
+                let res = (Expr::Or(kids), bbox.unwrap());
+                self.exprs.insert(sid, res.0.clone());
+                Ok(res)
+            }
             _ => {
                 let first = self.geom.shapes.len() as u32;
                 let e = solid::lower(&s, &mut self.geom.shapes)?;
@@ -413,6 +436,15 @@ fn solid_hull(g: &Geometry, s: &Solid) -> Option<Hull> {
             BoolOp::Subtraction => of(*a, ta),
             BoolOp::Intersection => of(*a, ta).or_else(|| of(*b, tb)),
         },
+        Solid::MultiUnion(nodes) => {
+            let mut iter = nodes.iter();
+            let (first_s, first_t) = iter.next()?;
+            let mut h = of(*first_s, first_t)?;
+            for (s, t) in iter {
+                h = h.with(&of(*s, t)?);
+            }
+            Some(h)
+        }
         _ => Hull::of(s),
     }
 }
@@ -424,6 +456,13 @@ fn solid_edges(g: &Geometry, s: &Solid) -> Vec<Segment> {
         Solid::Boolean { a, b, ta, tb, .. } => {
             let mut e = of(*a, ta);
             e.extend(of(*b, tb));
+            e
+        }
+        Solid::MultiUnion(nodes) => {
+            let mut e = Vec::new();
+            for (s, t) in nodes {
+                e.extend(of(*s, t));
+            }
             e
         }
         _ => edges::of(s).unwrap_or_default(),
@@ -1211,6 +1250,7 @@ impl Geometry {
         }) || geom.solids.iter().any(|si| match si.solid {
             Solid::Transformed { solid: s, .. } => s == solid,
             Solid::Boolean { a, b, .. } => a == solid || b == solid,
+            Solid::MultiUnion(ref nodes) => nodes.iter().any(|&(s, _)| s == solid),
             _ => false,
         });
 
@@ -1228,7 +1268,7 @@ impl Geometry {
             if geom.solids[new_sid as usize].unsupported.is_none()
                 && !matches!(
                     geom.solids[new_sid as usize].solid,
-                    Solid::Boolean { .. } | Solid::Transformed { .. }
+                    Solid::Boolean { .. } | Solid::Transformed { .. } | Solid::MultiUnion(_)
                 )
             {
                 let mut ctx = RelowerCtx {
@@ -1831,5 +1871,67 @@ mod tests {
         let g_rev = draft.into_geometry();
         assert_eq!(g_rev.locate_point([15.0, 0.0, 0.0]).volume(&g_rev), Some(v_world));
         assert_eq!(g_rev.locate_point([9.5, 0.0, 0.0]).volume(&g_rev), Some(v_box));
+    }
+
+    #[test]
+    fn multi_union_locate_trace_edges_and_solid_draft() {
+        let mut b = Builder::new();
+        let air = b.add_material("Air");
+        let fe = b.add_material("Iron");
+        let s_world = b.add_solid("W", &Solid::Box { dx: 100.0, dy: 100.0, dz: 100.0 });
+        let s_a = b.add_solid("A", &Solid::Box { dx: 10.0, dy: 10.0, dz: 10.0 });
+        let s_b = b.add_solid("B", &Solid::Box { dx: 10.0, dy: 10.0, dz: 10.0 });
+        let s_c = b.add_solid("C", &Solid::Box { dx: 5.0, dy: 5.0, dz: 5.0 });
+        let s_mu = b.add_solid(
+            "MU",
+            &Solid::MultiUnion(vec![
+                (s_a, Affine::IDENTITY),
+                (s_b, Affine::IDENTITY.with_mother_translation([25.0, 0.0, 0.0])),
+                (s_c, Affine::IDENTITY.with_mother_translation([0.0, 25.0, 0.0])),
+            ]),
+        );
+        let v_mu = b.add_volume(Volume {
+            name: "MUV".into(),
+            kind: VolumeKind::Solid { solid: s_mu, material: fe },
+            placements: 0..0,
+        });
+        let r = b.add_placements([Placement {
+            name: "MU_0".into(),
+            copy_number: 0,
+            volume: v_mu,
+            transform: Affine::IDENTITY,
+            many: false,
+        }]);
+        let v_world = b.add_volume(Volume {
+            name: "World".into(),
+            kind: VolumeKind::Solid { solid: s_world, material: air },
+            placements: r,
+        });
+        let g = b.build(v_world).unwrap();
+
+        assert!(g.solids[s_mu as usize].unsupported.is_none());
+        assert!(!g.solids[s_mu as usize].edges.is_empty());
+        assert_eq!(g.locate_point([0.0, 0.0, 0.0]).volume(&g), Some(v_mu));
+        assert_eq!(g.locate_point([25.0, 0.0, 0.0]).volume(&g), Some(v_mu));
+        assert_eq!(g.locate_point([0.0, 25.0, 0.0]).volume(&g), Some(v_mu));
+        assert_eq!(g.locate_point([12.5, 0.0, 0.0]).volume(&g), Some(v_world));
+        assert_eq!(g.solid_usage(s_b), (1, 1));
+
+        // Live SolidDraft: move node 1 from x = 25 to x = 50, then revert.
+        let mut draft = SolidDraft::begin(&g, s_mu);
+        let moved = Solid::MultiUnion(vec![
+            (s_a, Affine::IDENTITY),
+            (s_b, Affine::IDENTITY.with_mother_translation([50.0, 0.0, 0.0])),
+            (s_c, Affine::IDENTITY.with_mother_translation([0.0, 25.0, 0.0])),
+        ]);
+        draft.set(moved).unwrap();
+        let g1 = draft.geometry();
+        assert_eq!(g1.locate_point([25.0, 0.0, 0.0]).volume(g1), Some(v_world));
+        assert_eq!(g1.locate_point([50.0, 0.0, 0.0]).volume(g1), Some(v_mu));
+
+        draft.revert().unwrap();
+        let g_rev = draft.into_geometry();
+        assert_eq!(g_rev.locate_point([25.0, 0.0, 0.0]).volume(&g_rev), Some(v_mu));
+        assert_eq!(g_rev.locate_point([50.0, 0.0, 0.0]).volume(&g_rev), Some(v_world));
     }
 }

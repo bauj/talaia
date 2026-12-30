@@ -237,6 +237,9 @@ pub enum Solid {
         ta: Affine,
         tb: Affine,
     },
+    /// Union of N positioned/rotated solids (GDML `<multiUnion>` / Geant4 `G4MultiUnion`).
+    /// Each entry `(solid, transform)` maps this solid's frame → the child solid's frame.
+    MultiUnion(Vec<(u32, Affine)>),
 }
 
 impl Solid {
@@ -402,6 +405,7 @@ impl Solid {
                 BoolOp::Subtraction => "Subtraction",
                 BoolOp::Intersection => "Intersection",
             },
+            Solid::MultiUnion(_) => "MultiUnion",
         }
     }
 
@@ -758,7 +762,7 @@ pub fn lower(solid: &Solid, out: &mut impl ShapeSink) -> Result<Expr, String> {
             Ok(Expr::neg(s.add(Shape::plane(normal, d))))
         }
         Solid::Unsupported { ref what, .. } => Err(format!("{what} is not supported")),
-        Solid::Transformed { .. } | Solid::Boolean { .. } => {
+        Solid::Transformed { .. } | Solid::Boolean { .. } | Solid::MultiUnion(_) => {
             Err("a transformed or boolean solid is lowered by the geometry builder".into())
         }
     }
@@ -1471,7 +1475,10 @@ pub fn bbox(solid: &Solid) -> Aabb {
             ring(rin, r, phi, lo, hi)
         }
         Solid::Unsupported { bbox, .. } => bbox,
-        Solid::HalfSpace { .. } | Solid::Transformed { .. } | Solid::Boolean { .. } => {
+        Solid::HalfSpace { .. }
+        | Solid::Transformed { .. }
+        | Solid::Boolean { .. }
+        | Solid::MultiUnion(_) => {
             return Aabb::INFINITE;
         }
     };

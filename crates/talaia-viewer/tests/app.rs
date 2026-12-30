@@ -1686,3 +1686,115 @@ fn make_unique_replaces_isolated_volume_with_clone_and_undoes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_union_edit_save_and_undo() {
+    let _one = serial();
+    let dir = std::env::temp_dir().join(format!("talaia_mu_edit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gdml_path = dir.join("mu.gdml");
+    let gdml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <materials>
+    <material name="G4_AIR" Z="7"><D value="0.0012"/><atom value="14.0"/></material>
+    <material name="Iron" Z="26"><D value="7.87"/><atom value="55.85"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="200" y="200" z="200" lunit="mm"/>
+    <box name="B1" x="20" y="20" z="20" lunit="mm"/>
+    <box name="B2" x="20" y="20" z="20" lunit="mm"/>
+    <multiUnion name="MU">
+      <multiUnionNode name="n0"><solid ref="B1"/></multiUnionNode>
+      <multiUnionNode name="n1">
+        <solid ref="B2"/>
+        <position x="30" y="0" z="0" unit="mm"/>
+      </multiUnionNode>
+    </multiUnion>
+  </solids>
+  <structure>
+    <volume name="MUV"><materialref ref="Iron"/><solidref ref="MU"/></volume>
+    <volume name="World">
+      <materialref ref="G4_AIR"/>
+      <solidref ref="WorldBox"/>
+      <physvol name="MU_0"><volumeref ref="MUV"/></physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>
+"#;
+    std::fs::write(&gdml_path, gdml).unwrap();
+
+    let p_clone = gdml_path.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 650.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(cc, Some(p_clone.clone()), BackendChoice::Cpu, DevOptions::default())
+        });
+    step_until(&mut h, "geometry to open", |a| {
+        a.document().is_some() || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    let (s_mu, mu_v, world_v, orig_nodes) = {
+        let doc = h.state().document().unwrap();
+        let s_mu = doc.g.solids.iter().position(|s| s.name == "MU").unwrap() as u32;
+        let mu_v = doc.g.volumes.iter().position(|v| v.name == "MUV").unwrap() as u32;
+        let talaia::solid::Solid::MultiUnion(nodes) = doc.g.solids[s_mu as usize].solid.clone()
+        else {
+            panic!("expected MultiUnion");
+        };
+        (s_mu, mu_v, doc.g.world, nodes)
+    };
+
+    // Pick MU_0 and select node 1 in the inspector; verify UI renders cleanly.
+    {
+        let doc = h.state_mut().document_mut().unwrap();
+        doc.pick_path(vec![0], Some([0.0, 0.0, 0.0]));
+        doc.edit_operand = Some(talaia_viewer::document::OperandTarget {
+            root_solid: s_mu,
+            bool_solid: s_mu,
+            side: talaia_viewer::document::OperandSide::Node(1),
+            operand_solid: orig_nodes[1].0,
+        });
+    }
+    h.run_steps(2);
+
+    // Move node 1 from x = 30 to x = 55 -> (30,0,0) becomes World, (55,0,0) becomes MUV.
+    let mut shifted = orig_nodes.clone();
+    shifted[1].1 = talaia::Affine::IDENTITY.with_mother_translation([55.0, 0.0, 0.0]);
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .set_solid(s_mu, talaia::solid::Solid::MultiUnion(shifted));
+    h.run_steps(2);
+    {
+        let doc = h.state().document().unwrap();
+        assert_eq!(doc.g.locate_point([30.0, 0.0, 0.0]).volume(&doc.g), Some(world_v));
+        assert_eq!(doc.g.locate_point([55.0, 0.0, 0.0]).volume(&doc.g), Some(mu_v));
+    }
+
+    // Save to GDML and re-read.
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .save_geometry(None)
+        .unwrap();
+    let (loaded, _) =
+        talaia_scene::open::open(&gdml_path, &talaia_scene::Store::none()).unwrap();
+    let g2 = loaded.geometry;
+    let mv2 = g2.volumes.iter().position(|v| v.name == "MUV").unwrap() as u32;
+    assert_eq!(g2.locate_point([30.0, 0.0, 0.0]).volume(&g2), Some(g2.world));
+    assert_eq!(g2.locate_point([55.0, 0.0, 0.0]).volume(&g2), Some(mv2));
+
+    // Undo restores node 1 to x = 30.
+    h.state_mut().document_mut().unwrap().undo();
+    h.run_steps(1);
+    {
+        let doc = h.state().document().unwrap();
+        assert_eq!(doc.g.locate_point([30.0, 0.0, 0.0]).volume(&doc.g), Some(mu_v));
+        assert_eq!(doc.g.locate_point([55.0, 0.0, 0.0]).volume(&doc.g), Some(world_v));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -324,6 +324,8 @@ pub enum Shape {
     Reflected { solid: usize, placement: Placement },
     /// Boxed: two placements with their sources make it far larger than the others.
     Boolean(Box<Boolean>),
+    /// GDML `<multiUnion>` (Geant4 `G4MultiUnion`): union of positioned/rotated nodes.
+    MultiUnion(Vec<MultiUnionNode>),
 }
 
 /// A `<zplane>` of a polycone or polyhedra, in mm.
@@ -377,6 +379,17 @@ pub struct Boolean {
     /// `firstposition`/`firstrotation`; identity when absent.
     pub first_placement: Placement,
     pub second_placement: Placement,
+}
+
+/// One `<multiUnionNode>` child of a `<multiUnion>` solid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiUnionNode {
+    pub name: String,
+    /// Index in [`Document::solids`].
+    pub solid: usize,
+    /// `position`/`rotation` (operand convention, same as a boolean's `second`); identity when absent.
+    pub placement: Placement,
+    pub src: Src,
 }
 
 /// A position, rotation and scale as GDML gives them. What they mean depends on where

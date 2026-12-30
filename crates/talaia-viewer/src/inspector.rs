@@ -1096,7 +1096,7 @@ fn solid_section(
                 },
             );
         }
-        Solid::Boolean { .. } => {
+        Solid::Boolean { .. } | Solid::MultiUnion(_) => {
             return boolean_tree_ui(ui, g, solid_id, dragging_solid, edit_operand);
         }
         Solid::Transformed { solid: inner, .. } => {
@@ -1142,8 +1142,9 @@ fn boolean_tree_ui(
         ui.add_space(4.0);
         ui.separator();
         let side_lbl = match op.side {
-            OperandSide::Left => "A (left)",
-            OperandSide::Right => "B (right)",
+            OperandSide::Left => "A (left)".to_string(),
+            OperandSide::Right => "B (right)".to_string(),
+            OperandSide::Node(i) => format!("Node {i}"),
         };
         let op_name = short_name(&g.solids[op.operand_solid as usize].name);
         ui.horizontal(|ui| {
@@ -1153,19 +1154,14 @@ fn boolean_tree_ui(
             }
         });
 
-        // Edit operand transform (`ta` or `tb`) on `op.bool_solid`.
-        if let Solid::Boolean {
-            op: bool_op,
-            a,
-            b,
-            ta,
-            tb,
-        } = g.solids[op.bool_solid as usize].solid
-        {
-            let cur_tf = match op.side {
-                OperandSide::Left => ta,
-                OperandSide::Right => tb,
-            };
+        // Edit operand transform on `op.bool_solid` (`Boolean` or `MultiUnion`).
+        let cur_tf = match (&g.solids[op.bool_solid as usize].solid, op.side) {
+            (Solid::Boolean { ta, .. }, OperandSide::Left) => Some(*ta),
+            (Solid::Boolean { tb, .. }, OperandSide::Right) => Some(*tb),
+            (Solid::MultiUnion(nodes), OperandSide::Node(i)) => nodes.get(i).map(|&(_, t)| t),
+            _ => None,
+        };
+        if let Some(cur_tf) = cur_tf {
             let mut pos = cur_tf.local_to_parent_origin();
             let mut rot = cur_tf.to_boolean_euler_deg();
             let mut pos_agg = DragAgg::default();
@@ -1210,21 +1206,31 @@ fn boolean_tree_ui(
                 if rot_agg.changed {
                     next_tf = next_tf.with_boolean_euler_deg(rot);
                 }
-                let next_solid = match op.side {
-                    OperandSide::Left => Solid::Boolean {
-                        op: bool_op,
-                        a,
-                        b,
-                        ta: next_tf,
-                        tb,
-                    },
-                    OperandSide::Right => Solid::Boolean {
-                        op: bool_op,
-                        a,
-                        b,
-                        ta,
-                        tb: next_tf,
-                    },
+                let next_solid = match (&g.solids[op.bool_solid as usize].solid, op.side) {
+                    (Solid::Boolean { op: bool_op, a, b, tb, .. }, OperandSide::Left) => {
+                        Solid::Boolean {
+                            op: *bool_op,
+                            a: *a,
+                            b: *b,
+                            ta: next_tf,
+                            tb: *tb,
+                        }
+                    }
+                    (Solid::Boolean { op: bool_op, a, b, ta, .. }, OperandSide::Right) => {
+                        Solid::Boolean {
+                            op: *bool_op,
+                            a: *a,
+                            b: *b,
+                            ta: *ta,
+                            tb: next_tf,
+                        }
+                    }
+                    (Solid::MultiUnion(nodes), OperandSide::Node(i)) if i < nodes.len() => {
+                        let mut next = nodes.clone();
+                        next[i].1 = next_tf;
+                        Solid::MultiUnion(next)
+                    }
+                    _ => g.solids[op.bool_solid as usize].solid.clone(),
                 };
                 if dragged || dragging_solid {
                     asked = Some(Asked::StepSolidDrag(next_solid));
@@ -1237,7 +1243,7 @@ fn boolean_tree_ui(
         // Inline primitive parameter editor for the selected operand (when primitive).
         if !matches!(
             g.solids[op.operand_solid as usize].solid,
-            Solid::Boolean { .. } | Solid::Transformed { .. }
+            Solid::Boolean { .. } | Solid::Transformed { .. } | Solid::MultiUnion(_)
         ) {
             ui.push_id(("operand_solid", op.operand_solid), |ui| {
                 if let Some(a) = solid_section(ui, g, op.operand_solid, dragging_solid, None) {
@@ -1292,7 +1298,40 @@ fn render_bool_node(
                     }
                     if matches!(
                         g.solids[child as usize].solid,
-                        Solid::Boolean { .. } | Solid::Transformed { .. }
+                        Solid::Boolean { .. } | Solid::Transformed { .. } | Solid::MultiUnion(_)
+                    ) {
+                        render_bool_node(ui, g, root_solid, child, depth + 1, active, asked);
+                    }
+                }
+            });
+        }
+        Solid::MultiUnion(ref nodes) => {
+            ui.label(
+                egui::RichText::new(format!("MultiUnion ({} nodes)", nodes.len()))
+                    .small()
+                    .strong(),
+            );
+            ui.indent(("multi_union_node", sid, depth), |ui| {
+                for (i, &(child, _)) in nodes.iter().enumerate() {
+                    let tgt = OperandTarget {
+                        root_solid,
+                        bool_solid: sid,
+                        side: OperandSide::Node(i),
+                        operand_solid: child,
+                    };
+                    let sel = active == Some(tgt);
+                    let cname = short_name(&g.solids[child as usize].name);
+                    let ckind = g.solids[child as usize].solid.kind_name();
+                    if ui
+                        .selectable_label(sel, format!("#{i}: {cname} ({ckind})"))
+                        .on_hover_text("Click to edit node transform (and parameters); press T for 3D gizmo")
+                        .clicked()
+                    {
+                        *asked = Some(Asked::SelectOperand(if sel { None } else { Some(tgt) }));
+                    }
+                    if matches!(
+                        g.solids[child as usize].solid,
+                        Solid::Boolean { .. } | Solid::Transformed { .. } | Solid::MultiUnion(_)
                     ) {
                         render_bool_node(ui, g, root_solid, child, depth + 1, active, asked);
                     }

@@ -431,6 +431,14 @@ pub fn convert(s: &Shape) -> Result<ESolid, String> {
                 .operand_transform()
                 .map_err(|e| e.to_string())?,
         },
+        Shape::MultiUnion(ref nodes) => {
+            let mut out = Vec::with_capacity(nodes.len());
+            for n in nodes {
+                let t = n.placement.operand_transform().map_err(|e| e.to_string())?;
+                out.push((n.solid as u32, t));
+            }
+            ESolid::MultiUnion(out)
+        }
     })
 }
 

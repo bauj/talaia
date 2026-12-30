@@ -242,6 +242,9 @@ fn solid_contains_operand(g: &Geometry, root: u32, target: u32) -> bool {
         talaia::solid::Solid::Boolean { a, b, .. } => {
             solid_contains_operand(g, a, target) || solid_contains_operand(g, b, target)
         }
+        talaia::solid::Solid::MultiUnion(ref nodes) => nodes
+            .iter()
+            .any(|&(child, _)| solid_contains_operand(g, child, target)),
         _ => false,
     }
 }

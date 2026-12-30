@@ -476,7 +476,7 @@ pub fn of(s: &Solid) -> Option<Vec<Segment>> {
             out.extend(lo.iter().zip(&hi).map(|(p, q)| [*p, *q]));
         }
         Solid::HalfSpace { .. } | Solid::Unsupported { .. } => {}
-        Solid::Transformed { .. } | Solid::Boolean { .. } => return None,
+        Solid::Transformed { .. } | Solid::Boolean { .. } | Solid::MultiUnion(_) => return None,
     }
     Some(out)
 }

@@ -21,8 +21,8 @@ use talaia::Vec3;
 use crate::eval::{Dim, Scope, unit};
 use crate::model::{
     Axis, BoolOp, Boolean, Component, Composition, Division, Document, Element as GdmlElement,
-    ElementKind, Isotope, Material, Notice, Physvol, Placement, RzPoint, Section, Shape, Solid,
-    Span, Src, State, Vertex2, Volume, VolumeKind, ZPlane,
+    ElementKind, Isotope, Material, MultiUnionNode, Notice, Physvol, Placement, RzPoint, Section,
+    Shape, Solid, Span, Src, State, Vertex2, Volume, VolumeKind, ZPlane,
 };
 use crate::xml::{self, Element};
 
@@ -832,6 +832,7 @@ impl Reader {
             "union" => Shape::Boolean(Box::new(self.boolean(el, BoolOp::Union)?)),
             "subtraction" => Shape::Boolean(Box::new(self.boolean(el, BoolOp::Subtraction)?)),
             "intersection" => Shape::Boolean(Box::new(self.boolean(el, BoolOp::Intersection)?)),
+            "multiUnion" => Shape::MultiUnion(self.multi_union(el)?),
             _ => return err(el.span.start, format!("unsupported solid {}", label(el))),
         };
         Ok(shape)
@@ -1293,6 +1294,50 @@ impl Reader {
             first_placement: fp,
             second_placement: sp,
         })
+    }
+
+    fn multi_union(&self, el: &Element) -> Result<Vec<MultiUnionNode>, E> {
+        let mut nodes = Vec::with_capacity(el.children.len());
+        for c in &el.children {
+            if c.name != "multiUnionNode" {
+                return err(
+                    c.span.start,
+                    format!("unsupported {} in {}", label(c), label(el)),
+                );
+            }
+            let name = c.attr("name").map_or("", |a| &a.value).to_string();
+            let mut solid = None;
+            let mut p = Placement::default();
+            for gc in &c.children {
+                match gc.name {
+                    "solid" => solid = Some(self.solid_ref(gc)?),
+                    "position" => self.set_position(&mut p, gc, false)?,
+                    "positionref" => self.set_position(&mut p, gc, true)?,
+                    "rotation" => self.set_rotation(&mut p, gc, false)?,
+                    "rotationref" => self.set_rotation(&mut p, gc, true)?,
+                    _ => {
+                        return err(
+                            gc.span.start,
+                            format!("unsupported {} in {}", label(gc), label(c)),
+                        );
+                    }
+                }
+            }
+            let solid = solid.ok_or_else(|| E {
+                message: format!("{} has no <solid>", label(c)),
+                at: c.span.start,
+            })?;
+            nodes.push(MultiUnionNode {
+                name,
+                solid,
+                placement: p,
+                src: src_of(c),
+            });
+        }
+        if nodes.is_empty() {
+            return err(el.span.start, format!("{} has no <multiUnionNode>", label(el)));
+        }
+        Ok(nodes)
     }
 
     fn solid_ref(&self, el: &Element) -> Result<usize, E> {
@@ -1971,6 +2016,7 @@ impl Reader {
     fn check_cycles(&self) -> Result<(), E> {
         let solid_deps = |i: usize| match &self.solids[i].shape {
             Shape::Boolean(b) => vec![b.first, b.second],
+            Shape::MultiUnion(nodes) => nodes.iter().map(|n| n.solid).collect(),
             Shape::Scaled { solid, .. } | Shape::Reflected { solid, .. } => vec![*solid],
             _ => Vec::new(),
         };
