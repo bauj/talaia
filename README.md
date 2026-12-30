@@ -86,4 +86,4 @@ cargo test --workspace
 
 Licensed under **LGPL-2.1-or-later** (see [LICENSE](LICENSE)).
 
-Talaia is inspired by and adapts several core components from **llevant**, relicensed under LGPL-2.1-or-later with the agreement of its developers.
+Talaia is inspired by and adapts several core components from [**llevant**](https://github.com/Fusion4Energy/llevant), relicensed under LGPL-2.1-or-later with the agreement of its developers.
