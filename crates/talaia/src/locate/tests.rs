@@ -268,3 +268,39 @@ fn labels_round_trip_through_their_keys() {
     encode(&l, &mut k);
     assert_eq!(decode(&k), l);
 }
+
+#[test]
+fn rebuild_random_scenes_with_octrees_is_byte_identical() {
+    let save_bytes = |g: &Geometry| {
+        let mut out = Vec::new();
+        g.save(&mut out).unwrap();
+        out
+    };
+    for seed in 1..=12 {
+        let mut base = scene(seed);
+        base.set_grid_mode(GridMode::Always);
+
+        // No-op rebuild reuses everything and matches byte-for-byte.
+        let mut noop = base.clone();
+        let stats = noop.rebuild_search(&base, GridMode::Always);
+        assert_eq!(stats.levels_rebuilt, 0, "seed {seed}");
+        assert_eq!(save_bytes(&noop), save_bytes(&base), "seed {seed} noop");
+
+        // Perturb one placement and compare incremental rebuild vs fresh build.
+        if !base.placements.is_empty() {
+            let mut edited_fresh = base.clone();
+            edited_fresh.placements[0].transform = edited_fresh.placements[0]
+                .transform
+                .compose(&Affine::translation([1.25, -0.75, 0.5]));
+            let mut edited_rebuilt = edited_fresh.clone();
+
+            edited_fresh.set_grid_mode(GridMode::Always);
+            edited_rebuilt.rebuild_search(&base, GridMode::Always);
+            assert_eq!(
+                save_bytes(&edited_rebuilt),
+                save_bytes(&edited_fresh),
+                "seed {seed} edited"
+            );
+        }
+    }
+}

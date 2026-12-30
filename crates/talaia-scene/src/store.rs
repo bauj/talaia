@@ -102,6 +102,18 @@ impl Store {
         reader: &str,
         build: impl FnOnce(&[u8]) -> Result<Built, String>,
     ) -> Result<Loaded, String> {
+        self.load_against(path, reader, |bytes, _prev| build(bytes))
+    }
+
+    /// Like [`Store::load`], but on a cache miss loads the previous cached entry for
+    /// `path` (from `last/`, if still present and readable) and passes it to `build` so
+    /// unchanged search structures can be reused incrementally (design.md §8.4).
+    pub fn load_against(
+        &self,
+        path: &Path,
+        reader: &str,
+        build: impl FnOnce(&[u8], Option<&Geometry>) -> Result<Built, String>,
+    ) -> Result<Loaded, String> {
         let t = Instant::now();
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let entry = self.dir.as_ref().map(|d| d.join(key(&bytes, reader)));
@@ -121,7 +133,12 @@ impl Store {
             }
         }
         let t = Instant::now();
-        let built = build(&bytes)?;
+        let prev = self
+            .last(path)
+            .and_then(|e| read_entry(&e))
+            .map(|(g, _)| g);
+        let built = build(&bytes, prev.as_ref())?;
+        drop(prev);
         let build_s = t.elapsed().as_secs_f64();
         // The input is not needed any more while the entry is written.
         drop(bytes);

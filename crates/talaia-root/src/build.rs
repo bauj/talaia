@@ -437,6 +437,16 @@ pub fn build_with(
     doc: &Document,
     source: MaterialSource,
 ) -> Result<(Geometry, Vec<BuildNotice>), String> {
+    build_with_against(doc, source, None)
+}
+
+/// Like [`build_with`], reusing unchanged search structures from `prev` when given
+/// (byte-identical to [`build_with`], design.md §8.4).
+pub fn build_with_against(
+    doc: &Document,
+    source: MaterialSource,
+    prev: Option<&Geometry>,
+) -> Result<(Geometry, Vec<BuildNotice>), String> {
     if doc.format != "talaia-root" {
         return Err(format!("format {:?} is not talaia-root", doc.format));
     }
@@ -591,7 +601,10 @@ pub fn build_with(
         let r = b.add_placements(list);
         b.set_placements(i as u32, r);
     }
-    let g = b.build(doc.top as u32)?;
+    let g = match prev {
+        Some(p) => b.build_against(doc.top as u32, p)?.0,
+        None => b.build(doc.top as u32)?,
+    };
     Ok((g, notices))
 }
 

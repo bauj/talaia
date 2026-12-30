@@ -2104,7 +2104,13 @@ impl Document {
             }
         }
 
-        self.saved_g = self.g.clone();
+        if !Arc::ptr_eq(&self.g, &self.saved_g) {
+            let mut clean = (*self.g).clone();
+            clean.rebuild_search(&self.saved_g, talaia::GridMode::Auto);
+            let clean = Arc::new(clean);
+            self.swap_geometry_full(clean.clone(), None);
+            self.saved_g = clean;
+        }
         self.saved_geom_len = Some(self.active_geom_len());
         self.saved_geom_edits = self
             .undo_order

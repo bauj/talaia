@@ -35,7 +35,7 @@ use crate::geometry::{Contains, Geometry, VolumeKind};
 use crate::intern;
 use crate::octree::{Octree, Params};
 use crate::reference::{Depth, Label, MAX_DEPTH, Status, cut_len};
-use crate::surface::Side;
+use crate::surface::{Quadric, Shape, Side};
 use crate::transform::Affine;
 use crate::vec3::Vec3;
 
@@ -123,6 +123,94 @@ impl Level {
             l.grid = l.build_grid(g, v, mode, &finite, &to_local);
         }
         l
+    }
+
+    /// Build `v`'s level, reusing `bvh` and `grid` from `prev` whenever the inputs that
+    /// determine them are bit-for-bit identical. Returns `(level, bvh_reused,
+    /// grid_reused, rebuilt)`.
+    fn rebuild(
+        g: &Geometry,
+        v: u32,
+        prev: &Geometry,
+        prev_by_name: &HashMap<&str, Vec<(u32, u32)>>,
+        mode: GridMode,
+    ) -> (Level, bool, bool, bool) {
+        let mut l = Level::default();
+        let mut boxes = Vec::new();
+        let mut to_local = Vec::new();
+        flatten(
+            g,
+            v,
+            &Affine::IDENTITY,
+            false,
+            0,
+            &mut Vec::new(),
+            &mut l,
+            &mut boxes,
+            &mut to_local,
+        );
+        let mut finite = Vec::new();
+        for (i, b) in boxes.iter().enumerate() {
+            if b.is_empty() {
+                // Its solid's box is empty too: brute force finds nothing there.
+            } else if b.is_finite() {
+                finite.push((i as u32, *b));
+            } else {
+                l.always.push(i as u32);
+            }
+        }
+
+        // Find a matching previous level: check the same volume index first (required for
+        // octree RNG-seed identity), then fall back to same-named volumes for BVH reuse.
+        let mut matched: Option<(u32, &Level)> = None;
+        if let Some(old_li) = prev.search.level_index(v) {
+            let old = &prev.search.levels[old_li as usize];
+            if boxes_bits_eq(&boxes, &old.boxes) {
+                matched = Some((v, old));
+            }
+        }
+        if matched.is_none()
+            && let Some(cands) = prev_by_name.get(g.volumes[v as usize].name.as_str())
+        {
+            for &(old_v, old_li) in cands {
+                let old = &prev.search.levels[old_li as usize];
+                if boxes_bits_eq(&boxes, &old.boxes) {
+                    matched = Some((old_v, old));
+                    break;
+                }
+            }
+        }
+
+        let bvh_reused;
+        if let Some((_, old)) = matched {
+            l.bvh = old.bvh.clone();
+            bvh_reused = !finite.is_empty();
+        } else {
+            l.bvh = Bvh::build(&finite);
+            bvh_reused = false;
+        }
+        l.boxes = boxes;
+
+        let mut grid_reused = false;
+        let mut grid_rebuilt = false;
+        if mode != GridMode::Off && !finite.is_empty() {
+            let can_reuse_grid = matched.is_some_and(|(old_v, old)| {
+                old_v == v
+                    && g.tolerance.to_bits() == prev.tolerance.to_bits()
+                    && (mode == GridMode::Auto || old.grid.is_some())
+                    && level_grid_inputs_bits_eq(g, &l, &to_local, prev, old)
+            });
+            if can_reuse_grid {
+                l.grid = matched.unwrap().1.grid.clone();
+                grid_reused = true;
+            } else {
+                l.grid = l.build_grid(g, v, mode, &finite, &to_local);
+                grid_rebuilt = true;
+            }
+        }
+
+        let bvh_rebuilt = !finite.is_empty() && !bvh_reused;
+        (l, bvh_reused, grid_reused, bvh_rebuilt || grid_rebuilt)
     }
 
     /// llevant's `build_grid`, without residual programs.
@@ -297,9 +385,78 @@ pub struct Search {
     pub(crate) of_volume: Vec<u32>,
 }
 
+/// Counts of what [`Search::rebuild`] reused from a previous geometry vs rebuilt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RebuildStats {
+    pub levels_total: usize,
+    pub bvh_reused: usize,
+    pub grid_reused: usize,
+    pub levels_rebuilt: usize,
+}
+
 impl Search {
     /// Build the levels, in parallel.
     pub fn build(g: &Geometry, mode: GridMode) -> Search {
+        let (of_volume, todo) = Self::plan_levels(g);
+        // Largest first, so the long octree builds start early.
+        let mut order: Vec<usize> = (0..todo.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(g.placements_of(todo[i]).len()));
+        let built: Vec<(usize, Level)> = order
+            .par_iter()
+            .map(|&i| (i, Level::build(g, todo[i], mode)))
+            .collect();
+        let mut levels: Vec<Level> = (0..todo.len()).map(|_| Level::default()).collect();
+        for (i, l) in built {
+            levels[i] = l;
+        }
+        Search { levels, of_volume }
+    }
+
+    /// Rebuild the levels against `prev`, reusing unchanged BVHs and octrees while
+    /// producing a [`Search`] byte-identical to [`Search::build`] (design.md §8.4).
+    pub fn rebuild(g: &Geometry, prev: &Geometry, mode: GridMode) -> (Search, RebuildStats) {
+        let (of_volume, todo) = Self::plan_levels(g);
+        let mut prev_by_name: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
+        for (pv, pvol) in prev.volumes.iter().enumerate() {
+            if let Some(li) = prev.search.level_index(pv as u32) {
+                prev_by_name
+                    .entry(pvol.name.as_str())
+                    .or_default()
+                    .push((pv as u32, li));
+            }
+        }
+        let mut order: Vec<usize> = (0..todo.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(g.placements_of(todo[i]).len()));
+        let built: Vec<(usize, Level, bool, bool, bool)> = order
+            .par_iter()
+            .map(|&i| {
+                let v = todo[i];
+                let (lvl, bvh_reused, grid_reused, rebuilt) =
+                    Level::rebuild(g, v, prev, &prev_by_name, mode);
+                (i, lvl, bvh_reused, grid_reused, rebuilt)
+            })
+            .collect();
+        let mut levels: Vec<Level> = (0..todo.len()).map(|_| Level::default()).collect();
+        let mut stats = RebuildStats {
+            levels_total: todo.len(),
+            ..Default::default()
+        };
+        for (i, l, bvh_reused, grid_reused, rebuilt) in built {
+            levels[i] = l;
+            if bvh_reused {
+                stats.bvh_reused += 1;
+            }
+            if grid_reused {
+                stats.grid_reused += 1;
+            }
+            if rebuilt {
+                stats.levels_rebuilt += 1;
+            }
+        }
+        (Search { levels, of_volume }, stats)
+    }
+
+    fn plan_levels(g: &Geometry) -> (Vec<u32>, Vec<u32>) {
         let mut keys: HashMap<(u32, u32), u32> = HashMap::new();
         let mut of_volume = vec![NONE; g.volumes.len()];
         let mut todo = Vec::new();
@@ -315,18 +472,7 @@ impl Search {
                     next
                 });
         }
-        // Largest first, so the long octree builds start early.
-        let mut order: Vec<usize> = (0..todo.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(g.placements_of(todo[i]).len()));
-        let built: Vec<(usize, Level)> = order
-            .par_iter()
-            .map(|&i| (i, Level::build(g, todo[i], mode)))
-            .collect();
-        let mut levels: Vec<Level> = (0..todo.len()).map(|_| Level::default()).collect();
-        for (i, l) in built {
-            levels[i] = l;
-        }
-        Search { levels, of_volume }
+        (of_volume, todo)
     }
 
     pub fn levels(&self) -> &[Level] {
@@ -609,6 +755,129 @@ pub(crate) fn decode(k: &[u32]) -> Label {
         path,
         involved,
     }
+}
+
+#[inline]
+fn vec3_bits_eq(a: Vec3, b: Vec3) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+}
+
+#[inline]
+fn aabb_bits_eq(a: &Aabb, b: &Aabb) -> bool {
+    vec3_bits_eq(a.lo, b.lo) && vec3_bits_eq(a.hi, b.hi)
+}
+
+fn boxes_bits_eq(a: &[Aabb], b: &[Aabb]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| aabb_bits_eq(x, y))
+}
+
+fn affine_bits_eq(a: &Affine, b: &Affine) -> bool {
+    if a.kind() != b.kind() || !vec3_bits_eq(a.disp(), b.disp()) {
+        return false;
+    }
+    let (al, bl) = (a.lin(), b.lin());
+    (0..3).all(|i| vec3_bits_eq(al[i], bl[i]))
+}
+
+fn quadric_bits_eq(a: &Quadric, b: &Quadric) -> bool {
+    vec3_bits_eq(a.origin, b.origin)
+        && vec3_bits_eq(a.b, b.b)
+        && a.c.to_bits() == b.c.to_bits()
+        && (0..6).all(|i| a.a[i].to_bits() == b.a[i].to_bits())
+}
+
+fn shape_bits_eq(a: &Shape, b: &Shape) -> bool {
+    match (a, b) {
+        (Shape::Plane { n: n1, d: d1 }, Shape::Plane { n: n2, d: d2 }) => {
+            vec3_bits_eq(*n1, *n2) && d1.to_bits() == d2.to_bits()
+        }
+        (Shape::Quadric(q1), Shape::Quadric(q2)) => quadric_bits_eq(q1, q2),
+        (Shape::Cone(c1), Shape::Cone(c2)) => {
+            quadric_bits_eq(&c1.q, &c2.q)
+                && vec3_bits_eq(c1.apex, c2.apex)
+                && vec3_bits_eq(c1.axis, c2.axis)
+        }
+        (Shape::Torus(t1), Shape::Torus(t2)) => {
+            t1.axis == t2.axis
+                && t1.a.to_bits() == t2.a.to_bits()
+                && t1.b.to_bits() == t2.b.to_bits()
+                && t1.c.to_bits() == t2.c.to_bits()
+                && affine_bits_eq(&t1.frame, &t2.frame)
+        }
+        _ => false,
+    }
+}
+
+/// Whether solid `s1` in `g` and solid `s2` in `prev` have bit-identical bbox,
+/// supportedness, program structure, and referenced shapes.
+fn solid_program_bits_eq(g: &Geometry, s1: u32, prev: &Geometry, s2: u32) -> bool {
+    let i1 = &g.solids[s1 as usize];
+    let i2 = &prev.solids[s2 as usize];
+    if !aabb_bits_eq(&i1.bbox, &i2.bbox) || i1.unsupported.is_some() != i2.unsupported.is_some() {
+        return false;
+    }
+    if i1.unsupported.is_some() {
+        return true;
+    }
+    let c1 = &g.code[i1.code.start as usize..i1.code.end as usize];
+    let c2 = &prev.code[i2.code.start as usize..i2.code.end as usize];
+    if c1.len() != c2.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < c1.len() {
+        let (w1, w2) = (c1[k], c2[k]);
+        if (w1 & expr::NODE) != 0 {
+            if w1 != w2 || c1.get(k + 1) != c2.get(k + 1) {
+                return false;
+            }
+            k += 2;
+        } else {
+            if (w2 & expr::NODE) != 0 || (w1 & expr::POS) != (w2 & expr::POS) {
+                return false;
+            }
+            let sh1 = &g.shapes[(w1 & expr::MASK) as usize];
+            let sh2 = &prev.shapes[(w2 & expr::MASK) as usize];
+            if !shape_bits_eq(sh1, sh2) {
+                return false;
+            }
+            k += 1;
+        }
+    }
+    true
+}
+
+/// Whether every input to `Level::build_grid` (beyond `v`, `tolerance`, and `boxes`,
+/// which the caller already checked) matches `prev`'s `old` level bit-for-bit.
+fn level_grid_inputs_bits_eq(
+    g: &Geometry,
+    l: &Level,
+    to_local: &[Affine],
+    prev: &Geometry,
+    old: &Level,
+) -> bool {
+    if l.entries.len() != old.entries.len() {
+        return false;
+    }
+    let mut solid_cache: HashMap<(u32, u32), bool> = HashMap::new();
+    for (i, (e, old_e)) in l.entries.iter().zip(&old.entries).enumerate() {
+        let mut prev_t = Affine::IDENTITY;
+        for &p in old.chain(old_e) {
+            prev_t = prev.placements[p as usize].transform.compose(&prev_t);
+        }
+        if !affine_bits_eq(&to_local[i], &prev_t) {
+            return false;
+        }
+        let same_solid = *solid_cache
+            .entry((e.solid, old_e.solid))
+            .or_insert_with(|| solid_program_bits_eq(g, e.solid, prev, old_e.solid));
+        if !same_solid {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]

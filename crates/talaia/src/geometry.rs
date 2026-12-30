@@ -13,7 +13,7 @@ use crate::edges::{self, Segment};
 use crate::expr::{self, Expr, Tri};
 use crate::hull::Hull;
 use crate::instance::Instances;
-use crate::locate::{GridMode, Search};
+use crate::locate::{GridMode, RebuildStats, Search};
 use crate::solid::{self, BoolOp, Solid};
 use crate::surface::{Shape, Side};
 use crate::transform::Affine;
@@ -173,6 +173,15 @@ impl Geometry {
     /// [`GridMode::Auto`]).
     pub fn set_grid_mode(&mut self, mode: GridMode) {
         self.search = Search::build(self, mode);
+    }
+
+    /// Incrementally rebuild the search structures against `prev`, reusing unchanged
+    /// levels' BVHs and octrees while producing a [`Search`] byte-identical to
+    /// [`Search::build`].
+    pub fn rebuild_search(&mut self, prev: &Geometry, mode: GridMode) -> RebuildStats {
+        let (search, stats) = Search::rebuild(self, prev, mode);
+        self.search = search;
+        stats
     }
 
     pub fn placements_of(&self, v: u32) -> &[Placement] {
@@ -541,6 +550,21 @@ impl Builder {
 
     /// Check the references and finish.
     pub fn build(self, world: u32) -> Result<Geometry, String> {
+        let mut g = self.finish(world)?;
+        g.search = Search::build(&g, GridMode::Auto);
+        Ok(g)
+    }
+
+    /// Check the references and finish, rebuilding search structures incrementally
+    /// against `prev` so unchanged volumes reuse their BVHs and octrees while staying
+    /// byte-identical to [`Builder::build`] (design.md §8.4).
+    pub fn build_against(self, world: u32, prev: &Geometry) -> Result<(Geometry, RebuildStats), String> {
+        let mut g = self.finish(world)?;
+        let stats = g.rebuild_search(prev, GridMode::Auto);
+        Ok((g, stats))
+    }
+
+    fn finish(self, world: u32) -> Result<Geometry, String> {
         let nv = self.volumes.len() as u32;
         if world >= nv {
             return Err(format!("world volume {world} does not exist"));
@@ -559,7 +583,7 @@ impl Builder {
         if let Some(p) = self.placements.iter().find(|p| p.volume >= nv) {
             return Err(format!("placement {}: volume out of range", p.name));
         }
-        let mut g = Geometry {
+        Ok(Geometry {
             shapes: self.shapes,
             faces: self.faces,
             code: self.code,
@@ -571,9 +595,7 @@ impl Builder {
             tolerance: TOLERANCE,
             search: Search::default(),
             ids: Default::default(),
-        };
-        g.search = Search::build(&g, GridMode::Auto);
-        Ok(g)
+        })
     }
 }
 

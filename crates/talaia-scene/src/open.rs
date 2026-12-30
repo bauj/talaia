@@ -77,9 +77,9 @@ pub fn open_with(
     match Reader::of(path) {
         Some(Reader::Gdml) => {
             let key = format!("gdml {}", talaia_gdml::READER_HASH);
-            let l = store.load(path, &key, |bytes| {
+            let l = store.load_against(path, &key, |bytes, prev| {
                 let doc = talaia_gdml::read_str(&text(bytes)?).map_err(|e| at(&e))?;
-                let (g, built) = talaia_gdml::build(&doc).map_err(|e| at(&e))?;
+                let (g, built) = talaia_gdml::build_against(&doc, prev).map_err(|e| at(&e))?;
                 let notices = doc
                     .notices
                     .iter()
@@ -98,10 +98,11 @@ pub fn open_with(
                 MaterialSource::Material => format!("root {}", talaia_root::READER_HASH),
                 MaterialSource::Medium => format!("root {} medium", talaia_root::READER_HASH),
             };
-            let l = store.load(path, &key, |bytes| {
+            let l = store.load_against(path, &key, |bytes, prev| {
                 let doc = talaia_root::read_str(&text(bytes)?).map_err(|e| at(&e))?;
                 let (g, built) =
-                    talaia_root::build_with(&doc, options.root_materials).map_err(|e| at(&e))?;
+                    talaia_root::build_with_against(&doc, options.root_materials, prev)
+                        .map_err(|e| at(&e))?;
                 Ok(Built {
                     geometry: g,
                     notices: built.into_iter().map(|n| n.message).collect(),

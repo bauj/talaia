@@ -16,7 +16,7 @@ pub mod reader;
 pub mod write;
 pub mod xml;
 
-pub use build::{BuildNotice, build};
+pub use build::{BuildNotice, build, build_against};
 pub use division::{CellCopy, Expansion};
 pub use model::{
     Axis, BoolOp, Boolean, Component, Composition, Division, Document, Element, ElementKind,

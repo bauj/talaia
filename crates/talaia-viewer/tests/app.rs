@@ -967,6 +967,19 @@ fn placement_save_and_discard_round_trip() {
     h.run_steps(2);
     assert!(!h.state().document().unwrap().is_dirty());
 
+    // After Save, the in-memory geometry's Search is refreshed and byte-identical to a
+    // clean fresh Search::build.
+    {
+        let doc = h.state().document().unwrap();
+        let mut fresh = (*doc.g).clone();
+        fresh.set_grid_mode(talaia::GridMode::Auto);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        doc.g.save(&mut a).unwrap();
+        fresh.save(&mut b).unwrap();
+        assert_eq!(a, b, "viewer Save did not produce clean Search bytes");
+    }
+
     // Re-read the saved GDML file from disk and verify the transform persisted.
     let saved_text = std::fs::read_to_string(&copy).unwrap();
     let (loaded, _) = talaia_scene::open::open_with(

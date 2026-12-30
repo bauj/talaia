@@ -11,7 +11,8 @@ pub mod edits;
 pub mod model;
 
 pub use build::{
-    BuildNotice, MaterialSource, MaterialSummary, build, build_with, material_summary,
+    BuildNotice, MaterialSource, MaterialSummary, build, build_with, build_with_against,
+    material_summary,
 };
 pub use model::Document;
 

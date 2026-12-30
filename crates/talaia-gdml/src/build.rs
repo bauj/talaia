@@ -24,7 +24,16 @@ pub struct BuildNotice {
 
 /// Build the engine's geometry. Fails only on references the document cannot have, or a
 /// division the reader accepted but cannot expand.
-pub fn build<'a>(doc: &'a Document) -> Result<(Geometry, Vec<BuildNotice>), String> {
+pub fn build(doc: &Document) -> Result<(Geometry, Vec<BuildNotice>), String> {
+    build_against(doc, None)
+}
+
+/// Build the engine's geometry, reusing unchanged search structures from `prev` when
+/// given (byte-identical to [`build`], design.md §8.4).
+pub fn build_against<'a>(
+    doc: &'a Document,
+    prev: Option<&Geometry>,
+) -> Result<(Geometry, Vec<BuildNotice>), String> {
     let mut b = Builder::new();
     let mut notices = Vec::new();
     for s in &doc.solids {
@@ -184,7 +193,10 @@ pub fn build<'a>(doc: &'a Document) -> Result<(Geometry, Vec<BuildNotice>), Stri
             break;
         }
     }
-    let g = b.build(doc.world as u32)?;
+    let g = match prev {
+        Some(p) => b.build_against(doc.world as u32, p)?.0,
+        None => b.build(doc.world as u32)?,
+    };
     Ok((g, notices))
 }
 

@@ -106,3 +106,98 @@ fn old_entries_go_beyond_the_budget() {
     assert!(store.load(&input, "test", build).unwrap().cached);
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn load_against_rebuilds_from_last_and_is_byte_identical_to_fresh() {
+    let d = scratch("rebuild");
+    let gdml = d.join("scene.gdml");
+    let v1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <materials>
+    <material name="Al" Z="13"><D value="2.7"/><atom value="26.98"/></material>
+  </materials>
+  <solids>
+    <box name="w" x="1000" y="1000" z="1000" lunit="mm"/>
+    <box name="m" x="200" y="200" z="200" lunit="mm"/>
+    <box name="b" x="20" y="20" z="20" lunit="mm"/>
+  </solids>
+  <structure>
+    <volume name="Leaf"><materialref ref="Al"/><solidref ref="b"/></volume>
+    <volume name="Left">
+      <materialref ref="Al"/><solidref ref="m"/>
+      <physvol name="L0"><volumeref ref="Leaf"/><position x="0" y="0" z="0" unit="mm"/></physvol>
+    </volume>
+    <volume name="Right">
+      <materialref ref="Al"/><solidref ref="m"/>
+      <physvol name="R0"><volumeref ref="Leaf"/><position x="0" y="0" z="0" unit="mm"/></physvol>
+    </volume>
+    <volume name="World">
+      <materialref ref="Al"/><solidref ref="w"/>
+      <physvol name="LM"><volumeref ref="Left"/><position x="-250" y="0" z="0" unit="mm"/></physvol>
+      <physvol name="RM"><volumeref ref="Right"/><position x="250" y="0" z="0" unit="mm"/></physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>"#;
+    fs::write(&gdml, v1).unwrap();
+    let store = Store::at(d.join("cache"), 1 << 30);
+
+    // First load: no previous entry.
+    let mut saw_prev = false;
+    let first = store
+        .load_against(&gdml, "gdml-test", |bytes, prev| {
+            saw_prev = prev.is_some();
+            let doc = talaia_gdml::read_str(std::str::from_utf8(bytes).unwrap())
+                .map_err(|e| e.to_string())?;
+            let (g, _) = talaia_gdml::build_against(&doc, prev)?;
+            Ok(Built {
+                geometry: g,
+                notices: Vec::new(),
+            })
+        })
+        .unwrap();
+    assert!(!first.cached);
+    assert!(!saw_prev);
+
+    // Edit Left's placement on disk and reload: cache misses, prev comes from `last/`.
+    let v2 = v1.replace(
+        r#"<physvol name="L0"><volumeref ref="Leaf"/><position x="0" y="0" z="0" unit="mm"/></physvol>"#,
+        r#"<physvol name="L0"><volumeref ref="Leaf"/><position x="25" y="0" z="0" unit="mm"/></physvol>"#,
+    );
+    fs::write(&gdml, &v2).unwrap();
+
+    let mut saw_prev_v2 = false;
+    let rebuilt = store
+        .load_against(&gdml, "gdml-test", |bytes, prev| {
+            saw_prev_v2 = prev.is_some();
+            let doc = talaia_gdml::read_str(std::str::from_utf8(bytes).unwrap())
+                .map_err(|e| e.to_string())?;
+            let (g, _) = talaia_gdml::build_against(&doc, prev)?;
+            Ok(Built {
+                geometry: g,
+                notices: Vec::new(),
+            })
+        })
+        .unwrap();
+    assert!(!rebuilt.cached);
+    assert!(saw_prev_v2);
+
+    // Compare saved bytes with a completely fresh build.
+    let fresh = Store::none()
+        .load(&gdml, "gdml-test", |bytes| {
+            let doc = talaia_gdml::read_str(std::str::from_utf8(bytes).unwrap())
+                .map_err(|e| e.to_string())?;
+            let (g, _) = talaia_gdml::build(&doc)?;
+            Ok(Built {
+                geometry: g,
+                notices: Vec::new(),
+            })
+        })
+        .unwrap();
+    let mut b_rebuilt = Vec::new();
+    let mut b_fresh = Vec::new();
+    rebuilt.geometry.save(&mut b_rebuilt).unwrap();
+    fresh.geometry.save(&mut b_fresh).unwrap();
+    assert_eq!(b_rebuilt, b_fresh);
+    let _ = fs::remove_dir_all(&d);
+}
