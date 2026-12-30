@@ -454,6 +454,29 @@ impl View3d {
                                 f.has_ghosts,
                                 &f.camera,
                             ),
+                            ShotPayload::GpuBuffer { buffer, entry_vol } => disp.set_gpu_preview(
+                                buffer.clone(),
+                                entry_vol.clone(),
+                                f.camera.width as u32,
+                                f.camera.height as u32,
+                                full_camera.width as u32,
+                                full_camera.height as u32,
+                                f.has_ghosts,
+                                &f.camera,
+                            ),
+                            ShotPayload::GpuBlocks {
+                                buffer,
+                                entry_vol,
+                                mask,
+                            } => disp.set_gpu_blocks(
+                                buffer.clone(),
+                                entry_vol.clone(),
+                                mask,
+                                full_camera.width as u32,
+                                full_camera.height as u32,
+                                f.has_ghosts,
+                                &f.camera,
+                            ),
                         }
                     }
                     self.shot = Some(Arc::new(Shot::with_progress(

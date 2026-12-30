@@ -34,7 +34,8 @@ pub const PREVIEW_WORK: u32 = 8192;
 /// Minimum interval between partial full-resolution UI updates on the GPU backend.
 const PARTIAL_FLUSH_INTERVAL: Duration = Duration::from_millis(80);
 
-/// Packed G-buffer data ready for GPU display upload.
+/// Packed G-buffer data ready for GPU display upload (or direct zero-copy binding when
+/// `talaia-gpu` shares `eframe`'s `wgpu::Device`).
 pub enum ShotPayload {
     /// Whole image packed into `G_WORDS * w * h` (+ optional `GHOST_WORDS * w * h`) words.
     Full(Vec<u32>),
@@ -42,6 +43,18 @@ pub enum ShotPayload {
     Blocks {
         blocks: Vec<PackedBlock>,
         reset_mask: bool,
+    },
+    /// Zero-copy preview hit buffer already resident on `eframe`'s GPU device.
+    GpuBuffer {
+        buffer: Arc<wgpu::Buffer>,
+        entry_vol: Arc<wgpu::Buffer>,
+    },
+    /// Zero-copy full-resolution hit buffer already resident on `eframe`'s GPU device,
+    /// paired with the per-8×8-block completion mask (`1` = finished, `0` = pending).
+    GpuBlocks {
+        buffer: Arc<wgpu::Buffer>,
+        entry_vol: Arc<wgpu::Buffer>,
+        mask: Vec<u32>,
     },
 }
 
@@ -263,12 +276,14 @@ impl TraceBackend for CpuBackend {
     }
 }
 
-/// The geometry on a GPU device of its own, ready to trace.
+/// The geometry on a GPU device, ready to trace.
 #[derive(Clone)]
 pub struct GpuReady {
     pub gpu: Arc<talaia_gpu::Gpu>,
     pub export: Arc<talaia::export::Export>,
     pub geometry: Arc<talaia_gpu::GpuGeometry>,
+    /// `true` when `gpu` shares `eframe`'s `wgpu::Device`, enabling zero-copy display.
+    pub shared_device: bool,
     /// Upload and shader compile, seconds.
     pub seconds: f64,
 }
@@ -290,21 +305,9 @@ impl GpuReady {
     }
 }
 
-/// Upload `g` to a device of its own on `adapter` and compile the shader (seconds,
-/// once): what the GPU backend needs. An error when this adapter or geometry cannot be
-/// drawn on the GPU (too deep, a software adapter under `auto`, no memory).
-pub fn prepare_gpu(
-    g: &Geometry,
-    adapter: &wgpu::Adapter,
-    allow_software: bool,
-) -> Result<GpuReady, String> {
+/// Upload `g` onto a [`talaia_gpu::Gpu`] and compile the shader (seconds, once).
+fn upload_gpu(g: &Geometry, gpu: talaia_gpu::Gpu, shared_device: bool) -> Result<GpuReady, String> {
     let t = Instant::now();
-    let info = adapter.get_info();
-    if !allow_software && info.device_type == wgpu::DeviceType::Cpu {
-        return Err(format!("{} is a software adapter", info.name));
-    }
-    let gpu = talaia_gpu::Gpu::from_adapter(adapter, wgpu::Features::empty())
-        .map_err(|e| e.to_string())?;
     let e = g.export();
     let vis = Visibility::solid(g);
     let rules = talaia_gpu::InstanceRules {
@@ -319,8 +322,50 @@ pub fn prepare_gpu(
         gpu: Arc::new(gpu),
         export: Arc::new(e),
         geometry: Arc::new(gg),
+        shared_device,
         seconds: t.elapsed().as_secs_f64(),
     })
+}
+
+/// Upload `g` to a device of its own on `adapter` and compile the shader (seconds,
+/// once): what the GPU backend needs when no shared `eframe` `RenderState` is available.
+pub fn prepare_gpu(
+    g: &Geometry,
+    adapter: &wgpu::Adapter,
+    allow_software: bool,
+) -> Result<GpuReady, String> {
+    let info = adapter.get_info();
+    if !allow_software && info.device_type == wgpu::DeviceType::Cpu {
+        return Err(format!("{} is a software adapter", info.name));
+    }
+    let gpu = talaia_gpu::Gpu::from_adapter(adapter, wgpu::Features::empty())
+        .map_err(|e| e.to_string())?;
+    upload_gpu(g, gpu, false)
+}
+
+/// Upload `g` sharing `eframe`'s `wgpu::Device` and `wgpu::Queue`, enabling zero-copy
+/// GPU previews and full-resolution refinement without GPU→CPU→GPU transfers.
+pub fn prepare_gpu_shared(
+    g: &Geometry,
+    render_state: &egui_wgpu::RenderState,
+    allow_software: bool,
+) -> Result<GpuReady, String> {
+    let info = render_state.adapter.get_info();
+    if !allow_software && info.device_type == wgpu::DeviceType::Cpu {
+        return Err(format!("{} is a software adapter", info.name));
+    }
+    if talaia_gpu::is_warp(&info) && std::env::var_os("WGPU_ADAPTER_NAME").is_none() {
+        return Err(format!(
+            "{} (D3D12's software adapter) is not supported: renders on it do not finish",
+            info.name
+        ));
+    }
+    let gpu = talaia_gpu::Gpu::from_parts(
+        render_state.device.clone(),
+        render_state.queue.clone(),
+        info,
+    );
+    upload_gpu(g, gpu, true)
 }
 
 /// Replace preview rays that gave up (`Status::Steps`) with their nearest finished
@@ -385,6 +430,7 @@ pub struct GpuBackend {
 impl GpuBackend {
     pub fn new(ready: &GpuReady, repaint: Option<egui::Context>, need_cpu_hits: bool) -> GpuBackend {
         let (gpu, gg) = (ready.gpu.clone(), ready.geometry.clone());
+        let zero_copy = ready.shared_device && !need_cpu_hits;
         let name = format!("GPU, {}", gpu.info.name);
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
@@ -423,7 +469,16 @@ impl GpuBackend {
                         let _ = send_landed(&tx, &repaint, Landed::Failed(e));
                         return;
                     }
-                    let failed = run_gpu_batch(&gpu, &gg, &s, &tx, &repaint, batch, need_cpu_hits);
+                    let failed = run_gpu_batch(
+                        &gpu,
+                        &gg,
+                        &s,
+                        &tx,
+                        &repaint,
+                        batch,
+                        need_cpu_hits,
+                        zero_copy,
+                    );
                     s.slot.lock().expect("slot").in_flight = false;
                     if failed {
                         return;
@@ -471,6 +526,7 @@ fn send_landed(
     failed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gpu_batch(
     gpu: &talaia_gpu::Gpu,
     gg: &talaia_gpu::GpuGeometry,
@@ -479,6 +535,7 @@ fn run_gpu_batch(
     repaint: &Option<egui::Context>,
     batch: Batch,
     need_cpu_hits: bool,
+    zero_copy: bool,
 ) -> bool {
     let t = Instant::now();
     let max_work = batch.preview.then_some(PREVIEW_WORK);
@@ -511,6 +568,26 @@ fn run_gpu_batch(
                 slices = (slices / 2).max(1);
             }
         }
+        if zero_copy {
+            return send_landed(
+                tx,
+                repaint,
+                Landed::Done(Box::new(Finished {
+                    generation: batch.generation,
+                    camera: batch.camera,
+                    preview: true,
+                    complete: true,
+                    hits: None,
+                    payload: ShotPayload::GpuBuffer {
+                        buffer: job.hits_buffer(),
+                        entry_vol: gg.entry_volume_buffer(),
+                    },
+                    has_ghosts: job.has_ghosts(),
+                    filled: None,
+                    seconds: t.elapsed().as_secs_f64(),
+                })),
+            );
+        }
         let (raw, ghosts) = match job.read_hits_and_ghosts(gpu) {
             Ok(h) => h,
             Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
@@ -536,15 +613,78 @@ fn run_gpu_batch(
     }
 
     // Full-resolution: land 8 × 8 blocks from the centre out, aborting between
-    // submissions if a newer camera arrives. When the GPU display pipeline is active
-    // (`!need_cpu_hits`), pack and upload only newly finished blocks and skip building
-    // CPU `Hits` altogether.
+    // submissions if a newer camera arrives.
     let has_ghosts = job.has_ghosts();
     let blocks = job.blocks().to_vec();
     let mut landed_block = vec![false; blocks.len()];
     let mut slices = 2usize;
     let mut last_flush = Instant::now();
     let mut sent_any = false;
+
+    if zero_copy {
+        let bx = w.div_ceil(8);
+        let by = h.div_ceil(8);
+        let mut mask = vec![0u32; (bx * by).max(1)];
+        let hits_buf = job.hits_buffer();
+        let entry_vol = gg.entry_volume_buffer();
+        let mut dirty = false;
+        loop {
+            if should_abort(s) {
+                return false;
+            }
+            let step_t = Instant::now();
+            let prog = match job.step(gpu, slices) {
+                Ok(p) => p,
+                Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
+            };
+            let step_ms = step_t.elapsed().as_secs_f64() * 1e3;
+            for (k, &[b_x, b_y]) in blocks.iter().enumerate() {
+                if !landed_block[k] && prog.blocks_left.get(k).copied().unwrap_or(0) == 0 {
+                    landed_block[k] = true;
+                    let midx = b_y as usize * bx + b_x as usize;
+                    if midx < mask.len() {
+                        mask[midx] = 1;
+                    }
+                    dirty = true;
+                }
+            }
+            let done = prog.done;
+            let flush =
+                done || (dirty && (!sent_any || last_flush.elapsed() >= PARTIAL_FLUSH_INTERVAL));
+            if flush {
+                sent_any = true;
+                dirty = false;
+                last_flush = Instant::now();
+                let stop = send_landed(
+                    tx,
+                    repaint,
+                    Landed::Done(Box::new(Finished {
+                        generation: batch.generation,
+                        camera: batch.camera.clone(),
+                        preview: false,
+                        complete: done,
+                        hits: None,
+                        payload: ShotPayload::GpuBlocks {
+                            buffer: hits_buf.clone(),
+                            entry_vol: entry_vol.clone(),
+                            mask: mask.clone(),
+                        },
+                        has_ghosts,
+                        filled: None,
+                        seconds: t.elapsed().as_secs_f64(),
+                    })),
+                );
+                if stop || done {
+                    return stop;
+                }
+            }
+            if step_ms < 15.0 {
+                slices = (slices * 2).min(32);
+            } else if step_ms > 50.0 {
+                slices = (slices / 2).max(1);
+            }
+        }
+    }
 
     if !need_cpu_hits {
         let mut pending: Vec<PackedBlock> = Vec::new();

@@ -116,6 +116,8 @@ pub struct GpuGeometry {
     /// The export's per-entry data the decoding needs: volume, last placement and the
     /// length of each entry's chain.
     pub(crate) entry_volume: Vec<u32>,
+    /// GPU-side copy of [`Self::entry_volume`] for zero-copy display resolve passes.
+    pub(crate) entry_volume_buf: std::sync::Arc<wgpu::Buffer>,
     pub(crate) entry_last: Vec<u32>,
     /// Levels a path goes through at most (the world's included).
     pub levels: u32,

@@ -13,7 +13,9 @@ struct Cam {
 struct Resolve {
     // Full image width, height; low image width, height.
     size: vec4<u32>,
-    // x: blocks per row of the mask; y: whether there are ghost records.
+    // x: blocks per row of the mask; y: whether there are ghost records;
+    // z: flags (bit 0 = low word 1 is entry index, bit 1 = full word 1 is entry index,
+    //           bit 2 = full/mask active).
     blocks: vec4<u32>,
     // The camera traced.
     cam: Cam,
@@ -24,11 +26,16 @@ struct Resolve {
 @group(0) @binding(2) var<storage, read> full: array<u32>;
 @group(0) @binding(3) var<storage, read> mask: array<u32>;
 @group(0) @binding(4) var<storage, read_write> gbuf: array<u32>;
+@group(0) @binding(5) var<storage, read> entry_vol: array<u32>;
 
 const G_WORDS: u32 = 8u;
 const GHOST_WORDS: u32 = 4u;
+const NONE: u32 = 0xffffffffu;
 const ST_MISS: u32 = 3u;
 const ST_STEPS: u32 = 4u;
+const FLAG_LOW_ENTRY: u32 = 1u;
+const FLAG_FULL_ENTRY: u32 = 2u;
+const FLAG_HAS_FULL: u32 = 4u;
 
 fn image_xy(p: vec2<u32>, size: vec2<u32>) -> vec2<f32> {
     let aspect = f32(size.x) / f32(size.y);
@@ -82,11 +89,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = gid.y * w + gid.x;
     let out = G_WORDS * px;
     let ghosts = R.blocks.y != 0u;
+    let flags = R.blocks.z;
     let gout = G_WORDS * w * h + GHOST_WORDS * px;
-    if mask[(gid.y / 8u) * R.blocks.x + gid.x / 8u] != 0u {
+    if (flags & FLAG_HAS_FULL) != 0u && mask[(gid.y / 8u) * R.blocks.x + gid.x / 8u] != 0u {
         for (var k = 0u; k < G_WORDS; k++) {
             gbuf[out + k] = full[out + k];
         }
+        if (flags & FLAG_FULL_ENTRY) != 0u {
+            let e = full[out + 1u];
+            gbuf[out + 1u] = select(NONE, entry_vol[e], e != NONE);
+        }
+        gbuf[out + 3u] = full[out + 3u] & 0xffu;
         if ghosts {
             for (var k = 0u; k < GHOST_WORDS; k++) {
                 gbuf[gout + k] = full[gout + k];
@@ -124,6 +137,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var k = 0u; k < G_WORDS; k++) {
         gbuf[out + k] = low[at + k];
     }
+    if (flags & FLAG_LOW_ENTRY) != 0u {
+        let e = low[at + 1u];
+        gbuf[out + 1u] = select(NONE, entry_vol[e], e != NONE);
+    }
+    gbuf[out + 3u] = low[at + 3u] & 0xffu;
     let n = vec3<f32>(
         bitcast<f32>(low[at + 4u]),
         bitcast<f32>(low[at + 5u]),

@@ -344,7 +344,9 @@ fn gpu_backend_matches_talaia_gpu_when_adapter_present() {
                                 seen[k] = true;
                             }
                         }
-                        talaia_viewer::view3d::backend::ShotPayload::Full(_) => {
+                        talaia_viewer::view3d::backend::ShotPayload::Full(_)
+                        | talaia_viewer::view3d::backend::ShotPayload::GpuBuffer { .. }
+                        | talaia_viewer::view3d::backend::ShotPayload::GpuBlocks { .. } => {
                             panic!("expected incremental Blocks payload");
                         }
                     }
@@ -363,6 +365,129 @@ fn gpu_backend_matches_talaia_gpu_when_adapter_present() {
     }
     assert_eq!(resets, 1, "mask should be reset exactly once on the first chunk");
     assert!(seen.iter().all(|&b| b), "every 8×8 block should be delivered");
+
+    // Verify the zero-copy shared-device path end-to-end (`prepare_gpu_shared`,
+    // `shared_device = true`, `need_cpu_hits = false`): emits `ShotPayload::GpuBuffer`
+    // for previews and `ShotPayload::GpuBlocks` with a complete block mask for
+    // full-resolution, and its `resolve.wgsl` output matches CPU-packed hits bit-for-bit.
+    let rs = pollster::block_on(egui_wgpu::RenderState::create(
+        &talaia_viewer::app::wgpu_options(),
+        &instance,
+        None,
+        egui_wgpu::RendererOptions::default(),
+    ))
+    .expect("RenderState::create");
+    let shared_ready = talaia_viewer::view3d::backend::prepare_gpu_shared(&g, &rs, true)
+        .expect("prepare_gpu_shared");
+    assert!(shared_ready.shared_device);
+    let mut zc = talaia_viewer::view3d::backend::GpuBackend::new(&shared_ready, None, false);
+    zc.start(Batch {
+        generation: 3,
+        camera: cam.clone(),
+        preview: true,
+        hiding: Arc::new(CompiledHiding::solid(&g)),
+    });
+    let prev_fin = wait_one(&mut zc);
+    assert!(prev_fin.hits.is_none());
+    let (prev_buf, prev_ev) = match prev_fin.payload {
+        talaia_viewer::view3d::backend::ShotPayload::GpuBuffer { buffer, entry_vol } => {
+            (buffer, entry_vol)
+        }
+        _ => panic!("expected zero-copy GpuBuffer payload for preview"),
+    };
+
+    zc.start(Batch {
+        generation: 4,
+        camera: cam.clone(),
+        preview: false,
+        hiding: Arc::new(CompiledHiding::solid(&g)),
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last_full = None;
+    loop {
+        let mut done = false;
+        for landed in zc.poll() {
+            match landed {
+                Landed::Done(f) => {
+                    assert!(f.hits.is_none());
+                    match f.payload {
+                        talaia_viewer::view3d::backend::ShotPayload::GpuBlocks {
+                            buffer,
+                            entry_vol,
+                            mask,
+                        } => {
+                            if f.complete {
+                                assert_eq!(mask.len(), bx * by);
+                                assert!(mask.iter().all(|&m| m == 1), "all blocks must be marked");
+                                last_full = Some((buffer, entry_vol, mask));
+                                done = true;
+                            }
+                        }
+                        _ => panic!("expected zero-copy GpuBlocks payload for full-res"),
+                    }
+                }
+                Landed::Failed(why) => panic!("zero-copy GPU backend failed: {why}"),
+            }
+        }
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for zero-copy full-res");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (full_buf, full_ev, full_mask) = last_full.expect("zero-copy full-res landed");
+
+    // Run `resolve.wgsl` on the shared device and compare `gbuf` bit-for-bit against
+    // CPU-packed `upload_shot`.
+    let mut disp_zc = talaia_viewer::view3d::passes::GpuDisplay::new(rs.clone(), g.depth() as u32);
+    let mut disp_cpu = talaia_viewer::view3d::passes::GpuDisplay::new(rs, g.depth() as u32);
+
+    // Full-res zero-copy vs CPU-packed full-res:
+    let packed_full =
+        talaia_viewer::view3d::passes::pack_gpu_hits(&shared_ready.geometry, &frame.hits, &[]);
+    disp_cpu.upload_shot(
+        &packed_full,
+        cam.width as u32,
+        cam.height as u32,
+        cam.width as u32,
+        cam.height as u32,
+        false,
+        false,
+        None,
+        &cam,
+    );
+    disp_zc.set_gpu_blocks(
+        full_buf,
+        full_ev,
+        &full_mask,
+        cam.width as u32,
+        cam.height as u32,
+        false,
+        &cam,
+    );
+    assert_eq!(
+        disp_zc.read_gbuf_words(),
+        disp_cpu.read_gbuf_words(),
+        "zero-copy full-res gbuf must match CPU-packed gbuf bit-for-bit"
+    );
+
+    // Preview zero-copy vs CPU-packed preview:
+    disp_zc.set_gpu_preview(
+        prev_buf,
+        prev_ev,
+        cam.width as u32,
+        cam.height as u32,
+        cam.width as u32,
+        cam.height as u32,
+        false,
+        &cam,
+    );
+    let zc_prev_words = disp_zc.read_gbuf_words();
+    assert_eq!(zc_prev_words.len(), 8 * cam.width * cam.height);
+    assert!(
+        zc_prev_words.chunks_exact(8).any(|w| w[3] == 0 && w[1] != talaia_gpu::NONE),
+        "zero-copy preview gbuf must resolve entry indices to real volume ids"
+    );
 }
 
 #[test]

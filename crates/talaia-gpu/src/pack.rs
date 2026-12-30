@@ -573,6 +573,19 @@ impl GpuGeometry {
                 level_bvh_items_start[li] = min_start;
             }
         }
+        let entry_volume: Vec<u32> = e.entries.iter().map(|en| en.volume).collect();
+        let entry_vol_words: &[u32] = if entry_volume.is_empty() {
+            &[NONE]
+        } else {
+            &entry_volume
+        };
+        let entry_volume_buf = std::sync::Arc::new(device.create_buffer_init(
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("entry_volume"),
+                contents: bytemuck::cast_slice(entry_vol_words),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        ));
         Ok(GpuGeometry {
             n_entries: e.entries.len(),
             n_volumes: e.volumes.len(),
@@ -597,7 +610,8 @@ impl GpuGeometry {
             plan,
             module,
             pipeline_layout,
-            entry_volume: e.entries.iter().map(|en| en.volume).collect(),
+            entry_volume,
+            entry_volume_buf,
             entry_last: e
                 .entries
                 .iter()

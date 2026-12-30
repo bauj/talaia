@@ -162,6 +162,12 @@ impl GpuGeometry {
         (h.entry != NONE).then(|| self.entry_volume[h.entry as usize])
     }
 
+    /// GPU storage buffer mapping each export entry index to its logical volume index,
+    /// for zero-copy display resolve passes sharing this [`crate::Gpu`]'s device.
+    pub fn entry_volume_buffer(&self) -> std::sync::Arc<wgpu::Buffer> {
+        self.entry_volume_buf.clone()
+    }
+
     /// The last placement of `h`'s path (`None` for none).
     pub fn hit_placement(&self, h: &Hit) -> Option<u32> {
         (h.entry != NONE).then(|| self.entry_last[h.entry as usize])

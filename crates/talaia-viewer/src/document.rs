@@ -786,6 +786,7 @@ pub struct Document {
     pub gizmo_frame: GizmoFrame,
     backend_choice: BackendChoice,
     adapter: Option<wgpu::Adapter>,
+    render_state: Option<egui_wgpu::RenderState>,
     pub orbit: Orbit,
     pub view3d: View3d,
     pub slice: SliceView,
@@ -892,18 +893,25 @@ impl Document {
         let compiled_hiding = Arc::new(CompiledHiding::solid(&g));
         let cpu = Box::new(CpuBackend::new(g.clone(), Some(ctx.clone())));
         let mut messages = Vec::new();
-        let gpu = match (choice, adapter.as_ref()) {
-            (BackendChoice::Cpu, _) => None,
-            (_, None) => {
-                messages.push("no GPU adapter: tracing on the CPU".into());
-                None
+        let gpu = match (choice, render_state.as_ref(), adapter.as_ref()) {
+            (BackendChoice::Cpu, _, _) => None,
+            (c, Some(rs), _) => {
+                let g = g.clone();
+                let rs = rs.clone();
+                Some(Task::spawn("gpu-upload", Some(ctx.clone()), move |_, send| {
+                    send(backend::prepare_gpu_shared(&g, &rs, c == BackendChoice::Gpu));
+                }))
             }
-            (c, Some(a)) => {
+            (c, None, Some(a)) => {
                 let g = g.clone();
                 let a = a.clone();
                 Some(Task::spawn("gpu-upload", Some(ctx.clone()), move |_, send| {
                     send(backend::prepare_gpu(&g, &a, c == BackendChoice::Gpu));
                 }))
+            }
+            (_, None, None) => {
+                messages.push("no GPU adapter: tracing on the CPU".into());
+                None
             }
         };
         let state_path = state::default_state_path(&path);
@@ -912,7 +920,13 @@ impl Document {
             path,
             reader,
             state_path,
-            view3d: View3d::new(g.clone(), looks.clone(), cpu, Some(ctx.clone()), render_state),
+            view3d: View3d::new(
+                g.clone(),
+                looks.clone(),
+                cpu,
+                Some(ctx.clone()),
+                render_state.clone(),
+            ),
             slice: SliceView::new(g.clone(), looks, region, ctx.clone()),
             orbit: Orbit::fit(&region, 1.5),
             max_depth,
@@ -939,6 +953,7 @@ impl Document {
             gizmo_frame: GizmoFrame::Mother,
             backend_choice: choice,
             adapter,
+            render_state,
             camera: None,
             picked: None,
             selection: None,
@@ -2416,14 +2431,18 @@ impl Document {
         self.view3d.set_geometry(g.clone(), None, false);
         self.slice.set_geometry(g.clone());
         self.sync_hiding();
-        if let (c, Some(a)) = (self.backend_choice, self.adapter.as_ref())
-            && c != BackendChoice::Cpu
-        {
-            let a = a.clone();
+        if self.backend_choice != BackendChoice::Cpu {
+            let allow_sw = self.backend_choice == BackendChoice::Gpu;
             let ctx = self.ctx.clone();
-            self.gpu = Some(Task::spawn("gpu-upload", Some(ctx), move |_, send| {
-                send(backend::prepare_gpu(&g, &a, c == BackendChoice::Gpu));
-            }));
+            if let Some(rs) = self.render_state.clone() {
+                self.gpu = Some(Task::spawn("gpu-upload", Some(ctx), move |_, send| {
+                    send(backend::prepare_gpu_shared(&g, &rs, allow_sw));
+                }));
+            } else if let Some(a) = self.adapter.clone() {
+                self.gpu = Some(Task::spawn("gpu-upload", Some(ctx), move |_, send| {
+                    send(backend::prepare_gpu(&g, &a, allow_sw));
+                }));
+            }
         }
         self.refresh_local_check(true);
     }
@@ -2610,9 +2629,17 @@ impl Document {
                         ));
                     }
                 } else if self.gpu.is_none() {
-                    if let Some(a) = self.adapter.clone() {
+                    let allow_sw = choice == BackendChoice::Gpu;
+                    if let Some(rs) = self.render_state.clone() {
                         let g = self.g.clone();
-                        let allow_sw = choice == BackendChoice::Gpu;
+                        self.gpu = Some(Task::spawn(
+                            "gpu-prepare",
+                            Some(ctx),
+                            move |_, send| send(backend::prepare_gpu_shared(&g, &rs, allow_sw)),
+                        ));
+                        self.messages.push("preparing GPU backend…".into());
+                    } else if let Some(a) = self.adapter.clone() {
+                        let g = self.g.clone();
                         self.gpu = Some(Task::spawn(
                             "gpu-prepare",
                             Some(ctx),

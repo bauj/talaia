@@ -307,7 +307,7 @@ impl GpuGeometry {
         if vis.ghosts {
             params.ghost_out = (HIT_WORDS * (width * height) as usize) as u32;
         }
-        let hits = output_buffer(gpu, (words_per * n) as u64);
+        let hits = std::sync::Arc::new(output_buffer(gpu, (words_per * n) as u64));
         let blocks = image_blocks(width, height);
         let rays = 64 * blocks.len() as u32;
         let job = self.job(
@@ -501,7 +501,7 @@ impl Progress {
 /// [`CameraJob::read_blocks`] (or the whole image with [`CameraJob::read_hits`]).
 pub struct CameraJob {
     job: Job,
-    hits: wgpu::Buffer,
+    hits: std::sync::Arc<wgpu::Buffer>,
     progress: wgpu::Buffer,
     blocks: Vec<[u32; 2]>,
     width: usize,
@@ -516,6 +516,12 @@ impl CameraJob {
 
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    /// The GPU storage buffer holding the traced hits (and optional ghost records)
+    /// directly on the trace device, for zero-copy display when sharing a `wgpu::Device`.
+    pub fn hits_buffer(&self) -> std::sync::Arc<wgpu::Buffer> {
+        self.hits.clone()
     }
 
     /// Whether this job's visibility has ghosts (and records them after hits).

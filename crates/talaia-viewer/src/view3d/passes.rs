@@ -29,7 +29,9 @@ pub(super) fn storage_buf(device: &wgpu::Device, label: &str, words: usize) -> w
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: (4 * words.max(1)) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     })
 }
@@ -360,10 +362,20 @@ pub struct GpuDisplay {
     highlight_pipeline: wgpu::ComputePipeline,
     reprojector: Reprojector,
     /// Low-resolution hit buffer (`low_w × low_h × (G_WORDS [+ GHOST_WORDS])`).
-    low_buf: wgpu::Buffer,
+    low_buf: Arc<wgpu::Buffer>,
     low_size: (u32, u32, bool),
+    /// Whether `low_buf` holds raw `talaia-gpu` hits (word 1 = entry index).
+    low_is_entry: bool,
     /// Full-resolution hit buffer (`full_w × full_h × (G_WORDS [+ GHOST_WORDS])`).
-    full_buf: wgpu::Buffer,
+    full_buf: Arc<wgpu::Buffer>,
+    /// Capacity of CPU-owned `full_buf` (`(0, 0, false)` when borrowing a GPU trace buffer).
+    full_buf_cap: (u32, u32, bool),
+    /// Whether `full_buf` holds raw `talaia-gpu` hits (word 1 = entry index).
+    full_is_entry: bool,
+    /// Whether `full_buf` + `mask_buf` hold refined blocks for the current generation.
+    has_full: bool,
+    /// GPU-side `entry -> volume` lookup table for zero-copy `talaia-gpu` buffers.
+    entry_vol_buf: Arc<wgpu::Buffer>,
     /// Per 8×8 block of `full_buf`: 1 if refined, 0 if not.
     mask_buf: wgpu::Buffer,
     /// Resolved full-resolution G-buffer.
@@ -415,6 +427,7 @@ impl GpuDisplay {
                 buf_entry(2, ro),
                 buf_entry(3, ro),
                 buf_entry(4, rw),
+                buf_entry(5, ro),
             ],
         });
         let resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -486,10 +499,22 @@ impl GpuDisplay {
         let highlight_pipeline = compile_pass("highlight", include_str!("shaders/highlight.wgsl"));
         let reprojector = Reprojector::new(device);
 
+        let entry_vol_buf = Arc::new(device.create_buffer_init(
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("entry-vol-dummy"),
+                contents: bytemuck::bytes_of(&NONE),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        ));
         GpuDisplay {
-            low_buf: storage_buf(device, "low-hits", G_WORDS),
+            low_buf: Arc::new(storage_buf(device, "low-hits", G_WORDS)),
             low_size: (1, 1, false),
-            full_buf: storage_buf(device, "full-hits", G_WORDS),
+            low_is_entry: false,
+            full_buf: Arc::new(storage_buf(device, "full-hits", G_WORDS)),
+            full_buf_cap: (0, 0, false),
+            full_is_entry: false,
+            has_full: false,
+            entry_vol_buf,
             mask_buf: storage_buf(device, "block-mask", 1),
             gbuf: storage_buf(device, "gbuf", G_WORDS),
             full_size: (0, 0),
@@ -527,7 +552,6 @@ impl GpuDisplay {
         let bx = w.div_ceil(8) as usize;
         let by = h.div_ceil(8) as usize;
         let words_per = G_WORDS + if ghosts { GHOST_WORDS } else { 0 };
-        self.full_buf = storage_buf(device, "full-hits", words_per * n);
         self.gbuf = storage_buf(device, "gbuf", words_per * n);
         self.gbuf_ghosts = ghosts;
         if size_changed {
@@ -539,6 +563,79 @@ impl GpuDisplay {
             }
             self.targets = Some(Targets::new(device, &mut renderer, w, h));
         }
+    }
+
+    fn ensure_cpu_full_buf(&mut self, w: u32, h: u32, ghosts: bool) {
+        if !self.full_is_entry && self.full_buf_cap == (w, h, ghosts) {
+            return;
+        }
+        let device = &self.render_state.device;
+        let n = (w * h) as usize;
+        let words_per = G_WORDS + if ghosts { GHOST_WORDS } else { 0 };
+        self.full_buf = Arc::new(storage_buf(device, "full-hits", words_per * n));
+        self.full_buf_cap = (w, h, ghosts);
+        self.full_is_entry = false;
+    }
+
+    /// Zero-copy preview shot: bind `talaia-gpu`'s hit buffer directly as `low_buf`
+    /// without reading back to CPU or re-uploading, and resolve into `gbuf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_gpu_preview(
+        &mut self,
+        buffer: Arc<wgpu::Buffer>,
+        entry_vol: Arc<wgpu::Buffer>,
+        shot_w: u32,
+        shot_h: u32,
+        full_w: u32,
+        full_h: u32,
+        has_ghosts: bool,
+        camera: &Camera,
+    ) {
+        self.ensure_full(full_w, full_h, has_ghosts);
+        self.low_buf = buffer;
+        self.low_size = (shot_w, shot_h, has_ghosts);
+        self.low_is_entry = true;
+        self.has_full = false;
+        self.entry_vol_buf = entry_vol;
+        self.run_resolve(full_w, full_h, has_ghosts, camera);
+    }
+
+    /// Zero-copy full-resolution update: bind `talaia-gpu`'s hit buffer directly as
+    /// `full_buf`, upload only the per-8×8-block completion mask in one `write_buffer`,
+    /// and resolve into `gbuf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_gpu_blocks(
+        &mut self,
+        buffer: Arc<wgpu::Buffer>,
+        entry_vol: Arc<wgpu::Buffer>,
+        mask: &[u32],
+        full_w: u32,
+        full_h: u32,
+        has_ghosts: bool,
+        camera: &Camera,
+    ) {
+        self.ensure_full(full_w, full_h, has_ghosts);
+        let device = &self.render_state.device;
+        let queue = &self.render_state.queue;
+        let words_per = G_WORDS + if has_ghosts { GHOST_WORDS } else { 0 };
+        if self.low_size.2 != has_ghosts {
+            self.low_buf = Arc::new(storage_buf(
+                device,
+                "low-hits",
+                words_per * (self.low_size.0 * self.low_size.1) as usize,
+            ));
+            self.low_size.2 = has_ghosts;
+            self.low_is_entry = false;
+        }
+        self.full_buf = buffer;
+        self.full_buf_cap = (0, 0, false);
+        self.full_is_entry = true;
+        self.has_full = true;
+        self.entry_vol_buf = entry_vol;
+        if !mask.is_empty() {
+            queue.write_buffer(&self.mask_buf, 0, bytemuck::cast_slice(mask));
+        }
+        self.run_resolve(full_w, full_h, has_ghosts, camera);
     }
 
     /// Upload a traced shot (either a low-res preview or a full-res / partial-block shot)
@@ -564,28 +661,33 @@ impl GpuDisplay {
         let words_per = G_WORDS + if has_ghosts { GHOST_WORDS } else { 0 };
 
         if preview {
-            if self.low_size != (shot_w, shot_h, has_ghosts) {
-                self.low_buf =
-                    storage_buf(device, "low-hits", words_per * (shot_w * shot_h) as usize);
+            if self.low_is_entry || self.low_size != (shot_w, shot_h, has_ghosts) {
+                self.low_buf = Arc::new(storage_buf(
+                    device,
+                    "low-hits",
+                    words_per * (shot_w * shot_h) as usize,
+                ));
                 self.low_size = (shot_w, shot_h, has_ghosts);
+                self.low_is_entry = false;
             }
             queue.write_buffer(&self.low_buf, 0, bytemuck::cast_slice(packed));
-            // Clear block mask so resolve reads from `low_buf`.
-            let zeros = vec![0u32; (bx * by).max(1)];
-            queue.write_buffer(&self.mask_buf, 0, bytemuck::cast_slice(&zeros));
+            self.has_full = false;
         } else {
             // Ensure `low_buf` also has room for ghosts if a partial full-res chunk
             // resolves unrefined blocks from `low_buf`.
             if self.low_size.2 != has_ghosts {
-                self.low_buf = storage_buf(
+                self.low_buf = Arc::new(storage_buf(
                     device,
                     "low-hits",
                     words_per * (self.low_size.0 * self.low_size.1) as usize,
-                );
+                ));
                 self.low_size.2 = has_ghosts;
+                self.low_is_entry = false;
             }
             // Full-res shot (complete or partial 8×8 blocks).
             if shot_w == full_w && shot_h == full_h {
+                self.ensure_cpu_full_buf(full_w, full_h, has_ghosts);
+                let queue = &self.render_state.queue;
                 queue.write_buffer(&self.full_buf, 0, bytemuck::cast_slice(packed));
                 let mask: Vec<u32> = match filled {
                     None => vec![1u32; (bx * by).max(1)],
@@ -604,6 +706,7 @@ impl GpuDisplay {
                     }
                 };
                 queue.write_buffer(&self.mask_buf, 0, bytemuck::cast_slice(&mask));
+                self.has_full = true;
             }
         }
 
@@ -623,23 +726,26 @@ impl GpuDisplay {
         camera: &Camera,
     ) {
         self.ensure_full(full_w, full_h, has_ghosts);
+        self.ensure_cpu_full_buf(full_w, full_h, has_ghosts);
         let device = &self.render_state.device;
         let queue = &self.render_state.queue;
         let bx = full_w.div_ceil(8) as usize;
         let by = full_h.div_ceil(8) as usize;
         let words_per = G_WORDS + if has_ghosts { GHOST_WORDS } else { 0 };
         if self.low_size.2 != has_ghosts {
-            self.low_buf = storage_buf(
+            self.low_buf = Arc::new(storage_buf(
                 device,
                 "low-hits",
                 words_per * (self.low_size.0 * self.low_size.1) as usize,
-            );
+            ));
             self.low_size.2 = has_ghosts;
+            self.low_is_entry = false;
         }
         if reset_mask {
             let zeros = vec![0u32; (bx * by).max(1)];
             queue.write_buffer(&self.mask_buf, 0, bytemuck::cast_slice(&zeros));
         }
+        self.has_full = true;
         if blocks.is_empty() && !reset_mask {
             return;
         }
@@ -685,6 +791,30 @@ impl GpuDisplay {
         self.run_resolve(full_w, full_h, has_ghosts, camera);
     }
 
+    /// Read back the current resolved `gbuf` words (for tests verifying zero-copy
+    /// resolve matches CPU-packed uploads bit-for-bit).
+    pub fn read_gbuf_words(&self) -> Vec<u32> {
+        let device = &self.render_state.device;
+        let queue = &self.render_state.queue;
+        let size = self.gbuf.size();
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gbuf-readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&self.gbuf, 0, &staging, 0, size);
+        queue.submit([enc.finish()]);
+        talaia_gpu::map_for_reading(device, &staging).expect("map gbuf");
+        let words = {
+            let view = staging.get_mapped_range(..).expect("mapped gbuf");
+            bytemuck::cast_slice(&view).to_vec()
+        };
+        staging.unmap();
+        words
+    }
+
     fn run_resolve(&mut self, full_w: u32, full_h: u32, has_ghosts: bool, camera: &Camera) {
         let device = &self.render_state.device;
         let queue = &self.render_state.queue;
@@ -692,9 +822,12 @@ impl GpuDisplay {
         let mut cam_full = camera.clone();
         cam_full.width = full_w as usize;
         cam_full.height = full_h as usize;
+        let flags = u32::from(self.low_is_entry)
+            | (u32::from(self.full_is_entry) << 1)
+            | (u32::from(self.has_full) << 2);
         let u = ResolveUniform {
             size: [full_w, full_h, self.low_size.0, self.low_size.1],
-            blocks: [bx as u32, has_ghosts as u32, 0, 0],
+            blocks: [bx as u32, has_ghosts as u32, flags, 0],
             cam: Cam::new(&cam_full),
         };
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -725,6 +858,10 @@ impl GpuDisplay {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: self.gbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.entry_vol_buf.as_entire_binding(),
                 },
             ],
         });
