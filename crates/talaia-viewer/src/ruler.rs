@@ -691,8 +691,10 @@ pub fn window(ctx: &egui::Context, doc: &mut Document) {
     let mut next_mode = doc.ruler_mode;
     let mut stop_at_air = doc.ruler_stop_at_air;
 
+    let mut open = true;
     egui::Window::new("Ruler")
         .id(egui::Id::new("ruler_window"))
+        .open(&mut open)
         .default_width(360.0)
         .default_pos(ctx.content_rect().right_bottom() + egui::vec2(-680.0, -240.0))
         .resizable(true)
@@ -837,6 +839,16 @@ pub fn window(ctx: &egui::Context, doc: &mut Document) {
                 });
         });
 
+    if !open {
+        doc.clear_ruler();
+        doc.ruler_anchor = None;
+        doc.ruler_note = None;
+        doc.ruler_slice_hover = None;
+        if doc.tool == Tool::Ruler {
+            doc.tool = Tool::Select;
+        }
+        return;
+    }
     if next_mode != doc.ruler_mode {
         doc.ruler_mode = next_mode;
         doc.ruler_anchor = None;
