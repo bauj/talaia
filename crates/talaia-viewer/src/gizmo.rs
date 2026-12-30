@@ -110,18 +110,20 @@ pub fn ui(ui: &mut egui::Ui, view: egui::Rect, orbit: &mut Orbit) -> bool {
     over
 }
 
+/// Size of the moveable XYZ triad widget (points).
+const TRIAD_SIZE: f32 = 86.0;
+
 /// Screen rectangle of the moveable XYZ triad widget inside `view`.
 pub fn triad_rect(view: egui::Rect, offset: egui::Vec2) -> Option<egui::Rect> {
-    const W: f32 = 72.0;
-    if view.width() < W + 12.0 || view.height() < W + 12.0 {
+    if view.width() < TRIAD_SIZE + 12.0 || view.height() < TRIAD_SIZE + 12.0 {
         return None;
     }
-    let max_x = (view.width() - W - 6.0).max(6.0);
-    let max_y = (view.height() - W - 6.0).max(6.0);
+    let max_x = (view.width() - TRIAD_SIZE - 6.0).max(6.0);
+    let max_y = (view.height() - TRIAD_SIZE - 6.0).max(6.0);
     let x = offset.x.clamp(6.0, max_x);
     let y = offset.y.clamp(6.0, max_y);
-    let min = egui::pos2(view.min.x + x, view.max.y - W - y);
-    Some(egui::Rect::from_min_size(min, egui::vec2(W, W)))
+    let min = egui::pos2(view.min.x + x, view.max.y - TRIAD_SIZE - y);
+    Some(egui::Rect::from_min_size(min, egui::vec2(TRIAD_SIZE, TRIAD_SIZE)))
 }
 
 /// Draw a moveable 3D XYZ triad widget anchored at the bottom-left of `view` (offset by
@@ -138,7 +140,7 @@ pub fn triad_widget(
     out_normal: talaia::Vec3,
     offset: &mut egui::Vec2,
 ) -> bool {
-    const W: f32 = 72.0;
+    const W: f32 = TRIAD_SIZE;
     const ARM: f32 = 23.0;
     if view.width() < W + 12.0 || view.height() < W + 12.0 {
         return false;
