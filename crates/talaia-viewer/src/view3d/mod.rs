@@ -25,7 +25,7 @@ use talaia_render::render::render_rgb;
 use talaia_scene::CompiledHiding;
 
 use crate::tasks::Latest;
-use backend::{Batch, Landed, TraceBackend};
+use backend::{Batch, Landed, ShotPayload, TraceBackend};
 use passes::GpuDisplay;
 
 /// Yellow of the selection, as llevant's.
@@ -70,8 +70,9 @@ pub struct Shot {
     pub preview: bool,
     /// `true` once every pixel of this shot has landed.
     pub complete: bool,
-    pub hits: Hits,
-    /// Present only while `!complete`: which pixels have landed so far.
+    /// CPU-side hits (populated only when the CPU display composer needs them).
+    pub hits: Option<Hits>,
+    /// Present only while `!complete` and `hits.is_some()`: which pixels have landed so far.
     pub filled: Option<Vec<bool>>,
     /// The volume each label is in (`u32::MAX`: none).
     volumes: Vec<u32>,
@@ -79,7 +80,7 @@ pub struct Shot {
 
 impl Shot {
     pub fn new(g: &Geometry, generation: u64, camera: Camera, preview: bool, hits: Hits) -> Shot {
-        Shot::with_progress(g, generation, 0, camera, preview, true, hits, None)
+        Shot::with_progress(g, generation, 0, camera, preview, true, Some(hits), None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -90,14 +91,18 @@ impl Shot {
         camera: Camera,
         preview: bool,
         complete: bool,
-        hits: Hits,
+        hits: Option<Hits>,
         filled: Option<Vec<bool>>,
     ) -> Shot {
         let volumes = hits
-            .labels
-            .iter()
-            .map(|l| l.volume(g).unwrap_or(u32::MAX))
-            .collect();
+            .as_ref()
+            .map(|h| {
+                h.labels
+                    .iter()
+                    .map(|l| l.volume(g).unwrap_or(u32::MAX))
+                    .collect()
+            })
+            .unwrap_or_default();
         Shot {
             generation,
             version,
@@ -203,6 +208,10 @@ impl View3d {
 
     pub fn on_gpu(&self) -> bool {
         self.backend.is_gpu()
+    }
+
+    pub fn has_gpu_display(&self) -> bool {
+        self.display.is_some()
     }
 
     /// Trace with `b` from now on (the GPU, once its shader is compiled); the view is
@@ -394,17 +403,27 @@ impl View3d {
                         1e3 * f.seconds
                     );
                     if let Some(disp) = &mut self.display {
-                        disp.upload_shot(
-                            &f.packed,
-                            f.camera.width as u32,
-                            f.camera.height as u32,
-                            full_camera.width as u32,
-                            full_camera.height as u32,
-                            f.preview,
-                            f.has_ghosts,
-                            f.filled.as_deref(),
-                            &f.camera,
-                        );
+                        match &f.payload {
+                            ShotPayload::Full(packed) => disp.upload_shot(
+                                packed,
+                                f.camera.width as u32,
+                                f.camera.height as u32,
+                                full_camera.width as u32,
+                                full_camera.height as u32,
+                                f.preview,
+                                f.has_ghosts,
+                                f.filled.as_deref(),
+                                &f.camera,
+                            ),
+                            ShotPayload::Blocks { blocks, reset_mask } => disp.upload_blocks(
+                                blocks,
+                                *reset_mask,
+                                full_camera.width as u32,
+                                full_camera.height as u32,
+                                f.has_ghosts,
+                                &f.camera,
+                            ),
+                        }
                     }
                     self.shot = Some(Arc::new(Shot::with_progress(
                         &self.g,
@@ -483,16 +502,19 @@ fn compose_with_backdrop(
 ) -> egui::ColorImage {
     let paint = Paint::new(g, look.by).with_looks(looks);
     let cam = &shot.camera;
-    let mut rgb = render_rgb(&paint, &shot.hits, cam);
     let (w, h) = (cam.width, cam.height);
+    let Some(hits) = &shot.hits else {
+        return egui::ColorImage::from_rgb([w.max(1), h.max(1)], &vec![0u8; 3 * w.max(1) * h.max(1)]);
+    };
+    let mut rgb = render_rgb(&paint, hits, cam);
     // Flat colours sit on the window's background; realistic ones keep their sky.
     // Re-composite ghosts over the dark background on miss pixels.
-    let has_ghosts = shot.hits.ghosts.len() == w * h;
-    for (k, &id) in shot.hits.ids.iter().enumerate() {
+    let has_ghosts = hits.ghosts.len() == w * h;
+    for (k, &id) in hits.ids.iter().enumerate() {
         if id == NO_HIT && look.by != ColourBy::Realistic {
-            let bg = if has_ghosts && shot.hits.ghosts[k].count > 0 {
+            let bg = if has_ghosts && hits.ghosts[k].count > 0 {
                 let dir = cam.direction(k % w, k / w);
-                talaia_render::ghost::over(&paint, &shot.hits.ghosts[k], dir, BACKGROUND)
+                talaia_render::ghost::over(&paint, &hits.ghosts[k], dir, BACKGROUND)
             } else {
                 BACKGROUND
             };
@@ -500,7 +522,7 @@ fn compose_with_backdrop(
         }
     }
     let vol = |k: usize| -> u32 {
-        let id = shot.hits.ids[k];
+        let id = hits.ids[k];
         if id == NO_HIT {
             u32::MAX
         } else {

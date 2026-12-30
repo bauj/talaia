@@ -71,10 +71,11 @@ fn cpu_3d_image_matches_cli_render() {
         cli_hits.ids.iter().any(|&id| id != talaia::hit::NO_HIT),
         "expected visible hits on {file}"
     );
-    assert_eq!(fin.hits.ids, cli_hits.ids);
-    assert_eq!(fin.hits.labels, cli_hits.labels);
+    let fin_hits = fin.hits.expect("cpu backend provides hits");
+    assert_eq!(fin_hits.ids, cli_hits.ids);
+    assert_eq!(fin_hits.labels, cli_hits.labels);
 
-    let shot = Shot::new(&g, fin.generation, fin.camera, fin.preview, fin.hits);
+    let shot = Shot::new(&g, fin.generation, fin.camera, fin.preview, fin_hits);
 
     for by in [
         ColourBy::Volume,
@@ -287,7 +288,7 @@ fn gpu_backend_matches_talaia_gpu_when_adapter_present() {
     let orbit = Orbit::fit(&region, 128.0 / 96.0);
     let cam = orbit.camera(128, 96, Cutaway::none());
 
-    let mut backend = talaia_viewer::view3d::backend::GpuBackend::new(&ready, None);
+    let mut backend = talaia_viewer::view3d::backend::GpuBackend::new(&ready, None, true);
     backend.start(Batch {
         generation: 1,
         camera: cam.clone(),
@@ -305,8 +306,63 @@ fn gpu_backend_matches_talaia_gpu_when_adapter_present() {
         direct.ids.iter().any(|&id| id != talaia::hit::NO_HIT),
         "expected visible GPU hits"
     );
-    assert_eq!(fin.hits.ids, direct.ids);
-    assert_eq!(fin.hits.labels, direct.labels);
+    let fin_hits = fin.hits.expect("need_cpu_hits=true provides hits");
+    assert_eq!(fin_hits.ids, direct.ids);
+    assert_eq!(fin_hits.labels, direct.labels);
+
+    // Also verify the GPU-display incremental-blocks path (`need_cpu_hits = false`):
+    // skips building CPU `Hits` and covers every 8×8 block of the image exactly once.
+    let mut inc = talaia_viewer::view3d::backend::GpuBackend::new(&ready, None, false);
+    inc.start(Batch {
+        generation: 2,
+        camera: cam.clone(),
+        preview: false,
+        hiding: Arc::new(CompiledHiding::solid(&g)),
+    });
+    let bx = cam.width.div_ceil(8);
+    let by = cam.height.div_ceil(8);
+    let mut seen = vec![false; bx * by];
+    let mut resets = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut done = false;
+        for landed in inc.poll() {
+            match landed {
+                Landed::Done(f) => {
+                    assert!(f.hits.is_none(), "incremental GPU path should skip CPU Hits");
+                    match f.payload {
+                        talaia_viewer::view3d::backend::ShotPayload::Blocks {
+                            blocks,
+                            reset_mask,
+                        } => {
+                            if reset_mask {
+                                resets += 1;
+                            }
+                            for b in blocks {
+                                let k = b.by as usize * bx + b.bx as usize;
+                                assert!(!seen[k], "block ({}, {}) sent twice", b.bx, b.by);
+                                seen[k] = true;
+                            }
+                        }
+                        talaia_viewer::view3d::backend::ShotPayload::Full(_) => {
+                            panic!("expected incremental Blocks payload");
+                        }
+                    }
+                    if f.complete {
+                        done = true;
+                    }
+                }
+                Landed::Failed(why) => panic!("incremental GPU backend failed: {why}"),
+            }
+        }
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for incremental GPU backend");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(resets, 1, "mask should be reset exactly once on the first chunk");
+    assert!(seen.iter().all(|&b| b), "every 8×8 block should be delivered");
 }
 
 #[test]
@@ -368,8 +424,9 @@ fn hide_isolate_and_level_match_engine_and_pick_through() {
         let expected = ch
             .with_visibility(&g, |vis| g.render(&cam, vis))
             .expect("engine render");
-        assert_eq!(fin.hits.ids, expected.ids);
-        assert_eq!(fin.hits.labels, expected.labels);
+        let fin_hits = fin.hits.expect("cpu backend provides hits");
+        assert_eq!(fin_hits.ids, expected.ids);
+        assert_eq!(fin_hits.labels, expected.labels);
     }
 }
 
@@ -415,8 +472,9 @@ fn cutaways_and_radial_slice_match_engine_and_pick_behind_cut() {
         });
         let fin = wait_one(&mut backend);
         let expected = g.render(&cam, &vis).expect("engine render with cut");
-        assert_eq!(fin.hits.ids, expected.ids);
-        assert_eq!(fin.hits.labels, expected.labels);
+        let fin_hits = fin.hits.expect("cpu backend provides hits");
+        assert_eq!(fin_hits.ids, expected.ids);
+        assert_eq!(fin_hits.labels, expected.labels);
     }
 
     // Picking with a plane cut through the centre sees behind the front half.

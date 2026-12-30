@@ -2545,8 +2545,12 @@ impl Document {
                     }
                     self.gpu_fallback = false;
                     self.gpu_fallback_reason = None;
-                    self.view3d
-                        .set_backend(Box::new(GpuBackend::new(ready, Some(ctx.clone()))));
+                    let need_cpu_hits = !self.view3d.has_gpu_display();
+                    self.view3d.set_backend(Box::new(GpuBackend::new(
+                        ready,
+                        Some(ctx.clone()),
+                        need_cpu_hits,
+                    )));
                 }
             }
             Err(why) => {

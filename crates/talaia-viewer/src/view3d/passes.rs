@@ -79,6 +79,68 @@ pub fn pack_cpu_hits(g: &Geometry, hits: &Hits) -> Vec<u32> {
     out
 }
 
+/// One 8 × 8 (or edge-clipped) block of packed G-buffer words and optional ghost words.
+pub struct PackedBlock {
+    pub bx: u32,
+    pub by: u32,
+    pub w: u32,
+    pub h: u32,
+    /// `G_WORDS * w * h` words, row-major inside the block.
+    pub hits: Vec<u32>,
+    /// `GHOST_WORDS * w * h` words when ghosts are active, else empty.
+    pub ghosts: Vec<u32>,
+}
+
+/// Pack a single 8 × 8 (or edge-clipped) block of GPU hits and optional ghosts into
+/// G-buffer words for incremental upload.
+pub fn pack_gpu_block(
+    gg: &GpuGeometry,
+    bx: u32,
+    by: u32,
+    w: u32,
+    h: u32,
+    hits: &[GpuHit],
+    ghosts: &[Ghost],
+) -> PackedBlock {
+    let n = hits.len();
+    let mut packed_hits = vec![0u32; G_WORDS * n];
+    for (k, hit) in hits.iter().enumerate() {
+        let dst = &mut packed_hits[G_WORDS * k..G_WORDS * (k + 1)];
+        let st = match hit.status {
+            GpuStatus::Inside => 0u32,
+            GpuStatus::Problem => 2,
+            GpuStatus::Miss => 3,
+            GpuStatus::Steps => 4,
+            GpuStatus::TooDeep => 5,
+        };
+        dst[0] = hit.t.to_bits();
+        dst[1] = gg.hit_volume(hit).unwrap_or(NONE);
+        dst[2] = hit.surface;
+        dst[3] = st;
+        dst[4] = hit.normal[0].to_bits();
+        dst[5] = hit.normal[1].to_bits();
+        dst[6] = hit.normal[2].to_bits();
+        dst[7] = hit.path_len;
+    }
+    let packed_ghosts = if ghosts.len() == n {
+        let mut out = vec![0u32; GHOST_WORDS * n];
+        for (k, g) in ghosts.iter().enumerate() {
+            out[GHOST_WORDS * k..GHOST_WORDS * (k + 1)].copy_from_slice(&ghost_to_words(g));
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    PackedBlock {
+        bx,
+        by,
+        w,
+        h,
+        hits: packed_hits,
+        ghosts: packed_ghosts,
+    }
+}
+
 /// Pack raw GPU [`GpuHit`]s (and optional [`Ghost`]s) into G-buffer words for upload.
 pub fn pack_gpu_hits(gg: &GpuGeometry, hits: &[GpuHit], ghosts: &[Ghost]) -> Vec<u32> {
     let n = hits.len();
@@ -546,6 +608,87 @@ impl GpuDisplay {
         }
 
         // Run resolve.wgsl into `gbuf`.
+        self.run_resolve(full_w, full_h, has_ghosts, camera);
+    }
+
+    /// Incrementally upload only newly finished 8 × 8 blocks into `full_buf` and
+    /// `mask_buf`, then run `resolve.wgsl` into `gbuf`.
+    pub fn upload_blocks(
+        &mut self,
+        blocks: &[PackedBlock],
+        reset_mask: bool,
+        full_w: u32,
+        full_h: u32,
+        has_ghosts: bool,
+        camera: &Camera,
+    ) {
+        self.ensure_full(full_w, full_h, has_ghosts);
+        let device = &self.render_state.device;
+        let queue = &self.render_state.queue;
+        let bx = full_w.div_ceil(8) as usize;
+        let by = full_h.div_ceil(8) as usize;
+        let words_per = G_WORDS + if has_ghosts { GHOST_WORDS } else { 0 };
+        if self.low_size.2 != has_ghosts {
+            self.low_buf = storage_buf(
+                device,
+                "low-hits",
+                words_per * (self.low_size.0 * self.low_size.1) as usize,
+            );
+            self.low_size.2 = has_ghosts;
+        }
+        if reset_mask {
+            let zeros = vec![0u32; (bx * by).max(1)];
+            queue.write_buffer(&self.mask_buf, 0, bytemuck::cast_slice(&zeros));
+        }
+        if blocks.is_empty() && !reset_mask {
+            return;
+        }
+        let hit_stride = (G_WORDS * 4) as u64;
+        let ghost_stride = (GHOST_WORDS * 4) as u64;
+        let ghost_base = (full_w * full_h) as u64 * hit_stride;
+        let one = 1u32;
+        for b in blocks {
+            let x0 = b.bx * 8;
+            let y0 = b.by * 8;
+            if x0 >= full_w || y0 >= full_h {
+                continue;
+            }
+            let bw = b.w.min(full_w - x0);
+            let bh = b.h.min(full_h - y0);
+            for dy in 0..bh {
+                let dst = ((y0 + dy) * full_w + x0) as u64 * hit_stride;
+                let src0 = (dy * b.w) as usize * G_WORDS;
+                let src1 = src0 + bw as usize * G_WORDS;
+                queue.write_buffer(
+                    &self.full_buf,
+                    dst,
+                    bytemuck::cast_slice(&b.hits[src0..src1]),
+                );
+            }
+            if has_ghosts && !b.ghosts.is_empty() {
+                for dy in 0..bh {
+                    let dst = ghost_base + ((y0 + dy) * full_w + x0) as u64 * ghost_stride;
+                    let src0 = (dy * b.w) as usize * GHOST_WORDS;
+                    let src1 = src0 + bw as usize * GHOST_WORDS;
+                    queue.write_buffer(
+                        &self.full_buf,
+                        dst,
+                        bytemuck::cast_slice(&b.ghosts[src0..src1]),
+                    );
+                }
+            }
+            let midx = b.by as usize * bx + b.bx as usize;
+            if midx < bx * by {
+                queue.write_buffer(&self.mask_buf, (midx * 4) as u64, bytemuck::bytes_of(&one));
+            }
+        }
+        self.run_resolve(full_w, full_h, has_ghosts, camera);
+    }
+
+    fn run_resolve(&mut self, full_w: u32, full_h: u32, has_ghosts: bool, camera: &Camera) {
+        let device = &self.render_state.device;
+        let queue = &self.render_state.queue;
+        let bx = full_w.div_ceil(8) as usize;
         let mut cam_full = camera.clone();
         cam_full.width = full_w as usize;
         cam_full.height = full_h as usize;

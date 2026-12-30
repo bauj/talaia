@@ -10,12 +10,12 @@
 
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use talaia::{Camera, Geometry, Hits, Visibility};
 use talaia_scene::CompiledHiding;
 
-use super::passes::{pack_cpu_hits, pack_gpu_hits};
+use super::passes::{PackedBlock, pack_cpu_hits, pack_gpu_block, pack_gpu_hits};
 
 /// A camera to trace: the whole view at full resolution or a reduced preview.
 #[derive(Clone, Debug)]
@@ -27,8 +27,23 @@ pub struct Batch {
 }
 
 /// Program words a preview ray walks at most before taking its nearest finished
-/// neighbour's hit (design note 2026-11-25).
-pub const PREVIEW_WORK: u32 = 2048;
+/// neighbour's hit (design note 2026-11-25). High enough that dense detectors (e.g.
+/// ALICE ITS ladders) still resolve while orbiting instead of blanking out.
+pub const PREVIEW_WORK: u32 = 8192;
+
+/// Minimum interval between partial full-resolution UI updates on the GPU backend.
+const PARTIAL_FLUSH_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Packed G-buffer data ready for GPU display upload.
+pub enum ShotPayload {
+    /// Whole image packed into `G_WORDS * w * h` (+ optional `GHOST_WORDS * w * h`) words.
+    Full(Vec<u32>),
+    /// Incremental 8 × 8 block updates for the current full-resolution generation.
+    Blocks {
+        blocks: Vec<PackedBlock>,
+        reset_mask: bool,
+    },
+}
 
 /// A batch traced (or an intermediate full-resolution block chunk when `complete` is
 /// false).
@@ -38,12 +53,13 @@ pub struct Finished {
     pub preview: bool,
     /// `true` when every pixel of this batch has landed.
     pub complete: bool,
-    pub hits: Hits,
-    /// Packed G-buffer words ready for GPU upload (built off the UI thread).
-    pub packed: Vec<u32>,
-    /// Whether `packed` and `hits` include ghost records.
+    /// CPU-side hits, populated only when the CPU display fallback needs them.
+    pub hits: Option<Hits>,
+    /// Packed G-buffer words (whole image or incremental 8 × 8 blocks).
+    pub payload: ShotPayload,
+    /// Whether `payload` (and `hits`, if present) includes ghost records.
     pub has_ghosts: bool,
-    /// Present only when `!complete`: which pixels of `hits` have landed so far.
+    /// Present only when `!complete` and `hits.is_some()`: which pixels have landed.
     pub filled: Option<Vec<bool>>,
     /// Seconds the trace took so far.
     pub seconds: f64,
@@ -143,8 +159,8 @@ impl Worker {
                                 camera: batch.camera,
                                 preview: batch.preview,
                                 complete: true,
-                                hits,
-                                packed,
+                                hits: Some(hits),
+                                payload: ShotPayload::Full(packed),
                                 has_ghosts,
                                 filled: None,
                                 seconds: t.elapsed().as_secs_f64(),
@@ -367,7 +383,7 @@ pub struct GpuBackend {
 }
 
 impl GpuBackend {
-    pub fn new(ready: &GpuReady, repaint: Option<egui::Context>) -> GpuBackend {
+    pub fn new(ready: &GpuReady, repaint: Option<egui::Context>, need_cpu_hits: bool) -> GpuBackend {
         let (gpu, gg) = (ready.gpu.clone(), ready.geometry.clone());
         let name = format!("GPU, {}", gpu.info.name);
         let shared = Arc::new(Shared::default());
@@ -407,7 +423,7 @@ impl GpuBackend {
                         let _ = send_landed(&tx, &repaint, Landed::Failed(e));
                         return;
                     }
-                    let failed = run_gpu_batch(&gpu, &gg, &s, &tx, &repaint, batch);
+                    let failed = run_gpu_batch(&gpu, &gg, &s, &tx, &repaint, batch, need_cpu_hits);
                     s.slot.lock().expect("slot").in_flight = false;
                     if failed {
                         return;
@@ -462,6 +478,7 @@ fn run_gpu_batch(
     tx: &mpsc::Sender<Landed>,
     repaint: &Option<egui::Context>,
     batch: Batch,
+    need_cpu_hits: bool,
 ) -> bool {
     let t = Instant::now();
     let max_work = batch.preview.then_some(PREVIEW_WORK);
@@ -491,7 +508,7 @@ fn run_gpu_batch(
         };
         let has_ghosts = !ghosts.is_empty();
         let packed = pack_gpu_hits(gg, &raw, &ghosts);
-        let hits = gg.to_hits_with_ghosts(&raw, ghosts);
+        let hits = need_cpu_hits.then(|| gg.to_hits_with_ghosts(&raw, ghosts));
         return send_landed(
             tx,
             repaint,
@@ -501,7 +518,7 @@ fn run_gpu_batch(
                 preview: true,
                 complete: true,
                 hits,
-                packed,
+                payload: ShotPayload::Full(packed),
                 has_ghosts,
                 filled: None,
                 seconds: t.elapsed().as_secs_f64(),
@@ -509,8 +526,87 @@ fn run_gpu_batch(
         );
     }
 
-    // Full-resolution: land 8 × 8 blocks from the centre out, ~20 ms per submission,
-    // aborting between submissions if a newer camera arrives.
+    // Full-resolution: land 8 × 8 blocks from the centre out, aborting between
+    // submissions if a newer camera arrives. When the GPU display pipeline is active
+    // (`!need_cpu_hits`), pack and upload only newly finished blocks and skip building
+    // CPU `Hits` altogether.
+    let has_ghosts = job.has_ghosts();
+    let blocks = job.blocks().to_vec();
+    let mut landed_block = vec![false; blocks.len()];
+    let mut slices = 2usize;
+    let mut last_flush = Instant::now();
+    let mut sent_any = false;
+
+    if !need_cpu_hits {
+        let mut pending: Vec<PackedBlock> = Vec::new();
+        loop {
+            if should_abort(s) {
+                return false;
+            }
+            let step_t = Instant::now();
+            let prog = match job.step(gpu, slices) {
+                Ok(p) => p,
+                Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
+            };
+            let step_ms = step_t.elapsed().as_secs_f64() * 1e3;
+            let newly: Vec<usize> = (0..blocks.len())
+                .filter(|&k| !landed_block[k] && prog.blocks_left.get(k).copied().unwrap_or(0) == 0)
+                .collect();
+            if !newly.is_empty() {
+                let read = match job.read_blocks_and_ghosts(gpu, &newly) {
+                    Ok(r) => r,
+                    Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
+                };
+                for (idx, b_hits, b_ghosts) in read {
+                    landed_block[idx] = true;
+                    let [bx, by] = blocks[idx];
+                    let x0 = (bx * 8) as usize;
+                    let y0 = (by * 8) as usize;
+                    let bw = (w - x0).min(8) as u32;
+                    let bh = (h - y0).min(8) as u32;
+                    pending.push(pack_gpu_block(gg, bx, by, bw, bh, &b_hits, &b_ghosts));
+                }
+            }
+            let done = prog.done;
+            let flush = done
+                || (!pending.is_empty()
+                    && (!sent_any || last_flush.elapsed() >= PARTIAL_FLUSH_INTERVAL));
+            if flush {
+                let reset_mask = !sent_any;
+                sent_any = true;
+                last_flush = Instant::now();
+                let chunk = std::mem::take(&mut pending);
+                let stop = send_landed(
+                    tx,
+                    repaint,
+                    Landed::Done(Box::new(Finished {
+                        generation: batch.generation,
+                        camera: batch.camera.clone(),
+                        preview: false,
+                        complete: done,
+                        hits: None,
+                        payload: ShotPayload::Blocks {
+                            blocks: chunk,
+                            reset_mask,
+                        },
+                        has_ghosts,
+                        filled: None,
+                        seconds: t.elapsed().as_secs_f64(),
+                    })),
+                );
+                if stop || done {
+                    return stop;
+                }
+            }
+            if step_ms < 15.0 {
+                slices = (slices * 2).min(32);
+            } else if step_ms > 50.0 {
+                slices = (slices / 2).max(1);
+            }
+        }
+    }
+
+    // CPU display fallback path: maintain full `raw` / `filled` buffers, throttled.
     let miss = talaia_gpu::Hit {
         t: f32::INFINITY,
         status: talaia_gpu::Status::Miss,
@@ -521,7 +617,6 @@ fn run_gpu_batch(
         steps: 0,
         normal: [0.0; 3],
     };
-    let has_ghosts = job.has_ghosts();
     let mut raw = vec![miss; w * h];
     let mut raw_ghosts = if has_ghosts {
         vec![talaia::Ghost::default(); w * h]
@@ -529,9 +624,7 @@ fn run_gpu_batch(
         Vec::new()
     };
     let mut filled = vec![false; w * h];
-    let blocks = job.blocks().to_vec();
-    let mut landed_block = vec![false; blocks.len()];
-    let mut slices = 2usize;
+    let mut dirty = false;
 
     loop {
         if should_abort(s) {
@@ -546,7 +639,7 @@ fn run_gpu_batch(
         let newly: Vec<usize> = (0..blocks.len())
             .filter(|&k| !landed_block[k] && prog.blocks_left.get(k).copied().unwrap_or(0) == 0)
             .collect();
-        if !newly.is_empty() || prog.done {
+        if !newly.is_empty() {
             let read = match job.read_blocks_and_ghosts(gpu, &newly) {
                 Ok(r) => r,
                 Err(e) => return send_landed(tx, repaint, Landed::Failed(e.to_string())),
@@ -569,9 +662,17 @@ fn run_gpu_batch(
                     }
                 }
             }
+            dirty = true;
+        }
+        let done = prog.done;
+        let flush =
+            done || (dirty && (!sent_any || last_flush.elapsed() >= PARTIAL_FLUSH_INTERVAL));
+        if flush {
+            sent_any = true;
+            dirty = false;
+            last_flush = Instant::now();
             let packed = pack_gpu_hits(gg, &raw, &raw_ghosts);
             let hits = gg.to_hits_with_ghosts(&raw, raw_ghosts.clone());
-            let done = prog.done;
             let stop = send_landed(
                 tx,
                 repaint,
@@ -580,8 +681,8 @@ fn run_gpu_batch(
                     camera: batch.camera.clone(),
                     preview: false,
                     complete: done,
-                    hits,
-                    packed,
+                    hits: Some(hits),
+                    payload: ShotPayload::Full(packed),
                     has_ghosts,
                     filled: (!done).then(|| filled.clone()),
                     seconds: t.elapsed().as_secs_f64(),
@@ -591,9 +692,9 @@ fn run_gpu_batch(
                 return stop;
             }
         }
-        if step_ms < 10.0 {
-            slices = (slices * 2).min(16);
-        } else if step_ms > 30.0 {
+        if step_ms < 15.0 {
+            slices = (slices * 2).min(32);
+        } else if step_ms > 50.0 {
             slices = (slices / 2).max(1);
         }
     }

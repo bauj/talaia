@@ -765,7 +765,14 @@ fn ghost_shading_ui_undo_and_view_file() {
         assert_eq!(doc.scene.hiding.ghost.len(), 1);
         assert!(doc.compiled_hiding.has_ghosts());
         assert!(
-            !doc.view3d.shot().unwrap().hits.ghosts.is_empty(),
+            !doc.view3d
+                .shot()
+                .unwrap()
+                .hits
+                .as_ref()
+                .expect("cpu backend provides hits")
+                .ghosts
+                .is_empty(),
             "ghost records should be attached to the shot"
         );
     }
