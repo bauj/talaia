@@ -1805,3 +1805,85 @@ fn multi_union_edit_save_and_undo() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn picking_long_volume_does_not_retrace_3d_view() {
+    let _g = serial();
+    let dir = std::env::temp_dir().join(format!("talaia-app-pick-no-retrace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gdml_path = dir.join("long_name.gdml");
+    std::fs::write(
+        &gdml_path,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<gdml>
+  <materials>
+    <material name="G4_AIR" Z="7"><D value="0.0012"/><atom value="14.0"/></material>
+    <material name="VeryLongMaterialNameForInspectorOverflowCheck_CarbonFiber" Z="6"><D value="2.0"/><atom value="12.0"/></material>
+  </materials>
+  <solids>
+    <box name="WorldBox" x="200" y="200" z="200" lunit="mm"/>
+    <box name="VeryLongSolidNameThatExceedsDefaultInspectorPanelWidth_BoxSolid" x="40" y="40" z="40" lunit="mm"/>
+  </solids>
+  <structure>
+    <volume name="VeryLongLogicalVolumeNameThatExceedsDefaultInspectorPanelWidth_0x12345678">
+      <materialref ref="VeryLongMaterialNameForInspectorOverflowCheck_CarbonFiber"/>
+      <solidref ref="VeryLongSolidNameThatExceedsDefaultInspectorPanelWidth_BoxSolid"/>
+    </volume>
+    <volume name="World">
+      <materialref ref="G4_AIR"/>
+      <solidref ref="WorldBox"/>
+      <physvol name="LongPhysVol_0">
+        <volumeref ref="VeryLongLogicalVolumeNameThatExceedsDefaultInspectorPanelWidth_0x12345678"/>
+      </physvol>
+    </volume>
+  </structure>
+  <setup name="Default" version="1.0"><world ref="World"/></setup>
+</gdml>"#,
+    )
+    .unwrap();
+
+    let open_path = gdml_path.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 720.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(
+                cc,
+                Some(open_path.clone()),
+                BackendChoice::Cpu,
+                DevOptions::default(),
+            )
+        });
+    step_until(&mut h, "long_name.gdml to settle", |a| {
+        a.document()
+            .is_some_and(|d| !d.busy() && d.camera.is_some() && d.view3d.stats.fulls >= 1)
+            || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    let (before_previews, before_fulls, before_cam) = {
+        let doc = h.state().document().unwrap();
+        (
+            doc.view3d.stats.previews,
+            doc.view3d.stats.fulls,
+            doc.camera.clone().unwrap(),
+        )
+    };
+
+    // Pick the volume with the very long name and step several frames.
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .pick_path(vec![0], Some([0.0, 0.0, 0.0]));
+    h.run_steps(5);
+    step_until(&mut h, "idle after pick", |a| {
+        a.document().is_some_and(|d| !d.busy())
+    });
+
+    let doc = h.state().document().unwrap();
+    assert_eq!(doc.camera.as_ref(), Some(&before_cam));
+    assert_eq!(doc.view3d.stats.previews, before_previews);
+    assert_eq!(doc.view3d.stats.fulls, before_fulls);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

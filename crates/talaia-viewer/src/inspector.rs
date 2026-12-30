@@ -110,7 +110,9 @@ pub fn ui(
     };
     let mut asked = None;
     let l = &pk.label;
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
         ui.heading(match pk.volume(g) {
             Some(v) => short_name(&g.volumes[v as usize].name).to_string(),
             None => l.status.name().to_string(),
