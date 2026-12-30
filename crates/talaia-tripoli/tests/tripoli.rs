@@ -392,6 +392,41 @@ END_GEOMCOMP
 }
 
 #[test]
+fn lattice_inherits_smash_from_ref_cell_and_omits_lower_cell() {
+    let deck = r#"
+GEOMETRY
+  TITLE Inherited lattice SMASH and LOWER_CELL omission
+  TYPE 1 BOX 60 60 30
+  TYPE 2 BOX 2 2 4
+  TYPE 3 BOX 1 1 4
+  VOLU 1 COMBI 1 0 0 0 ENDV
+  VOLU 10 COMBI 2 -6 -6 -4 SMASH 1 1 ENDV
+  VOLU 11 COMBI 3 -6 -6 -4 SMASH 1 10 ENDV
+  VOLU 100 RESC VOLU 10 2 2 2 ENDV
+  VOLU 101 RESC VOLU 100 2 2 2 ENDV
+  VOLU 102 RESC VOLU 101 2 2 1 ENDV
+  VOLU 12 LOWER_CELL DEPTH 2
+    LATTICE 101 VOLU 100 CELL 2 1 1
+    LATTICE 102 VOLU 101 CELL 2 2 1
+  ENDV
+ENDGEOM
+GEOMCOMP
+  AIR 1 1
+  WATER 1 10
+  FUEL 1 11
+  CTRL 1 12
+END_GEOMCOMP
+"#;
+    let g = compile(deck);
+    let chk = g.check(None, &check_opts(10.0)).unwrap();
+    assert!(
+        chk.problems.is_empty(),
+        "inherited lattice SMASH + LOWER_CELL should have 0 overlaps: {:?}",
+        chk.problems
+    );
+}
+
+#[test]
 fn unsmashed_overlap_is_detected_by_check() {
     let deck = r#"
 GEOMETRY

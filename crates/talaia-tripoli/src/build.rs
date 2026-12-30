@@ -199,6 +199,10 @@ impl<'a> BuildCtx<'a> {
             }
         }
 
+        // 4b. Propagate inherited SMASH targets from reference cells onto lattices,
+        // nested lattices, CELL/LOWER_CELL replacements, and M_ORIGIN refill lattices (§7.10.4).
+        self.propagate_lattice_smashes();
+
         // 5. Pass 2: apply SMASH / ECRASE in topological order over non-lattice volumes.
         self.apply_smashes()?;
 
@@ -1010,6 +1014,94 @@ impl<'a> BuildCtx<'a> {
         )
     }
 
+    fn propagate_lattice_smashes(&mut self) {
+        // Propagate in declaration order so chains (ref_vol -> inner lattice -> outer lattice,
+        // or lattice -> CELL/M_ORIGIN -> refill lattice) inherit all external SMASH targets.
+        // FICTIVE helper volumes (e.g. M_ORIGIN/V_ORIGIN virtual cells in Case 4) forward
+        // inherited targets along the chain without themselves carving the mother volume.
+        let n = self.volumes.len();
+        let mut forwarded: HashMap<i64, Vec<i64>> = HashMap::new();
+        for idx in 0..n {
+            let vid = self.volumes[idx].id;
+            let body = self.volumes[idx].body.clone();
+            let mut inherited: Vec<i64> = Vec::new();
+            let collect_from = |id: i64, vols: &[Volume], vidx: &HashMap<i64, usize>, fwd: &HashMap<i64, Vec<i64>>, out: &mut Vec<i64>| {
+                if let Some(&i) = vidx.get(&id) {
+                    out.extend_from_slice(&vols[i].smash);
+                }
+                if let Some(f) = fwd.get(&id) {
+                    out.extend_from_slice(f);
+                }
+            };
+            match &body {
+                VolumeBody::Lattice { ref_vol, .. } => {
+                    collect_from(*ref_vol, &self.volumes, &self.vol_index, &forwarded, &mut inherited);
+                    if let Some(lat) = self.lattices.get(&vid) {
+                        for &m in &lat.members {
+                            collect_from(m, &self.volumes, &self.vol_index, &forwarded, &mut inherited);
+                        }
+                    }
+                }
+                VolumeBody::CellReplace {
+                    lattice,
+                    replace_vol,
+                    ..
+                } => {
+                    collect_from(*lattice, &self.volumes, &self.vol_index, &forwarded, &mut inherited);
+                    collect_from(*replace_vol, &self.volumes, &self.vol_index, &forwarded, &mut inherited);
+                }
+                VolumeBody::LowerCell { levels } => {
+                    if let Some(outer) = levels.last() {
+                        collect_from(outer.lattice, &self.volumes, &self.vol_index, &forwarded, &mut inherited);
+                    }
+                }
+                VolumeBody::Combi { origin_ref, .. } => match origin_ref {
+                    OriginRef::LatticeCell { lattice, .. } => {
+                        collect_from(*lattice, &self.volumes, &self.vol_index, &forwarded, &mut inherited);
+                    }
+                    OriginRef::Volume(ov) => {
+                        if let Some(&oi) = self.vol_index.get(ov)
+                            && self.volumes[oi].fictive
+                        {
+                            collect_from(*ov, &self.volumes, &self.vol_index, &forwarded, &mut inherited);
+                        }
+                    }
+                    OriginRef::Absolute => {}
+                },
+                _ => {}
+            }
+            if inherited.is_empty() {
+                continue;
+            }
+            let own_members: HashSet<i64> = self
+                .lattices
+                .get(&vid)
+                .map(|l| l.members.iter().copied().collect())
+                .unwrap_or_default();
+            let v = &mut self.volumes[idx];
+            let mut kept = Vec::new();
+            for target in inherited {
+                if target != vid
+                    && !own_members.contains(&target)
+                    && !self.in_lattice.contains(&target)
+                    && !self.lattices.contains_key(&target)
+                    && !kept.contains(&target)
+                {
+                    kept.push(target);
+                }
+            }
+            if v.fictive {
+                forwarded.insert(vid, kept);
+            } else {
+                for target in kept {
+                    if !v.smash.contains(&target) {
+                        v.smash.push(target);
+                    }
+                }
+            }
+        }
+    }
+
     fn apply_smashes(&mut self) -> Result<(), String> {
         // Build reverse-SMASH adjacency: target -> list of crushers (non-lattice volumes).
         let mut crushers_of: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -1020,6 +1112,11 @@ impl<'a> BuildCtx<'a> {
             for &target in &v.smash {
                 if self.lattices.contains_key(&target) {
                     // External volume smashing a lattice is handled in `build_lattice_assembly`.
+                    continue;
+                }
+                // A volume that is repeated inside a lattice does not separately carve out an
+                // external mother volume — its enclosing top-level lattice handles that SMASH.
+                if self.in_lattice.contains(&v.id) && !self.in_lattice.contains(&target) {
                     continue;
                 }
                 crushers_of.entry(target).or_default().push(v.id);
@@ -1041,11 +1138,15 @@ impl<'a> BuildCtx<'a> {
             self.resolve_effective(vid, &crushers_of, &mut visiting)?;
         }
 
-        // Handle `L SMASH M` (lattice smashing a non-lattice surrounding volume M).
+        // Handle `L SMASH M` (top-level lattice smashing a non-lattice surrounding volume M).
         let lat_smashes: Vec<(i64, Vec<i64>)> = self
             .volumes
             .iter()
-            .filter(|v| matches!(v.body, VolumeBody::Lattice { .. }) && !v.smash.is_empty())
+            .filter(|v| {
+                matches!(v.body, VolumeBody::Lattice { .. })
+                    && !self.in_lattice.contains(&v.id)
+                    && !v.smash.is_empty()
+            })
             .map(|v| (v.id, v.smash.clone()))
             .collect();
         for (lid, targets) in lat_smashes {
@@ -1144,6 +1245,47 @@ impl<'a> BuildCtx<'a> {
     }
 
     fn build_lattice_assembly(&mut self, lid: i64) -> Result<(), String> {
+        // Collect any LOWER_CELL omission paths rooted at this lattice (outermost -> innermost).
+        let omit_paths: Vec<Vec<[i64; 3]>> = self
+            .lower_cell_replacements
+            .get(&lid)
+            .map(|reps| {
+                reps.iter()
+                    .map(|(_, levels)| levels.iter().rev().map(|l| l.cell).collect())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let lat_vol_id = self.build_lattice_with_omissions(lid, &omit_paths)?;
+        self.lattices.get_mut(&lid).unwrap().lattice_vol_id = Some(lat_vol_id);
+
+        // If this lattice is placed inside a mother volume (L SMASH M), register it now.
+        if self.placed_in_mother.contains(&lid) {
+            let vol = self.volumes[self.vol_index[&lid]].clone();
+            for &target in &vol.smash {
+                if !self.lattices.contains_key(&target) {
+                    self.mother_daughters
+                        .entry(target)
+                        .or_default()
+                        .push((lat_vol_id, Affine::IDENTITY));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_lattice_with_omissions(
+        &mut self,
+        lid: i64,
+        omit_paths: &[Vec<[i64; 3]>],
+    ) -> Result<u32, String> {
+        // Fast path: if no omissions apply and we already built the shared lattice volume, reuse it.
+        if omit_paths.is_empty()
+            && let Some(existing) = self.lattices.get(&lid).and_then(|l| l.lattice_vol_id)
+        {
+            return Ok(existing);
+        }
+
         let vol = self.volumes[self.vol_index[&lid]].clone();
         let VolumeBody::Lattice {
             kind,
@@ -1193,10 +1335,13 @@ impl<'a> BuildCtx<'a> {
         let cell_reps = self.cell_replacements.get(&lid).cloned().unwrap_or_default();
 
         // Build the lattice assembly volume (placed in world coordinates).
-        let lat_name = vol
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("LATTICE_{lid}"));
+        let lat_name = if omit_paths.is_empty() {
+            vol.name
+                .clone()
+                .unwrap_or_else(|| format!("LATTICE_{lid}"))
+        } else {
+            self.next_synth_name(&format!("LATTICE_{lid}_sub"))
+        };
         let lat_vol_id = self.builder.add_volume(GeomVolume {
             name: lat_name,
             kind: VolumeKind::Assembly,
@@ -1213,6 +1358,22 @@ impl<'a> BuildCtx<'a> {
                     {
                         continue;
                     }
+                    // Check LOWER_CELL omissions at this cell.
+                    let mut sub_omits: Vec<Vec<[i64; 3]>> = Vec::new();
+                    let mut omit_whole_cell = false;
+                    for path in omit_paths {
+                        if path.first() == Some(&cell) {
+                            if path.len() == 1 {
+                                omit_whole_cell = true;
+                            } else {
+                                sub_omits.push(path[1..].to_vec());
+                            }
+                        }
+                    }
+                    if omit_whole_cell {
+                        continue;
+                    }
+
                     let is_except = except_set.contains(&cell);
                     let cell_reps_here = cell_reps.get(&cell);
                     if is_except && !has_vol_except && cell_reps_here.is_none() {
@@ -1233,6 +1394,20 @@ impl<'a> BuildCtx<'a> {
                         lo: add(ref_cell_bbox.lo, offset_mm),
                         hi: add(ref_cell_bbox.hi, offset_mm),
                     };
+
+                    // If a LOWER_CELL omits a deeper sub-cell inside this nested lattice cell,
+                    // build a specialized sub-lattice with the remaining tail paths.
+                    if !sub_omits.is_empty() && self.lattices.contains_key(ref_vol) {
+                        let sub_lv = self.build_lattice_with_omissions(*ref_vol, &sub_omits)?;
+                        placements.push(Placement {
+                            name: format!("cell_{i}_{j}_{k}"),
+                            volume: sub_lv,
+                            transform: Affine::translation(scale(offset_mm, -1.0)),
+                            copy_number: i * 10_000 + j * 100 + k,
+                            many: false,
+                        });
+                        continue;
+                    }
 
                     // Determine if this cell needs clipping (RESH without MATCH) or external SMASH.
                     let needs_hex_clip = *kind == LatticeKind::Resh
@@ -1326,24 +1501,9 @@ impl<'a> BuildCtx<'a> {
             }
         }
 
-        // Apply LOWER_CELL exclusions if any (note: replacement volumes themselves are placed in World).
-        let _ = ref_vol;
         let range = self.builder.add_placements(placements);
         self.builder.set_placements(lat_vol_id, range);
-        self.lattices.get_mut(&lid).unwrap().lattice_vol_id = Some(lat_vol_id);
-
-        // If this lattice is placed inside a mother volume (L SMASH M), register it now.
-        if self.placed_in_mother.contains(&lid) {
-            for &target in &vol.smash {
-                if !self.lattices.contains_key(&target) {
-                    self.mother_daughters
-                        .entry(target)
-                        .or_default()
-                        .push((lat_vol_id, Affine::IDENTITY));
-                }
-            }
-        }
-        Ok(())
+        Ok(lat_vol_id)
     }
 
     fn build_cell_assembly(
