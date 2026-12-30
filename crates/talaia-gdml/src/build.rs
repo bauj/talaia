@@ -42,6 +42,15 @@ pub fn build_against<'a>(
             notices.push(BuildNotice {
                 message: format!("solid {}: {why}", s.name),
             });
+        } else if let ESolid::Xtru { ref polygon, .. } = b.solid(id).solid
+            && talaia::solid::xtru_self_crossing(polygon)
+        {
+            notices.push(BuildNotice {
+                message: format!(
+                    "solid {}: xtru polygon crosses itself; decomposed by even-odd rule",
+                    s.name
+                ),
+            });
         }
     }
     // Densities of the materials the file defines (a NIST name it only refers to has

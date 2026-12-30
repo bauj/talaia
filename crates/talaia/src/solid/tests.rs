@@ -830,17 +830,27 @@ fn xtrus() {
             N,
         );
     }
+    // Self-crossing polygons are decomposed by the 2D even-odd rule (matching ROOT).
     let bowtie = vec![[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0]];
-    assert!(
-        lower(
+    let kink = vec![
+        [0.0, 0.0],
+        [4.0, 0.0],
+        [4.1, 0.1],
+        [3.9, 0.1],
+        [4.0, 0.0],
+        [4.0, 4.0],
+        [0.0, 4.0],
+    ];
+    for (name, poly) in [("bowtie", bowtie), ("kink", kink)] {
+        check(
+            &format!("xtru {name}"),
             &Solid::Xtru {
-                polygon: bowtie,
-                sections
+                polygon: poly,
+                sections: sections.clone(),
             },
-            &mut Vec::new()
-        )
-        .is_err()
-    );
+            N,
+        );
+    }
 }
 
 /// Sector boxes hold every point of their sector and are no larger than needed: ranges

@@ -1079,6 +1079,11 @@ fn arb8<S: ShapeSink>(s: &mut Sink<S>, v: &[[f64; 2]; 8], dz: f64) -> Result<Exp
     Ok(Expr::And(e))
 }
 
+/// Whether a 2D `Xtru` polygon's edges cross each other.
+pub fn xtru_self_crossing(polygon: &[[f64; 2]]) -> bool {
+    self_crossing(polygon)
+}
+
 /// Whether a polygon's edges cross (other than consecutive ones at their shared vertex).
 fn self_crossing(p: &[[f64; 2]]) -> bool {
     let n = p.len();
@@ -1190,6 +1195,239 @@ fn merge(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
     None
 }
 
+/// 2D even-odd point-in-polygon test (matching ROOT `TGeoXtru::Contains`).
+fn even_odd_contains(poly: &[[f64; 2]], q: [f64; 2]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if (a[1] > q[1]) != (b[1] > q[1]) {
+            let xc = a[0] + (q[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if q[0] < xc {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Find a point strictly inside an anticlockwise simple polygon (centroid of its first
+/// valid ear triangle, or vertex average as fallback).
+fn interior_point(p: &[[f64; 2]], eps: f64) -> [f64; 2] {
+    let n = p.len();
+    for k in 0..n {
+        let a = p[(k + n - 1) % n];
+        let b = p[k];
+        let c = p[(k + 1) % n];
+        if cross2(sub2(b, a), sub2(c, b)) <= eps {
+            continue;
+        }
+        let empty = (0..n).all(|m| {
+            if m == k || m == (k + n - 1) % n || m == (k + 1) % n {
+                return true;
+            }
+            let q = p[m];
+            !(cross2(sub2(b, a), sub2(q, a)) >= -eps
+                && cross2(sub2(c, b), sub2(q, b)) >= -eps
+                && cross2(sub2(a, c), sub2(q, c)) >= -eps)
+        });
+        if empty {
+            return [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0];
+        }
+    }
+    let s = p.iter().fold([0.0; 2], |acc, v| [acc[0] + v[0], acc[1] + v[1]]);
+    [s[0] / n as f64, s[1] / n as f64]
+}
+
+/// Decompose a self-crossing 2D polygon into anticlockwise convex pieces covering its
+/// exact even-odd interior (matching ROOT `TGeoXtru::Contains`).
+fn even_odd_pieces(
+    polygon: &[[f64; 2]],
+    size: f64,
+    eps_area: f64,
+) -> Result<Vec<Vec<[f64; 2]>>, String> {
+    use std::collections::BTreeSet;
+
+    let n = polygon.len();
+    let eps_pt = 1e-9 * size.max(1.0);
+    let eps_pt2 = eps_pt * eps_pt;
+    let dist2 = |a: [f64; 2], b: [f64; 2]| {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        dx * dx + dy * dy
+    };
+
+    // 1. Split every edge at all intersections with other edges, deduplicating vertices
+    //    and cancelling overlapping undirected edges modulo 2 (even-odd parity).
+    let mut verts: Vec<[f64; 2]> = Vec::new();
+    let mut add_vert = |p: [f64; 2]| -> usize {
+        if let Some(i) = verts.iter().position(|&v| dist2(v, p) <= eps_pt2) {
+            i
+        } else {
+            verts.push(p);
+            verts.len() - 1
+        }
+    };
+    let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+    for i in 0..n {
+        let a = polygon[i];
+        let b = polygon[(i + 1) % n];
+        let ab = sub2(b, a);
+        let len_ab2 = ab[0] * ab[0] + ab[1] * ab[1];
+        if len_ab2 <= eps_pt2 {
+            continue;
+        }
+        let len_ab = len_ab2.sqrt();
+        let mut ts = vec![0.0f64, 1.0f64];
+        for j in 0..n {
+            if j == i {
+                continue;
+            }
+            let c = polygon[j];
+            let d = polygon[(j + 1) % n];
+            let cd = sub2(d, c);
+            let len_cd2 = cd[0] * cd[0] + cd[1] * cd[1];
+            if len_cd2 <= eps_pt2 {
+                continue;
+            }
+            let denom = cross2(ab, cd);
+            if denom.abs() > 1e-12 * len_ab * len_cd2.sqrt() {
+                let ac = sub2(c, a);
+                let t = cross2(ac, cd) / denom;
+                let u = cross2(ac, ab) / denom;
+                if t > 1e-9 && t < 1.0 - 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&u) {
+                    ts.push(t);
+                }
+            } else {
+                // Collinear / overlapping edge: split at endpoints lying on (a, b).
+                for &q in &[c, d] {
+                    let aq = sub2(q, a);
+                    if cross2(ab, aq).abs() <= eps_pt * len_ab {
+                        let t = (aq[0] * ab[0] + aq[1] * ab[1]) / len_ab2;
+                        if t > 1e-9 && t < 1.0 - 1e-9 {
+                            ts.push(t);
+                        }
+                    }
+                }
+            }
+        }
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9);
+        for w in ts.windows(2) {
+            let p0 = [a[0] + w[0] * ab[0], a[1] + w[0] * ab[1]];
+            let p1 = [a[0] + w[1] * ab[0], a[1] + w[1] * ab[1]];
+            let v0 = add_vert(p0);
+            let v1 = add_vert(p1);
+            if v0 != v1 {
+                let e = (v0.min(v1), v0.max(v1));
+                if !edges.remove(&e) {
+                    edges.insert(e);
+                }
+            }
+        }
+    }
+
+    // 2. Build adjacency lists and prune dangling (degree < 2) vertices.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); verts.len()];
+    for &(u, v) in &edges {
+        adj[u].push(v);
+        adj[v].push(u);
+    }
+    loop {
+        let mut pruned = false;
+        for u in 0..adj.len() {
+            if adj[u].len() == 1 {
+                let v = adj[u].pop().unwrap();
+                adj[v].retain(|&x| x != u);
+                pruned = true;
+            }
+        }
+        if !pruned {
+            break;
+        }
+    }
+    for (u, nbrs) in adj.iter_mut().enumerate() {
+        let o = verts[u];
+        nbrs.sort_by(|&a, &b| {
+            let ang_a = (verts[a][1] - o[1]).atan2(verts[a][0] - o[0]);
+            let ang_b = (verts[b][1] - o[1]).atan2(verts[b][0] - o[0]);
+            ang_a.total_cmp(&ang_b)
+        });
+    }
+
+    // 3. Walk minimal faces of the planar graph (turning sharpest right at each vertex
+    //    traces bounded elementary faces CCW and the unbounded outer face CW).
+    let mut visited: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut out: Vec<Vec<[f64; 2]>> = Vec::new();
+    for u0 in 0..adj.len() {
+        for &v0 in &adj[u0] {
+            if visited.contains(&(u0, v0)) {
+                continue;
+            }
+            let mut face_v = Vec::new();
+            let (mut cu, mut cv) = (u0, v0);
+            while visited.insert((cu, cv)) {
+                face_v.push(cu);
+                let nbrs = &adj[cv];
+                let Some(pos) = nbrs.iter().position(|&x| x == cu) else {
+                    face_v.clear();
+                    break;
+                };
+                let next = nbrs[(pos + nbrs.len() - 1) % nbrs.len()];
+                cu = cv;
+                cv = next;
+                if (cu, cv) == (u0, v0) {
+                    break;
+                }
+            }
+            if face_v.len() < 3 {
+                continue;
+            }
+            // Remove consecutive collinear vertices so ear-clipping stays clean.
+            let mut pts: Vec<[f64; 2]> = face_v.iter().map(|&i| verts[i]).collect();
+            loop {
+                let m = pts.len();
+                if m < 3 {
+                    break;
+                }
+                let mut removed = false;
+                for k in 0..m {
+                    let a = pts[(k + m - 1) % m];
+                    let b = pts[k];
+                    let c = pts[(k + 1) % m];
+                    if cross2(sub2(b, a), sub2(c, b)).abs() <= eps_area
+                        && (sub2(b, a)[0] * sub2(c, b)[0] + sub2(b, a)[1] * sub2(c, b)[1]) >= 0.0
+                    {
+                        pts.remove(k);
+                        removed = true;
+                        break;
+                    }
+                }
+                if !removed {
+                    break;
+                }
+            }
+            if pts.len() < 3 || area(&pts) <= eps_area {
+                continue;
+            }
+            let q = interior_point(&pts, eps_area);
+            if !even_odd_contains(polygon, q) {
+                continue;
+            }
+            let pieces = convex_pieces(&pts, eps_area)?;
+            for piece in pieces {
+                out.push(piece.into_iter().map(|i| pts[i]).collect());
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("xtru polygon has no interior".into());
+    }
+    Ok(out)
+}
+
 /// An xtru: per pair of sections with distinct z, per convex piece of the polygon, the
 /// AND of its swept edges (planes: the polygon is only scaled and moved) and the slab.
 fn xtru<S: ShapeSink>(
@@ -1206,22 +1444,27 @@ fn xtru<S: ShapeSink>(
     if sections.windows(2).any(|w| w[1].z < w[0].z) {
         return Err("xtru sections must not go down in z".into());
     }
-    if self_crossing(polygon) {
-        return Err("xtru polygon crosses itself".into());
-    }
-    let mut poly = polygon.to_vec();
-    let a = area(&poly);
-    let size = poly
+    let size = polygon
         .iter()
         .flat_map(|p| p.iter())
         .fold(0.0f64, |m, x| m.max(x.abs()));
-    if a.abs() <= 1e-12 * size * size {
-        return Err("xtru polygon with no area".into());
-    }
-    if a < 0.0 {
-        poly.reverse();
-    }
-    let pieces = convex_pieces(&poly, 1e-12 * size * size)?;
+    let eps_area = 1e-12 * size * size;
+    let pieces: Vec<Vec<[f64; 2]>> = if self_crossing(polygon) {
+        even_odd_pieces(polygon, size, eps_area)?
+    } else {
+        let mut poly = polygon.to_vec();
+        let a = area(&poly);
+        if a.abs() <= eps_area {
+            return Err("xtru polygon with no area".into());
+        }
+        if a < 0.0 {
+            poly.reverse();
+        }
+        convex_pieces(&poly, eps_area)?
+            .into_iter()
+            .map(|piece| piece.into_iter().map(|i| poly[i]).collect())
+            .collect()
+    };
     let mut out = Vec::new();
     for w in sections.windows(2) {
         let (s0, s1) = (w[0], w[1]);
@@ -1239,8 +1482,8 @@ fn xtru<S: ShapeSink>(
             let mut e = vec![s.slab(2, s0.z, s1.z)];
             let n = piece.len();
             let inner = {
-                let c = piece.iter().fold([0.0; 2], |c, &i| {
-                    [c[0] + poly[i][0] / n as f64, c[1] + poly[i][1] / n as f64]
+                let c = piece.iter().fold([0.0; 2], |c, v| {
+                    [c[0] + v[0] / n as f64, c[1] + v[1] / n as f64]
                 });
                 let mid = XSection {
                     z: (s0.z + s1.z) / 2.0,
@@ -1253,7 +1496,7 @@ fn xtru<S: ShapeSink>(
                 place(&mid, c)
             };
             for k in 0..n {
-                let (va, vb) = (poly[piece[k]], poly[piece[(k + 1) % n]]);
+                let (va, vb) = (piece[k], piece[(k + 1) % n]);
                 if sub2(vb, va) == [0.0, 0.0] {
                     continue;
                 }

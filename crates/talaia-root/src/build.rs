@@ -508,6 +508,15 @@ pub fn build_with_against(
             notices.push(BuildNotice {
                 message: format!("shape {} ({}): {why}{runtime}", s.name, s.root_class),
             });
+        } else if let Solid::Xtru { ref polygon, .. } = b.solid(id).solid
+            && talaia::solid::xtru_self_crossing(polygon)
+        {
+            notices.push(BuildNotice {
+                message: format!(
+                    "shape {} ({}): xtru polygon crosses itself; decomposed by even-odd rule",
+                    s.name, s.root_class
+                ),
+            });
         }
         debug_assert_eq!(ids.len(), i);
         ids.push(id);
