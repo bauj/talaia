@@ -147,11 +147,32 @@ pub fn handle_size_capped(doc: &Document, at: Vec3, max_world: Option<f64>) -> f
 }
 
 /// World-space radius (mm) for cut gizmos at `at`: steady screen size when zoomed in,
-/// capped relative to the active region so cut planes/wedges never dwarf the scene when
-/// zoomed out.
+/// capped relative to the active region when no per-cut `max_radius` is set.
 pub fn handle_size_at(doc: &Document, at: Vec3) -> f64 {
     let cap = box_scale(&doc.active_region()).map(|s| 0.16 * s);
     handle_size_capped(doc, at, cap)
+}
+
+/// `(handle_radius, surface_half_extent)` for a plane (`surface_mult = 1.5`) or wedge
+/// (`surface_mult = 1.25`) cut at `at`. Keeps a steady screen size when zoomed in, and
+/// locks the entire gizmo inside `max_radius` (the cut zone's bounding box half-extent)
+/// when zoomed out.
+fn cut_radii(
+    doc: &Document,
+    at: Vec3,
+    max_radius: Option<f64>,
+    surface_mult: f64,
+) -> (f64, f64) {
+    let screen_r = handle_size_capped(doc, at, None);
+    let surface_cap = max_radius
+        .filter(|x| *x > 0.0 && x.is_finite())
+        .or_else(|| cuts::box_half_extent(&doc.active_region()));
+    let surface_r = match surface_cap {
+        Some(cap) => (surface_mult * screen_r).min(cap),
+        None => surface_mult * screen_r,
+    };
+    let handle_r = (surface_r / surface_mult).min(screen_r);
+    (handle_r, surface_r)
 }
 
 fn slice_geometry(doc: &Document) -> (Vec3, Vec3, Vec3) {
@@ -353,8 +374,10 @@ fn handles(doc: &Document) -> Vec<Handle> {
             continue;
         }
         match *c {
-            CutState::Plane { point, .. } => {
-                let r = handle_size_at(doc, point);
+            CutState::Plane {
+                point, max_radius, ..
+            } => {
+                let (r, _) = cut_radii(doc, point, max_radius, 1.5);
                 if doc.cut_selected == Some(k) {
                     rings(&mut out, k, false, point, r);
                 }
@@ -365,9 +388,9 @@ fn handles(doc: &Document) -> Vec<Handle> {
                     base: point,
                 });
             }
-            CutState::Wedge { .. } => {
+            CutState::Wedge { max_radius, .. } => {
                 let base = wedge_centre(c);
-                let r = handle_size_at(doc, base);
+                let (r, _) = cut_radii(doc, base, max_radius, 1.25);
                 if doc.cut_selected == Some(k) {
                     rings(&mut out, k, false, base, r);
                 }
@@ -467,17 +490,36 @@ fn dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Option<Cut
     let h = &d.handle;
     let move_along = |dir: Vec3| along(proj, h.at, dir, d.from, pos);
     Some(match (d.start, h.grip) {
-        (CutState::Plane { point, normal }, Grip::Plane | Grip::Slice) => {
+        (
+            CutState::Plane {
+                point,
+                normal,
+                max_radius,
+            },
+            Grip::Plane | Grip::Slice,
+        ) => {
             let n = normalize(normal);
             let t = move_along(n)?;
             CutState::Plane {
                 point: add(point, scale(n, t)),
                 normal,
+                max_radius,
             }
         }
-        (CutState::Plane { point, normal }, Grip::Ring(k)) => {
+        (
+            CutState::Plane {
+                point,
+                normal,
+                max_radius,
+            },
+            Grip::Ring(k),
+        ) => {
             let n = ring_turned(proj, d, k, normal, pos, free)?;
-            CutState::Plane { point, normal: n }
+            CutState::Plane {
+                point,
+                normal: n,
+                max_radius,
+            }
         }
         (c @ CutState::Wedge { .. }, Grip::Side(to_side)) => {
             let (i, j) = proj.pixel(pos)?;
@@ -496,6 +538,7 @@ fn dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Option<Cut
                 zero,
                 from,
                 to,
+                max_radius,
             } = c
             else {
                 unreachable!()
@@ -512,6 +555,7 @@ fn dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Option<Cut
                 zero,
                 from,
                 to,
+                max_radius,
             }
         }
         (
@@ -521,6 +565,7 @@ fn dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Option<Cut
                 zero,
                 from,
                 to,
+                max_radius,
             },
             Grip::WedgeCenter,
         ) => {
@@ -545,6 +590,7 @@ fn dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Option<Cut
                 zero,
                 from,
                 to,
+                max_radius,
             }
         }
         (
@@ -554,6 +600,7 @@ fn dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Option<Cut
                 zero,
                 from,
                 to,
+                max_radius,
             },
             Grip::Ring(k),
         ) => {
@@ -575,6 +622,7 @@ fn dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Option<Cut
                 zero: new_zero,
                 from,
                 to,
+                max_radius,
             }
         }
         (
@@ -648,6 +696,7 @@ fn slice_dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Opti
     let CutState::Plane {
         point: edge,
         normal: n,
+        ..
     } = d.start
     else {
         return None;
@@ -674,8 +723,12 @@ fn slice_dragged(proj: &Proj<'_>, d: &Drag, pos: egui::Pos2, free: bool) -> Opti
 fn surfaces(doc: &Document, k: usize) -> Vec<(Vec<Vec3>, bool)> {
     let c = &doc.scene.cuts[k];
     match *c {
-        CutState::Plane { point, normal } => {
-            let r = handle_size_at(doc, point);
+        CutState::Plane {
+            point,
+            normal,
+            max_radius,
+        } => {
+            let (_, h) = cut_radii(doc, point, max_radius, 1.5);
             let n = normalize(normal);
             let helper = if n[2].abs() < 0.9 {
                 [0.0, 0.0, 1.0]
@@ -684,22 +737,25 @@ fn surfaces(doc: &Document, k: usize) -> Vec<(Vec<Vec3>, bool)> {
             };
             let u = normalize(cross(n, helper));
             let v = cross(n, u);
-            let h = 1.5 * r;
             let at = |a: f64, b: f64| add(point, add(scale(u, a * h), scale(v, b * h)));
             vec![(
                 vec![at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)],
                 true,
             )]
         }
-        CutState::Wedge { from, to, .. } => {
+        CutState::Wedge {
+            from,
+            to,
+            max_radius,
+            ..
+        } => {
             let base = wedge_centre(c);
-            let r = handle_size_at(doc, base);
+            let (_, rad) = cut_radii(doc, base, max_radius, 1.25);
             let (a, e0, e90) = wedge_basis(c);
             let on = |deg: f64, rad: f64| {
                 let (s, co) = deg.to_radians().sin_cos();
                 add(base, scale(add(scale(e0, co), scale(e90, s)), rad))
             };
-            let rad = 1.25 * r;
             let steps = (((to - from).abs() / 6.0).ceil() as usize).clamp(2, 60);
             let mut sector = vec![base];
             for i in 0..=steps {
@@ -827,6 +883,7 @@ impl CutHandles {
                     CutState::Plane {
                         point: edge,
                         normal: n,
+                        max_radius: None,
                     }
                 } else {
                     *doc.scene.cuts.get(handle.cut)?
@@ -972,9 +1029,11 @@ impl CutHandles {
                 }
             }
             match *c {
-                CutState::Wedge { axis, .. } => {
+                CutState::Wedge {
+                    axis, max_radius, ..
+                } => {
                     let base = wedge_centre(c);
-                    let rad = handle_size_at(doc, base);
+                    let (rad, _) = cut_radii(doc, base, max_radius, 1.25);
                     let a = normalize(axis);
                     seg(proj, painter, sub(base, scale(a, rad)), add(base, scale(a, rad)), line);
                 }
@@ -999,20 +1058,24 @@ impl CutHandles {
 
         // Normal arrows for selected plane and for the slice plane.
         let mut arrows = Vec::new();
-        if let Some(CutState::Plane { point, normal }) = doc
+        if let Some(CutState::Plane {
+            point,
+            normal,
+            max_radius,
+        }) = doc
             .cut_selected
             .filter(|&k| shown(doc, k))
             .and_then(|k| doc.scene.cuts.get(k))
             .copied()
         {
-            arrows.push((point, normalize(normal), COLOUR_SELECTION));
+            let (rad, _) = cut_radii(doc, point, max_radius, 1.5);
+            arrows.push((point, normalize(normal), rad, COLOUR_SELECTION));
         }
         if doc.slice_shown_in_3d() {
             let (edge, _, n) = slice_geometry(doc);
-            arrows.push((edge, n, COLOUR_SLICE));
+            arrows.push((edge, n, handle_size_at(doc, edge), COLOUR_SLICE));
         }
-        for (from, n, colour) in arrows {
-            let rad = handle_size_at(doc, from);
+        for (from, n, rad, colour) in arrows {
             seg(
                 proj,
                 painter,
@@ -1162,6 +1225,7 @@ mod tests {
             zero: [1.0, 0.0, 0.0],
             from: 0.0,
             to: 90.0,
+            max_radius: None,
         };
         assert_eq!(wedge_centre(&start), [100.0, 0.0, 0.0]);
         let drag = Drag {

@@ -17,7 +17,14 @@ pub const GPU_MAX_CUT_PLANES: usize = 16;
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum CutState {
     /// The half-space `normal` points into, from `point`.
-    Plane { point: Vec3, normal: Vec3 },
+    Plane {
+        point: Vec3,
+        normal: Vec3,
+        /// Optional world-space cap (mm) on the gizmo's half-size, taken from the
+        /// bounding box of the zone being cut so the gizmo stays inside it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_radius: Option<f64>,
+    },
     /// The wedge about the axis through `point` along `axis`, from angle `from` to `to`
     /// (degrees, right-handed about the axis, from `zero`).
     Wedge {
@@ -26,6 +33,10 @@ pub enum CutState {
         zero: Vec3,
         from: f64,
         to: f64,
+        /// Optional world-space cap (mm) on the gizmo's half-size, taken from the
+        /// bounding box of the zone being cut so the gizmo stays inside it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_radius: Option<f64>,
     },
     /// Everything outside the box (`keep = true`), or inside it (`keep = false`).
     Box { lo: Vec3, hi: Vec3, keep: bool },
@@ -34,13 +45,14 @@ pub enum CutState {
 impl CutState {
     pub fn cutaway(&self) -> Cutaway {
         match *self {
-            CutState::Plane { point, normal } => Cutaway::plane(Clip { point, normal }),
+            CutState::Plane { point, normal, .. } => Cutaway::plane(Clip { point, normal }),
             CutState::Wedge {
                 point,
                 axis,
                 zero,
                 from,
                 to,
+                ..
             } => Cutaway::wedge(point, axis, zero, from, to),
             CutState::Box { lo, hi, keep } => {
                 let b = Aabb { lo, hi };
@@ -102,17 +114,32 @@ pub fn default_axis_point(region: &Aabb) -> Vec3 {
     }
 }
 
+/// Maximum half-extent (mm) for a cut gizmo that fits inside `b`.
+pub fn box_half_extent(b: &Aabb) -> Option<f64> {
+    if b.is_empty() || !b.is_finite() {
+        return None;
+    }
+    let h = [0, 1, 2].map(|k| 0.5 * (b.hi[k] - b.lo[k]).max(0.0));
+    let hi = h[0].max(h[1]).max(h[2]);
+    if !(hi > 0.0 && hi.is_finite()) {
+        return None;
+    }
+    let lo = h[0].min(h[1]).min(h[2]);
+    Some(lo.max(0.25 * hi))
+}
+
 /// A plane through `p` cutting away the side the eye is on.
-pub fn plane_facing(doc: &Document, p: Vec3) -> CutState {
+pub fn plane_facing(doc: &Document, p: Vec3, bounds: Option<Aabb>) -> CutState {
     let f = doc.orbit.forward();
     CutState::Plane {
         point: p,
         normal: f.map(|x| -x),
+        max_radius: bounds.as_ref().and_then(box_half_extent),
     }
 }
 
-/// A quarter wedge about z through `axis_point` (x, y; z ignored), open towards the eye.
-pub fn wedge_facing(doc: &Document, axis_point: Vec3) -> CutState {
+/// A quarter wedge about z through `axis_point`, open towards the eye.
+pub fn wedge_facing(doc: &Document, axis_point: Vec3, bounds: Option<Aabb>) -> CutState {
     let eye = doc.orbit.eye();
     let towards = (eye[1] - axis_point[1])
         .atan2(eye[0] - axis_point[0])
@@ -123,6 +150,7 @@ pub fn wedge_facing(doc: &Document, axis_point: Vec3) -> CutState {
         zero: [1.0, 0.0, 0.0],
         from: towards - 45.0,
         to: towards + 45.0,
+        max_radius: bounds.as_ref().and_then(box_half_extent),
     }
 }
 
@@ -211,6 +239,7 @@ mod tests {
         let p = CutState::Plane {
             point: [0.0; 3],
             normal: [0.0, 0.0, 1.0],
+            max_radius: None,
         };
         let w = CutState::Wedge {
             point: [0.0; 3],
@@ -218,6 +247,7 @@ mod tests {
             zero: [1.0, 0.0, 0.0],
             from: 0.0,
             to: 90.0,
+            max_radius: None,
         };
         let ok = b.cutaway().union(p.cutaway()).union(w.cutaway());
         assert_eq!(gpu_cut_counts(&ok), (8, 9));

@@ -308,7 +308,7 @@ fn open_orbit_pick_inspector_undo_and_backend_switch() {
     //    + slice plane in 3D + cut 3D at the slice.
     {
         let doc = h.state_mut().document_mut().unwrap();
-        let plane = talaia_viewer::cuts::plane_facing(doc, doc.region.center());
+        let plane = talaia_viewer::cuts::plane_facing(doc, doc.region.center(), Some(doc.region));
         doc.apply(Edit::AddCut(plane));
         assert_eq!(doc.scene.cuts.len(), 1);
         assert_eq!(doc.cut_selected, Some(0));
@@ -618,7 +618,7 @@ fn saved_views_pins_and_view_file_round_trip() {
         {
             let doc = h.state_mut().document_mut().unwrap();
             doc.apply(Edit::Colour(ColourBy::Material));
-            let cut = talaia_viewer::cuts::plane_facing(doc, doc.region.center());
+            let cut = talaia_viewer::cuts::plane_facing(doc, doc.region.center(), Some(doc.region));
             doc.apply(Edit::AddCut(cut));
             doc.orbit.state.yaw_deg = 123.0;
             doc.slice.state.at = 15.0;

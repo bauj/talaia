@@ -1526,6 +1526,14 @@ fn section_menu_ui(ui: &mut egui::Ui, doc: &mut Document) {
     let mut select_cut: Option<Option<usize>> = None;
 
     ui.horizontal_wrapped(|ui| {
+        let zone_box = if doc.scene.hiding.isolate.is_some() {
+            Some(doc.active_region())
+        } else {
+            doc.picked
+                .as_ref()
+                .and_then(|p| p.world_box)
+                .filter(|b| !b.is_empty() && b.is_finite())
+        };
         let focus = if doc.scene.hiding.isolate.is_some() {
             doc.section_center()
         } else {
@@ -1538,15 +1546,19 @@ fn section_menu_ui(ui: &mut egui::Ui, doc: &mut Document) {
             .on_hover_text("Through the isolated zone centre (or picked point), cutting away the side facing you")
             .clicked()
         {
-            add_cut = Some(cuts::plane_facing(doc, focus));
+            add_cut = Some(cuts::plane_facing(doc, focus, zone_box));
         }
         if ui
             .button("+ wedge")
             .on_hover_text("A quarter wedge about z, open towards you")
             .clicked()
         {
-            let p = doc.section_center();
-            add_cut = Some(cuts::wedge_facing(doc, p));
+            let p = if doc.scene.hiding.isolate.is_some() {
+                doc.section_center()
+            } else {
+                zone_box.map_or_else(|| doc.section_center(), |b| b.center())
+            };
+            add_cut = Some(cuts::wedge_facing(doc, p, zone_box));
         }
         if ui
             .button("+ section box")
@@ -1608,7 +1620,7 @@ fn section_menu_ui(ui: &mut egui::Ui, doc: &mut Document) {
                         .changed()
                 };
                 match &mut next {
-                    CutState::Plane { point, normal } => {
+                    CutState::Plane { point, normal, .. } => {
                         ui.horizontal(|ui| {
                             ui.weak("point");
                             for (i, p) in point.iter_mut().enumerate() {
@@ -1718,6 +1730,7 @@ fn section_menu_ui(ui: &mut egui::Ui, doc: &mut Document) {
                         zero,
                         from,
                         to,
+                        ..
                     } => {
                         let cur_ax = cuts::along_axis(talaia::vec3::normalize(*axis));
                         ui.horizontal(|ui| {
@@ -2370,12 +2383,16 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
             ui.close();
         }
         ui.menu_button("Cut here", |ui| {
+            let cut_box = target
+                .as_ref()
+                .and_then(|t| t.world_box)
+                .filter(|b| !b.is_empty() && b.is_finite());
             if ui
                 .button("Plane facing view")
                 .on_hover_text("Perpendicular to the 3D camera, cutting away the side in front")
                 .clicked()
             {
-                let cut = cuts::plane_facing(doc, p);
+                let cut = cuts::plane_facing(doc, p, cut_box);
                 doc.apply(Edit::AddCut(cut));
                 ui.close();
             }
@@ -2384,13 +2401,17 @@ fn view_context_menu(ui: &mut egui::Ui, doc: &mut Document) {
                     let eye = doc.orbit.eye();
                     let mut normal = [0.0; 3];
                     normal[ax] = if eye[ax] >= p[ax] { 1.0 } else { -1.0 };
-                    doc.apply(Edit::AddCut(CutState::Plane { point: p, normal }));
+                    doc.apply(Edit::AddCut(CutState::Plane {
+                        point: p,
+                        normal,
+                        max_radius: cut_box.as_ref().and_then(cuts::box_half_extent),
+                    }));
                     ui.close();
                 }
             }
             ui.separator();
             if ui.button("Wedge here").clicked() {
-                let cut = cuts::wedge_facing(doc, p);
+                let cut = cuts::wedge_facing(doc, p, cut_box);
                 doc.apply(Edit::AddCut(cut));
                 ui.close();
             }

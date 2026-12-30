@@ -568,6 +568,7 @@ fn cutaways_and_radial_slice_match_engine_and_pick_behind_cut() {
     let plane_cut = talaia_viewer::cuts::CutState::Plane {
         point: centre,
         normal: orbit.forward().map(|x| -x),
+        max_radius: None,
     };
     let wedge_cut = talaia_viewer::cuts::CutState::Wedge {
         point: centre,
@@ -575,6 +576,7 @@ fn cutaways_and_radial_slice_match_engine_and_pick_behind_cut() {
         zero: [1.0, 0.0, 0.0],
         from: -45.0,
         to: 45.0,
+        max_radius: None,
     };
     let box_cut = talaia_viewer::cuts::CutState::Box {
         lo: [0, 1, 2].map(|k| centre[k] - 0.25 * (region.hi[k] - region.lo[k])),

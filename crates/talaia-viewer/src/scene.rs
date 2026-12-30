@@ -304,6 +304,7 @@ mod tests {
         let plane = CutState::Plane {
             point: [0.0; 3],
             normal: [0.0, 0.0, 1.0],
+            max_radius: None,
         };
         let wedge = CutState::Wedge {
             point: [0.0; 3],
@@ -311,6 +312,7 @@ mod tests {
             zero: [1.0, 0.0, 0.0],
             from: 0.0,
             to: 90.0,
+            max_radius: None,
         };
         assert!(h.apply(&mut s, Edit::AddCut(plane)));
         assert!(h.apply(&mut s, Edit::AddCut(wedge)));
@@ -334,6 +336,7 @@ mod tests {
             zero: [1.0, 0.0, 0.0],
             from: 15.0,
             to: 105.0,
+            max_radius: None,
         };
         assert!(h.push_from(before, &s, "move wedge".into()));
         assert_eq!(h.undo(&mut s).as_deref(), Some("move wedge"));

@@ -485,6 +485,7 @@ mod tests {
                     CutState::Plane {
                         point: [0.0, 0.0, 0.0],
                         normal: [0.0, -1.0, 0.0],
+                        max_radius: None,
                     },
                     CutState::Wedge {
                         point: [0.0, 0.0, 0.0],
@@ -492,6 +493,7 @@ mod tests {
                         zero: [1.0, 0.0, 0.0],
                         from: -45.0,
                         to: 45.0,
+                        max_radius: None,
                     },
                     CutState::Box {
                         lo: [-100.0, -100.0, -50.0],
