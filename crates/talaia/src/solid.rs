@@ -216,6 +216,12 @@ pub enum Solid {
         point: Vec3,
         normal: Vec3,
     },
+    /// Intersection of signed implicit surfaces: `(shape, true)` selects `f(p) > 0`
+    /// (`PLUS`), `(shape, false)` selects `f(p) < 0` (`MINUS`). Used for surface-based
+    /// volumes (e.g. Tripoli-4 `EQUA`).
+    SurfaceRegion {
+        surfaces: Vec<(Shape, bool)>,
+    },
     /// A solid the reader could describe only by a box in its frame (a ROOT class with
     /// no lowering): never lowered, `what` says what it is.
     Unsupported {
@@ -398,6 +404,7 @@ impl Solid {
             Solid::Elcone { .. } => "Elcone",
             Solid::GenericPolycone { .. } => "GenericPolycone",
             Solid::HalfSpace { .. } => "HalfSpace",
+            Solid::SurfaceRegion { .. } => "SurfaceRegion",
             Solid::Unsupported { .. } => "Unsupported",
             Solid::Transformed { .. } => "Transformed",
             Solid::Boolean { op, .. } => match op {
@@ -760,6 +767,19 @@ pub fn lower(solid: &Solid, out: &mut impl ShapeSink) -> Result<Expr, String> {
             }
             let d = normal[0] * point[0] + normal[1] * point[1] + normal[2] * point[2];
             Ok(Expr::neg(s.add(Shape::plane(normal, d))))
+        }
+        Solid::SurfaceRegion { ref surfaces } => {
+            if surfaces.is_empty() {
+                return Err("surface region has no surfaces".into());
+            }
+            let terms = surfaces
+                .iter()
+                .map(|(sh, pos)| {
+                    let id = s.add(sh.clone());
+                    if *pos { Expr::pos(id) } else { Expr::neg(id) }
+                })
+                .collect();
+            Ok(Expr::And(terms))
         }
         Solid::Unsupported { ref what, .. } => Err(format!("{what} is not supported")),
         Solid::Transformed { .. } | Solid::Boolean { .. } | Solid::MultiUnion(_) => {
@@ -1718,6 +1738,36 @@ pub fn bbox(solid: &Solid) -> Aabb {
             ring(rin, r, phi, lo, hi)
         }
         Solid::Unsupported { bbox, .. } => bbox,
+        Solid::SurfaceRegion { ref surfaces } => {
+            if surfaces.is_empty() {
+                return Aabb::EMPTY;
+            }
+            let shapes: Vec<Shape> = surfaces.iter().map(|(sh, _)| sh.clone()).collect();
+            let expr = Expr::And(
+                surfaces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, pos))| {
+                        if *pos {
+                            Expr::pos(i as u32)
+                        } else {
+                            Expr::neg(i as u32)
+                        }
+                    })
+                    .collect(),
+            );
+            let mut code = Vec::new();
+            if crate::expr::lower(&expr, &mut code).is_err() {
+                return Aabb::INFINITE;
+            }
+            let b = crate::bbox::Bounder::new(&shapes).bound(&code, Aabb::INFINITE);
+            if b.is_empty()
+                || !(b.lo.iter().all(|x| x.is_finite()) && b.hi.iter().all(|x| x.is_finite()))
+            {
+                return b;
+            }
+            b
+        }
         Solid::HalfSpace { .. }
         | Solid::Transformed { .. }
         | Solid::Boolean { .. }

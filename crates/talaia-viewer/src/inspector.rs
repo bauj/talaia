@@ -1135,7 +1135,10 @@ fn solid_section(
             }
             return None;
         }
-        Solid::GenericPolycone { .. } | Solid::HalfSpace { .. } | Solid::Unsupported { .. } => {
+        Solid::GenericPolycone { .. }
+        | Solid::HalfSpace { .. }
+        | Solid::SurfaceRegion { .. }
+        | Solid::Unsupported { .. } => {
             ui.weak("Editing not available for this solid kind.");
         }
     }

@@ -283,7 +283,7 @@ impl ViewerApp {
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
         if let Some(p) = rfd::FileDialog::new()
-            .add_filter("geometries", &["gdml", "json", "root"])
+            .add_filter("geometries", &["gdml", "json", "root", "t4", "tripoli", "t4g"])
             .pick_file()
         {
             self.open(p, ctx);
@@ -298,6 +298,10 @@ impl ViewerApp {
         let (label, exts): (&str, &[&str]) = match doc.reader {
             talaia_scene::open::Reader::Gdml => ("GDML files", &["gdml"]),
             talaia_scene::open::Reader::Root => ("Talaia ROOT edit lists", &["json"]),
+            talaia_scene::open::Reader::Tripoli => {
+                self.say("Tripoli-4 write-back is not supported yet (read-only)".to_string());
+                return;
+            }
         };
         let mut dialog = rfd::FileDialog::new().add_filter(label, exts);
         if let Some(dir) = def.parent()
@@ -953,6 +957,7 @@ impl ViewerApp {
                         let suffix = match doc.reader {
                             talaia_scene::open::Reader::Gdml => "",
                             talaia_scene::open::Reader::Root => " (writes .edits.json)",
+                            talaia_scene::open::Reader::Tripoli => " (read-only)",
                         };
                         ui.colored_label(
                             egui::Color32::from_rgb(255, 214, 128),
@@ -1439,7 +1444,7 @@ fn start_screen(
                 *want_open = true;
             }
             ui.add_space(4.0);
-            ui.weak("Or drop a .gdml, .talaia.json or .root file on the window (Ctrl+O).");
+            ui.weak("Or drop a .gdml, .talaia.json, .root or .t4 file on the window (Ctrl+O).");
             if let Some(e) = error {
                 ui.add_space(12.0);
                 ui.colored_label(ui.visuals().error_fg_color, e);

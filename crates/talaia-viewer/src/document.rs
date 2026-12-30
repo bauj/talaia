@@ -1907,6 +1907,7 @@ impl Document {
                     .unwrap_or(name);
                 self.path.with_file_name(format!("{stem}.edits.json"))
             }
+            Reader::Tripoli => self.path.clone(),
         }
     }
 
@@ -1932,6 +1933,9 @@ impl Document {
             .collect();
 
         match self.reader {
+            Reader::Tripoli => {
+                return Err("Tripoli-4 write-back is not supported yet (read-only)".into());
+            }
             Reader::Gdml => {
                 if self.base_gdml_source.is_none() {
                     let src = std::fs::read_to_string(&self.path)

@@ -116,8 +116,23 @@ impl Store {
     ) -> Result<Loaded, String> {
         let t = Instant::now();
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let entry = self.dir.as_ref().map(|d| d.join(key(&bytes, reader)));
         let read_s = t.elapsed().as_secs_f64();
+        self.load_bytes_against(path, bytes, read_s, reader, build)
+    }
+
+    /// Like [`Store::load_against`], but hashes and passes caller-provided `bytes`
+    /// (for multi-file inputs such as TRIPOLI-4 decks with `FILE` includes).
+    pub fn load_bytes_against(
+        &self,
+        path: &Path,
+        bytes: Vec<u8>,
+        read_s: f64,
+        reader: &str,
+        build: impl FnOnce(&[u8], Option<&Geometry>) -> Result<Built, String>,
+    ) -> Result<Loaded, String> {
+        let t = Instant::now();
+        let entry = self.dir.as_ref().map(|d| d.join(key(&bytes, reader)));
+        let read_s = read_s + t.elapsed().as_secs_f64();
         if let Some(e) = &entry {
             let t = Instant::now();
             if let Some((geometry, notices)) = read_entry(e) {

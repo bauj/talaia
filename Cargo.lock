@@ -3263,6 +3263,15 @@ dependencies = [
  "talaia",
  "talaia-gdml",
  "talaia-root",
+ "talaia-tripoli",
+]
+
+[[package]]
+name = "talaia-tripoli"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "talaia",
 ]
 
 [[package]]

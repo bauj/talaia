@@ -22,6 +22,7 @@ pub struct OpenOptions {
 pub enum Reader {
     Gdml,
     Root,
+    Tripoli,
 }
 
 impl Reader {
@@ -29,6 +30,7 @@ impl Reader {
         match self {
             Reader::Gdml => "gdml",
             Reader::Root => "root",
+            Reader::Tripoli => "tripoli",
         }
     }
 
@@ -40,6 +42,8 @@ impl Reader {
             Some(Reader::Gdml)
         } else if name.ends_with(".json") {
             Some(Reader::Root)
+        } else if talaia_tripoli::is_tripoli_path(path) {
+            Some(Reader::Tripoli)
         } else {
             None
         }
@@ -110,13 +114,43 @@ pub fn open_with(
             })?;
             Ok((l, Reader::Root))
         }
+        Some(Reader::Tripoli) => {
+            let t = std::time::Instant::now();
+            let expanded = talaia_tripoli::read_expanded_text(path)?;
+            let read_s = t.elapsed().as_secs_f64();
+            let key = format!("tripoli {}", talaia_tripoli::READER_HASH);
+            let base_dir = path.parent();
+            let l = store.load_bytes_against(
+                path,
+                expanded.into_bytes(),
+                read_s,
+                &key,
+                |bytes, prev| {
+                    let doc = talaia_tripoli::read_str_with_base(&text(bytes)?, base_dir)
+                        .map_err(|e| at(&e))?;
+                    let (g, built) =
+                        talaia_tripoli::build_against(&doc, prev).map_err(|e| at(&e))?;
+                    let notices = doc
+                        .notices
+                        .iter()
+                        .map(|n| n.message.clone())
+                        .chain(built.into_iter().map(|n| n.message))
+                        .collect();
+                    Ok(Built {
+                        geometry: g,
+                        notices,
+                    })
+                },
+            )?;
+            Ok((l, Reader::Tripoli))
+        }
         None if is_root_file(path) => Err(format!(
             "{}: export it first with ROOT: {}",
             path.display(),
             export_command(path)
         )),
         None => Err(format!(
-            "{}: expected a .gdml file or a .talaia.json export",
+            "{}: expected a .gdml, .talaia.json, or .t4/.tripoli/.t4g file",
             path.display()
         )),
     }

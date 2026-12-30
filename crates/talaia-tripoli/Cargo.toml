@@ -1,0 +1,16 @@
+[package]
+name = "talaia-tripoli"
+description = "TRIPOLI-4 geometry and composition reader for talaia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+talaia = { path = "../talaia" }
+
+[build-dependencies]
+blake3 = "1.8.5"
+
+[lints]
+workspace = true

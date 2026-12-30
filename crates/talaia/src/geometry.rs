@@ -437,7 +437,19 @@ impl Builder {
                 let bb = self.solids[*b as usize].bbox.transformed(&tb.inverse());
                 Ok(match op {
                     BoolOp::Union => (Expr::Or(vec![ea, eb]), ba.union(&bb)),
-                    BoolOp::Intersection => (Expr::And(vec![ea, eb]), ba.intersect(&bb)),
+                    BoolOp::Intersection => {
+                        let e = Expr::And(vec![ea, eb]);
+                        let mut b = ba.intersect(&bb);
+                        if !(b.lo.iter().all(|x| x.is_finite())
+                            && b.hi.iter().all(|x| x.is_finite()))
+                        {
+                            let mut code = Vec::new();
+                            if expr::lower(&e, &mut code).is_ok() {
+                                b = crate::bbox::Bounder::new(&self.shapes).bound(&code, b);
+                            }
+                        }
+                        (e, b)
+                    }
                     BoolOp::Subtraction => (Expr::And(vec![ea, eb.not()]), ba),
                 })
             }

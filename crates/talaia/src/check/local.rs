@@ -1782,6 +1782,7 @@ fn solid_fix_candidates(
             );
         }
         Solid::HalfSpace { .. }
+        | Solid::SurfaceRegion { .. }
         | Solid::Unsupported { .. }
         | Solid::Transformed { .. }
         | Solid::Boolean { .. }

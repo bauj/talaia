@@ -12,6 +12,7 @@ blake3 = { version = "1.8.5", features = ["rayon"] }
 talaia = { path = "../talaia" }
 talaia-gdml = { path = "../talaia-gdml" }
 talaia-root = { path = "../talaia-root" }
+talaia-tripoli = { path = "../talaia-tripoli" }
 memmap2 = "0.9.11"
 
 [lints]

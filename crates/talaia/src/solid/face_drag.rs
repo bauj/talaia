@@ -1295,6 +1295,7 @@ pub fn apply_face_drag(
         }
 
         Solid::HalfSpace { .. }
+        | Solid::SurfaceRegion { .. }
         | Solid::Unsupported { .. }
         | Solid::Transformed { .. }
         | Solid::Boolean { .. }
