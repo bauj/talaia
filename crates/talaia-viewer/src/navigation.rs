@@ -9,6 +9,22 @@
 
 use crate::document::{Document, Where};
 
+fn background_zoom_depth(
+    orbit: &crate::camera::Orbit,
+    picked_box: Option<talaia::Aabb>,
+) -> f64 {
+    let eye = orbit.eye();
+    let fw = orbit.forward();
+    let min_bg = (0.01 * orbit.radius).max(1.0);
+    picked_box
+        .and_then(|b| {
+            let c = b.center();
+            let d = (0..3).map(|k| (c[k] - eye[k]) * fw[k]).sum::<f64>();
+            (d > 1e-3 && d.is_finite()).then_some(d)
+        })
+        .unwrap_or_else(|| orbit.state.distance.max(min_bg))
+}
+
 pub fn navigate_3d(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect, doc: &mut Document) {
     let mods = ui.input(|i| i.modifiers);
     let under = || match &doc.hovered {
@@ -60,19 +76,41 @@ pub fn navigate_3d(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect, d
     }
     let scroll = ui.input(|i| i.smooth_scroll_delta.y) as f64;
     if scroll != 0.0 {
-        let p = under().unwrap_or_else(|| {
-            // Over the background: along the cursor's ray, as far as the target.
-            let cam = doc.camera.clone();
-            match (cam, response.hover_pos()) {
-                (Some(cam), Some(pos)) => {
-                    let ppp = ui.ctx().pixels_per_point();
-                    let i = (((pos.x - rect.min.x) * ppp) as usize).min(cam.width - 1);
-                    let j = (((pos.y - rect.min.y) * ppp) as usize).min(cam.height - 1);
-                    cam.point(i, j, doc.orbit.state.distance)
+        let eye = doc.orbit.eye();
+        let fw = doc.orbit.forward();
+        let depth_of = |pt: talaia::Vec3| -> Option<f64> {
+            let d = (0..3).map(|k| (pt[k] - eye[k]) * fw[k]).sum::<f64>();
+            (d > 1e-3 && d.is_finite()).then_some(d)
+        };
+        let p = under()
+            .filter(|&pt| depth_of(pt).is_some())
+            .unwrap_or_else(|| {
+                // Over the background: intersect the cursor ray with a reference depth
+                // plane (the picked object's center if in front of the eye, else orbit
+                // distance floored relative to the scene radius so empty-space scrolling
+                // cannot collapse distance to 1e-3 mm and freeze zoom).
+                let ref_depth = background_zoom_depth(
+                    &doc.orbit,
+                    doc.picked.as_ref().and_then(|pk| pk.world_box),
+                );
+                let cam = doc.camera.clone();
+                match (cam, response.hover_pos()) {
+                    (Some(cam), Some(pos)) => {
+                        let ppp = ui.ctx().pixels_per_point();
+                        let i = (((pos.x - rect.min.x) * ppp) as usize).min(cam.width - 1);
+                        let j = (((pos.y - rect.min.y) * ppp) as usize).min(cam.height - 1);
+                        let dir = cam.direction(i, j);
+                        let cos_a = (0..3).map(|k| dir[k] * fw[k]).sum::<f64>();
+                        let t = if cos_a.abs() > 1e-3 {
+                            ref_depth / cos_a
+                        } else {
+                            ref_depth
+                        };
+                        cam.point(i, j, t)
+                    }
+                    _ => doc.orbit.state.target,
                 }
-                _ => doc.orbit.state.target,
-            }
-        });
+            });
         doc.orbit.towards(p, scroll);
     }
     if !ui.ctx().egui_wants_keyboard_input() {
@@ -96,5 +134,43 @@ pub fn navigate_3d(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect, d
             doc.orbit.fly(s * axes[0], s * axes[1], s * axes[2]);
             ui.ctx().request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::{CameraState, Orbit};
+    use talaia::Aabb;
+
+    #[test]
+    fn background_zoom_depth_uses_picked_box_and_never_collapses() {
+        let mut orbit = Orbit {
+            state: CameraState {
+                target: [0.0, 0.0, 0.0],
+                distance: 1e-3, // collapsed distance
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                fov_deg: 45.0,
+                ortho: false,
+            },
+            radius: 1000.0,
+        };
+        // No selection: floored at 1% of scene radius (10 mm), never 1e-3 mm.
+        assert!((background_zoom_depth(&orbit, None) - 10.0).abs() < 1e-9);
+
+        // With a selected object 500 mm in front of the eye, uses its center depth.
+        let picked = Aabb {
+            lo: [-510.0, -10.0, -10.0],
+            hi: [-490.0, 10.0, 10.0],
+        };
+        // Eye is at (+1e-3, 0, 0), forward is (-1, 0, 0), so x = -500 is ~500 mm ahead.
+        let d = background_zoom_depth(&orbit, Some(picked));
+        assert!((d - 500.001).abs() < 1e-6, "d={d}");
+
+        // If the selected object is behind the eye, falls back to the floored distance.
+        orbit.state.target = [-600.0, 0.0, 0.0];
+        let d_behind = background_zoom_depth(&orbit, Some(picked));
+        assert!((d_behind - 10.0).abs() < 1e-9, "d_behind={d_behind}");
     }
 }
