@@ -108,6 +108,33 @@ fn old_entries_go_beyond_the_budget() {
 }
 
 #[test]
+fn trim_evicts_old_pipeline_caches_beyond_budget() {
+    let d = scratch("pipelines");
+    let cache_dir = d.join("cache");
+    let pipelines_dir = cache_dir.join(PIPELINES);
+    fs::create_dir_all(&pipelines_dir).unwrap();
+
+    let old = pipelines_dir.join("old.bin");
+    let new = pipelines_dir.join("new.bin");
+    fs::write(&old, vec![1u8; 80]).unwrap();
+    fs::write(&new, vec![2u8; 80]).unwrap();
+    let old_time = SystemTime::now() - std::time::Duration::from_secs(60);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    let store = Store::at(&cache_dir, 100);
+    store.trim();
+
+    assert!(new.is_file(), "newest pipeline cache should be kept");
+    assert!(!old.exists(), "oldest pipeline cache should be evicted");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
 fn load_against_rebuilds_from_last_and_is_byte_identical_to_fresh() {
     let d = scratch("rebuild");
     let gdml = d.join("scene.gdml");

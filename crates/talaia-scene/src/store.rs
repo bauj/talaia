@@ -26,6 +26,8 @@ use talaia::saved::{ENGINE_HASH, FORMAT_VERSION};
 /// Default budget for all entries, in GB.
 const BUDGET_GB: f64 = 8.0;
 const EXT: &str = "talaia";
+/// Subdirectory under the cache root holding GPU shader pipeline caches (`*.bin`).
+pub const PIPELINES: &str = "pipelines";
 
 /// A geometry as a reader builds it, with what the reader had to say.
 pub struct Built {
@@ -237,8 +239,8 @@ impl Store {
 }
 
 impl Store {
-    /// Drop the least recently used entries and ROOT exports beyond the budget: they
-    /// share it.
+    /// Drop the least recently used entries, ROOT exports and GPU pipeline caches beyond
+    /// the budget: they share it.
     pub fn trim(&self) {
         self.trim_keeping(None);
     }
@@ -261,6 +263,7 @@ impl Store {
         };
         let mut entries = list(dir, EXT);
         entries.extend(list(&dir.join(crate::root_export::EXPORTS), "json"));
+        entries.extend(list(&dir.join(PIPELINES), "bin"));
         entries.sort_by_key(|e| std::cmp::Reverse(e.0));
         let mut used = 0u64;
         for (_, len, path) in entries {

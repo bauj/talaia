@@ -101,6 +101,7 @@ pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
     setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
         label: Some("talaia viewer"),
         required_limits: adapter.limits(),
+        required_features: adapter.features() & wgpu::Features::PIPELINE_CACHE,
         ..Default::default()
     });
     setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {

@@ -499,6 +499,8 @@ impl GpuGeometry {
             .replace("{{BVH_STACK}}", &sizes.bvh_stack.to_string())
             .replace("{{POOL_BINDINGS}}", &bindings)
             .replace("{{POOL_BODY}}", &body);
+        let shader_id = crate::device::shader_hash(&source);
+        let pipeline_cache = crate::device::load_pipeline_cache(gpu, shader_id);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("talaia-gpu"),
@@ -541,7 +543,7 @@ impl GpuGeometry {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: pipeline_cache.as_ref().map(|(c, _)| c),
             })
         };
         let trace_rays = pipeline("trace_rays");
@@ -551,6 +553,9 @@ impl GpuGeometry {
             return Err(Error::Gpu(format!(
                 "the GPU cannot compile the renderer: {e}"
             )));
+        }
+        if let Some((cache, path)) = &pipeline_cache {
+            crate::device::save_pipeline_cache(cache, path);
         }
         let level_entries_start: Vec<u32> = e.levels.iter().map(|l| l.entries.start).collect();
         let level_bvh_nodes_start: Vec<u32> = e.levels.iter().map(|l| l.bvh_root).collect();
@@ -610,6 +615,7 @@ impl GpuGeometry {
             plan,
             module,
             pipeline_layout,
+            pipeline_cache,
             entry_volume,
             entry_volume_buf,
             entry_last: e
@@ -825,6 +831,7 @@ impl GpuGeometry {
     /// constants (`CACHE_EXITS`, `ENTRY_BOUND`, `EXIT_BOUND`, `USE_OCTREE`, `MAX_LEAVES`,
     /// `MANY_DEEPEST`), for A/B runs in one process.
     pub fn set_constants(&mut self, gpu: &Gpu, constants: &[(&str, f64)]) {
+        let cache = self.pipeline_cache.as_ref().map(|(c, _)| c);
         let pipeline = |entry: &str| {
             gpu.device
                 .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -836,11 +843,14 @@ impl GpuGeometry {
                         constants,
                         ..Default::default()
                     },
-                    cache: None,
+                    cache,
                 })
         };
         self.trace_rays = pipeline("trace_rays");
         self.render = pipeline("render");
+        if let Some((cache, path)) = &self.pipeline_cache {
+            crate::device::save_pipeline_cache(cache, path);
+        }
     }
 }
 

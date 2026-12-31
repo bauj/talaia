@@ -68,7 +68,7 @@ impl Gpu {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("talaia"),
             required_limits: adapter.limits(),
-            required_features: adapter.features() & features,
+            required_features: adapter.features() & (features | wgpu::Features::PIPELINE_CACHE),
             ..Default::default()
         }))
         .map_err(|e| Error::Gpu(format!("cannot open {}: {e}", info.name)))?;
@@ -177,4 +177,201 @@ pub(crate) fn read_mapped(gpu: &Gpu, readback: &wgpu::Buffer) -> Result<Vec<u32>
     };
     readback.unmap();
     Ok(words)
+}
+
+/// Deterministic 64-bit FNV-1a hash of expanded WGSL source, stable across processes and
+/// Rust versions.
+pub(crate) fn shader_hash(source: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut h = OFFSET;
+    for &b in source.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(PRIME);
+    }
+    h
+}
+
+fn pipeline_cache_path_in(
+    cache_dir: &std::path::Path,
+    info: &wgpu::AdapterInfo,
+    shader_id: u64,
+) -> Option<std::path::PathBuf> {
+    let key = wgpu::util::pipeline_cache_key(info)?;
+    let safe_key: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(
+        cache_dir
+            .join(talaia_scene::store::PIPELINES)
+            .join(format!("{safe_key}_{shader_id:016x}.bin")),
+    )
+}
+
+pub(crate) fn pipeline_cache_path(
+    info: &wgpu::AdapterInfo,
+    shader_id: u64,
+) -> Option<std::path::PathBuf> {
+    let store = talaia_scene::Store::from_env();
+    let dir = store.dir()?;
+    pipeline_cache_path_in(dir, info, shader_id)
+}
+
+/// Load (or create an empty) disk-backed [`wgpu::PipelineCache`] for `shader_id` if the
+/// device supports [`wgpu::Features::PIPELINE_CACHE`] and caching is enabled.
+pub(crate) fn load_pipeline_cache(
+    gpu: &Gpu,
+    shader_id: u64,
+) -> Option<(wgpu::PipelineCache, std::path::PathBuf)> {
+    if !gpu
+        .device
+        .features()
+        .contains(wgpu::Features::PIPELINE_CACHE)
+    {
+        return None;
+    }
+    let path = pipeline_cache_path(&gpu.info, shader_id)?;
+    let data = std::fs::read(&path).ok();
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    // SAFETY: `data`, if present, was written by `PipelineCache::get_data` for this
+    // adapter key (`wgpu::util::pipeline_cache_key`), and `fallback: true` allows wgpu
+    // to discard stale, driver-mismatched, or corrupted bytes cleanly.
+    let cache = unsafe {
+        gpu.device
+            .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("talaia-pipeline-cache"),
+                data: data.as_deref(),
+                fallback: true,
+            })
+    };
+    if pollster::block_on(scope.pop()).is_some() {
+        return None;
+    }
+    Some((cache, path))
+}
+
+/// Persist `cache` atomically to `path` (best-effort; I/O failures are ignored).
+pub(crate) fn save_pipeline_cache(cache: &wgpu::PipelineCache, path: &std::path::Path) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let Some(bytes) = cache.get_data() else {
+        return;
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        // On Windows, `rename` fails when the destination exists; remove and retry once.
+        #[cfg(windows)]
+        let moved = std::fs::remove_file(path)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .is_ok();
+        #[cfg(not(windows))]
+        let moved = false;
+        if !moved {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_adapter(backend: wgpu::Backend) -> wgpu::AdapterInfo {
+        let mut info = wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, backend);
+        info.name = "Test GPU".into();
+        info.vendor = 0x1002;
+        info.device = 0x67df;
+        info
+    }
+
+    #[test]
+    fn shader_hash_is_deterministic_and_sensitive() {
+        let h1 = shader_hash("fn main() {}");
+        let h2 = shader_hash("fn main() {}");
+        let h3 = shader_hash("fn main() { let x = 1u; }");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn pipeline_cache_path_uses_adapter_key_and_backend() {
+        let dir = std::path::Path::new("/tmp/talaia-cache");
+        let vk = fake_adapter(wgpu::Backend::Vulkan);
+        let p = pipeline_cache_path_in(dir, &vk, 0x0123_4567_89ab_cdef).expect("vulkan key");
+        assert_eq!(
+            p,
+            dir.join("pipelines")
+                .join("wgpu_pipeline_cache_vulkan_4098_26591_0123456789abcdef.bin")
+        );
+
+        assert_eq!(
+            pipeline_cache_path_in(dir, &fake_adapter(wgpu::Backend::Metal), 1),
+            None
+        );
+        assert_eq!(
+            pipeline_cache_path_in(dir, &fake_adapter(wgpu::Backend::Dx12), 1),
+            None
+        );
+        assert_eq!(
+            pipeline_cache_path_in(dir, &fake_adapter(wgpu::Backend::Gl), 1),
+            None
+        );
+    }
+
+    #[test]
+    fn pipeline_cache_respects_env_vars() {
+        let vk = fake_adapter(wgpu::Backend::Vulkan);
+        let prev_cache = std::env::var_os("TALAIA_CACHE");
+        let prev_dir = std::env::var_os("TALAIA_CACHE_DIR");
+
+        // SAFETY: only test in this crate mutating `TALAIA_CACHE*`.
+        unsafe {
+            std::env::set_var("TALAIA_CACHE_DIR", "/custom/talaia-cache");
+            std::env::remove_var("TALAIA_CACHE");
+        }
+        let custom = pipeline_cache_path(&vk, 0x42).expect("custom cache dir");
+        assert_eq!(
+            custom,
+            std::path::PathBuf::from(
+                "/custom/talaia-cache/pipelines/wgpu_pipeline_cache_vulkan_4098_26591_0000000000000042.bin"
+            )
+        );
+
+        unsafe {
+            std::env::set_var("TALAIA_CACHE", "off");
+        }
+        assert_eq!(pipeline_cache_path(&vk, 0x42), None);
+
+        unsafe {
+            match prev_cache {
+                Some(v) => std::env::set_var("TALAIA_CACHE", v),
+                None => std::env::remove_var("TALAIA_CACHE"),
+            }
+            match prev_dir {
+                Some(v) => std::env::set_var("TALAIA_CACHE_DIR", v),
+                None => std::env::remove_var("TALAIA_CACHE_DIR"),
+            }
+        }
+    }
 }

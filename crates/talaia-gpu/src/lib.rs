@@ -113,6 +113,7 @@ pub struct GpuGeometry {
     /// Kept to rebuild the pipelines ([`GpuGeometry::set_constants`]).
     pub(crate) module: wgpu::ShaderModule,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
+    pub(crate) pipeline_cache: Option<(wgpu::PipelineCache, std::path::PathBuf)>,
     /// The export's per-entry data the decoding needs: volume, last placement and the
     /// length of each entry's chain.
     pub(crate) entry_volume: Vec<u32>,
