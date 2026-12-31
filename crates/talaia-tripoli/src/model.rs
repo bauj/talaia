@@ -5,6 +5,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::lexer::Span;
+
 /// A non-fatal notice emitted while reading or building a TRIPOLI-4 deck.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -115,11 +117,38 @@ pub enum Axis {
     Z,
 }
 
+/// Syntactic alias variant of a `TYPE` declaration needed for lossless write-back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TypeSyntax {
+    #[default]
+    Standard,
+    /// `CYLINDRE` / `CYLINDER`: second parameter is full height (`2 * half_height`).
+    CylinderFullHeight,
+    /// `HEXAG` / `HEX`: first parameter is apothem (`0.5 * diameter`), no `theta_deg`.
+    HexaApothem,
+}
+
+/// Source spans for a `TYPE` declaration, used for lossless byte-span patching.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TypeSpans {
+    /// Span covering the full `TYPE <id> <kw> <params...>` declaration.
+    pub decl: Span,
+    /// Span of the `<id>` token.
+    pub id: Span,
+    /// Span of the shape keyword token.
+    pub keyword: Span,
+    /// Spans of the numeric parameters in source order.
+    pub params: Vec<Span>,
+    /// Syntactic alias variant (`Standard`, `CylinderFullHeight`, `HexaApothem`).
+    pub syntax: TypeSyntax,
+}
+
 /// A `TYPE` combinatorial shape template (§7.4).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShapeType {
     pub id: i64,
     pub kind: ShapeTypeKind,
+    pub spans: TypeSpans,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -251,6 +280,21 @@ pub enum VolumeBody {
     },
 }
 
+/// Source spans for a `VOLU ... COMBI` declaration, used for lossless write-back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CombiVolSpans {
+    /// Span of the `<type_id>` token after `COMBI`.
+    pub type_id: Span,
+    /// Spans of the `[x, y, z]` coordinate tokens, or `None` if shorthand omitted them.
+    pub center: Option<[Span; 3]>,
+    /// Zero-width span right after `type_id` where ` x y z` can be inserted for shorthand `VOLU`s.
+    pub center_insert: Span,
+    /// Span of the cone height token when `type_id` is a `CONE`.
+    pub cone_height: Option<Span>,
+    /// Span of the `V_ORIGIN` target volume ID token, if present.
+    pub v_origin_id: Option<Span>,
+}
+
 /// A `VOLU` declaration (§7.3.6).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Volume {
@@ -263,6 +307,7 @@ pub struct Volume {
     pub smash: Vec<i64>,
     pub fictive: bool,
     pub vol_except: bool,
+    pub combi_spans: Option<CombiVolSpans>,
 }
 
 /// `COPY vol X Y Z PLUS inc ... ENDC` (§7.11).
@@ -272,10 +317,11 @@ pub struct CopyDirective {
     pub copies: Vec<CopyTarget>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CopyTarget {
     pub center: [f64; 3],
     pub increment: i64,
+    pub center_spans: [Span; 3],
 }
 
 /// A material composition from `COMPOSITION` (Ch. 10).

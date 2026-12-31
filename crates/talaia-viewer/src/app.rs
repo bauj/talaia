@@ -309,10 +309,7 @@ impl ViewerApp {
         let (label, exts): (&str, &[&str]) = match doc.reader {
             talaia_scene::open::Reader::Gdml => ("GDML files", &["gdml"]),
             talaia_scene::open::Reader::Root => ("Talaia ROOT edit lists", &["json"]),
-            talaia_scene::open::Reader::Tripoli => {
-                self.say("Tripoli-4 write-back is not supported yet (read-only)".to_string());
-                return;
-            }
+            talaia_scene::open::Reader::Tripoli => ("TRIPOLI-4 files", &["t4", "tripoli", "t4g"]),
         };
         let mut dialog = rfd::FileDialog::new().add_filter(label, exts);
         if let Some(dir) = def.parent()
@@ -966,9 +963,9 @@ impl ViewerApp {
                     ui.horizontal(|ui| {
                         let plural = if n == 1 { "" } else { "s" };
                         let suffix = match doc.reader {
-                            talaia_scene::open::Reader::Gdml => "",
+                            talaia_scene::open::Reader::Gdml
+                            | talaia_scene::open::Reader::Tripoli => "",
                             talaia_scene::open::Reader::Root => " (writes .edits.json)",
-                            talaia_scene::open::Reader::Tripoli => " (read-only)",
                         };
                         ui.colored_label(
                             egui::Color32::from_rgb(255, 214, 128),

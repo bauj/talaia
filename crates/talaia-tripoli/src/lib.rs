@@ -10,15 +10,23 @@ pub mod lexer;
 pub mod materials;
 pub mod model;
 pub mod parser;
+pub mod write;
 
 use std::path::Path;
 
 pub use build::{BuildNotice, build, build_against};
-pub use lexer::{is_tripoli_bytes, is_tripoli_path, read_expanded_text};
+pub use lexer::{
+    SourceFile, SourceMap, Span, is_tripoli_bytes, is_tripoli_path, read_expanded_text,
+    tokenize_with_includes,
+};
 pub use model::{
-    Axis, Composition, CompositionKind, CopyDirective, CopyTarget, Document, GeomComp,
-    LatticeKind, LowerCellLevel, Notice, OriginRef, ShapeType, ShapeTypeKind, Surface, SurfaceKind,
-    SurfaceTransform, VolOp, Volume, VolumeBody,
+    Axis, CombiVolSpans, Composition, CompositionKind, CopyDirective, CopyTarget, Document,
+    GeomComp, LatticeKind, LowerCellLevel, Notice, OriginRef, ShapeType, ShapeTypeKind, Surface,
+    SurfaceKind, SurfaceTransform, TypeSpans, TypeSyntax, VolOp, Volume, VolumeBody,
+};
+pub use write::{
+    PatchedDeck, PatchedFile, TripoliEdit, apply_edits, apply_edits_file, apply_edits_str,
+    save_as, save_in_place,
 };
 
 /// Digest of this build of the reader (`build.rs`), carried in disk cache keys beside
@@ -27,8 +35,7 @@ pub const READER_HASH: &str = env!("TALAIA_SOURCE_HASH");
 
 /// Read and parse a TRIPOLI-4 input file from disk, expanding any `FILE` includes.
 pub fn read_file(path: &Path) -> Result<Document, String> {
-    let expanded = read_expanded_text(path)?;
-    let toks = lexer::tokenize_str(&expanded)?;
+    let (_source_map, toks) = lexer::tokenize_with_includes(path)?;
     parser::parse_tokens(&toks, path.parent())
 }
 

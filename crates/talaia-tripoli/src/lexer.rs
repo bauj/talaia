@@ -9,15 +9,65 @@
 //! references when a base directory is provided.
 
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 const MAX_INCLUDE_DEPTH: usize = 16;
 
-/// A single lexical token with its 1-based line number (for diagnostics).
+/// Byte span within a specific file in a [`SourceMap`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub file_id: usize,
+    pub range: Range<usize>,
+}
+
+impl Span {
+    pub fn new(file_id: usize, range: Range<usize>) -> Self {
+        Self { file_id, range }
+    }
+}
+
+/// One raw source file tracked in a [`SourceMap`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceFile {
+    pub path: Option<PathBuf>,
+    pub text: String,
+}
+
+/// Collection of raw source files (root file at `file_id == 0`, followed by any `FILE` includes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceMap {
+    pub files: Vec<SourceFile>,
+}
+
+impl SourceMap {
+    pub fn add_file(&mut self, path: Option<PathBuf>, text: String) -> usize {
+        let id = self.files.len();
+        self.files.push(SourceFile { path, text });
+        id
+    }
+
+    pub fn file(&self, id: usize) -> &SourceFile {
+        &self.files[id]
+    }
+
+    pub fn slice(&self, span: &Span) -> &str {
+        &self.files[span.file_id].text[span.range.clone()]
+    }
+
+    pub fn from_str_source(text: impl Into<String>) -> Self {
+        let mut sm = Self::default();
+        sm.add_file(None, text.into());
+        sm
+    }
+}
+
+/// A single lexical token with its 1-based line number and exact byte span in raw source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub text: String,
     pub line: usize,
+    pub span: Span,
 }
 
 /// Strip nested `/* ... */` block comments and `// ...` line comments while preserving
@@ -71,35 +121,100 @@ pub fn strip_c_comments(src: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Tokenize a comment-free string, stripping `COMMENT ... COMMENT` blocks (§6.1.1).
-pub fn tokenize_str(src: &str) -> Result<Vec<Token>, String> {
-    let cleaned = strip_c_comments(src)?;
+/// Tokenize a raw source string for `file_id`, preserving exact byte spans in `src` while
+/// skipping nested `/* ... */` comments, `// ...` line comments, and `COMMENT ... COMMENT`
+/// blocks (§6.1).
+pub fn tokenize_file(src: &str, file_id: usize) -> Result<Vec<Token>, String> {
+    let bytes = src.as_bytes();
     let mut tokens = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut depth = 0usize;
     let mut in_comment_block = false;
     let mut comment_start_line = 0usize;
 
-    for (idx, raw_line) in cleaned.lines().enumerate() {
-        let line = idx + 1;
-        for raw_tok in raw_line.split_whitespace() {
-            let text = raw_tok.trim_end_matches(';');
-            if text.is_empty() {
-                continue;
-            }
-            if text == "COMMENT" {
-                if !in_comment_block {
-                    comment_start_line = line;
-                }
-                in_comment_block = !in_comment_block;
-                continue;
-            }
-            if in_comment_block {
-                continue;
-            }
-            tokens.push(Token {
-                text: text.to_string(),
-                line,
-            });
+    while i < bytes.len() {
+        // Handle nested `/* ... */` block comments.
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+            continue;
         }
+        if depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Handle `// ...` line comments.
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Skip whitespace while tracking 1-based line numbers.
+        let ch = src[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            if ch == '\n' {
+                line += 1;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Scan one token up to whitespace, `/*`, or `//`.
+        let tok_start = i;
+        let tok_line = line;
+        while i < bytes.len() {
+            if i + 1 < bytes.len()
+                && bytes[i] == b'/'
+                && (bytes[i + 1] == b'*' || bytes[i + 1] == b'/')
+            {
+                break;
+            }
+            let c = src[i..].chars().next().unwrap();
+            if c.is_whitespace() {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        let raw_tok = &src[tok_start..i];
+        let trimmed = raw_tok.trim_end_matches(';');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tok_end = tok_start + trimmed.len();
+        if trimmed == "COMMENT" {
+            if !in_comment_block {
+                comment_start_line = tok_line;
+            }
+            in_comment_block = !in_comment_block;
+            continue;
+        }
+        if in_comment_block {
+            continue;
+        }
+        tokens.push(Token {
+            text: trimmed.to_string(),
+            line: tok_line,
+            span: Span::new(file_id, tok_start..tok_end),
+        });
+    }
+
+    if depth > 0 {
+        return Err(format!(
+            "unterminated /* comment (still open at line {line})"
+        ));
     }
     if in_comment_block {
         return Err(format!(
@@ -107,6 +222,84 @@ pub fn tokenize_str(src: &str) -> Result<Vec<Token>, String> {
         ));
     }
     Ok(tokens)
+}
+
+/// Tokenize a string as `file_id == 0`, preserving exact byte spans in `src`.
+pub fn tokenize_str(src: &str) -> Result<Vec<Token>, String> {
+    tokenize_file(src, 0)
+}
+
+/// Tokenize `path` and recursively expand command-level `FILE <path>` includes (§6.2),
+/// returning a [`SourceMap`] holding every raw source file and the unified token stream
+/// with exact `(file_id, byte_range)` spans.
+pub fn tokenize_with_includes(path: &Path) -> Result<(SourceMap, Vec<Token>), String> {
+    let mut source_map = SourceMap::default();
+    let mut tokens = Vec::new();
+    let mut stack = Vec::new();
+    tokenize_file_rec(path, &mut source_map, &mut tokens, &mut stack)?;
+    Ok((source_map, tokens))
+}
+
+fn tokenize_file_rec(
+    path: &Path,
+    source_map: &mut SourceMap,
+    out_tokens: &mut Vec<Token>,
+    stack: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if stack.len() >= MAX_INCLUDE_DEPTH {
+        return Err(format!(
+            "FILE include depth exceeded ({MAX_INCLUDE_DEPTH}) at {}",
+            path.display()
+        ));
+    }
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if stack.contains(&canon) {
+        return Err(format!("cyclic FILE include involving {}", path.display()));
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_id = source_map.add_file(Some(path.to_path_buf()), raw);
+    let file_toks = tokenize_file(&source_map.file(file_id).text, file_id)?;
+
+    stack.push(canon);
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut in_composition = false;
+    let mut in_graph = false;
+
+    let mut idx = 0usize;
+    while idx < file_toks.len() {
+        // Group consecutive tokens on the same source line.
+        let line = file_toks[idx].line;
+        let line_start = idx;
+        while idx < file_toks.len() && file_toks[idx].line == line {
+            idx += 1;
+        }
+        let line_toks = &file_toks[line_start..idx];
+        let first = line_toks[0].text.to_ascii_uppercase();
+        if first == "COMPOSITION" {
+            in_composition = true;
+        } else if first == "END_COMPOSITION" || first == "END_COMPO" {
+            in_composition = false;
+        } else if first == "GRAPH" {
+            in_graph = true;
+        } else if matches!(
+            first.as_str(),
+            "ENDGEOM" | "ENDG" | "END_GEOMETRY" | "FIN_GEOM" | "VOLU" | "SURF" | "TYPE" | "COLOR"
+        ) {
+            in_graph = false;
+        }
+
+        // Command-level `FILE <path>` (§6.2): outside COMPOSITION and GRAPH.
+        if !in_composition && !in_graph && first == "FILE" && line_toks.len() == 2 {
+            let inc_path = resolve_include(base_dir, &line_toks[1].text);
+            tokenize_file_rec(&inc_path, source_map, out_tokens, stack)?;
+            continue;
+        }
+
+        out_tokens.extend_from_slice(line_toks);
+    }
+
+    stack.pop();
+    Ok(())
 }
 
 /// Read `path` and recursively splice any command-level `FILE <path>` includes (§6.2)

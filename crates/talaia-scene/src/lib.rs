@@ -16,3 +16,5 @@ pub use rule::Rule;
 pub use store::Store;
 pub use talaia_gdml::write as gdml_write;
 pub use talaia_root::edits as root_edits;
+pub use talaia_tripoli as tripoli;
+pub use talaia_tripoli::write as tripoli_write;

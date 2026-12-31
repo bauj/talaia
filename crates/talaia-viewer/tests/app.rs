@@ -1985,3 +1985,121 @@ fn inspector_path_context_menu_isolates_ancestor() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tripoli_save_and_save_as_syncs_smash_holes() {
+    let _g = serial();
+    let dir = std::env::temp_dir().join(format!(
+        "talaia-app-tripoli-save-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let t4_path = dir.join("reactor.t4");
+    std::fs::write(
+        &t4_path,
+        r#"/* Header comment preserved */
+GEOMETRY
+  TYPE 1 BOX 20 20 20
+  TYPE 2 SPHERE 1
+  VOLU 1 COMBI 1 0 0 0 NAME Host ENDV
+  VOLU 2 COMBI 2 0 0 0 SMASH 1 1 NAME Pin ENDV
+ENDGEOM
+"#,
+    )
+    .unwrap();
+
+    let open_path = t4_path.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 720.0))
+        .build_eframe(move |cc| {
+            ViewerApp::new(
+                cc,
+                Some(open_path.clone()),
+                BackendChoice::Cpu,
+                DevOptions::default(),
+            )
+        });
+    step_until(&mut h, "reactor.t4 to load", |a| {
+        a.document().is_some_and(|d| !d.busy() && d.camera.is_some()) || a.error().is_some()
+    });
+    assert!(h.state().error().is_none(), "{:?}", h.state().error());
+
+    // Find Pin placement (copy_number == 2) in World and shift it +20 mm (+2 cm) along X.
+    let pin_p = {
+        let doc = h.state().document().unwrap();
+        let w = doc.g.world;
+        doc.g.volumes[w as usize]
+            .placements
+            .clone()
+            .find(|&p| doc.g.placements[p as usize].copy_number == 2)
+            .expect("Pin placement")
+    };
+    let moved_tf = talaia::Affine::IDENTITY.with_mother_translation([20.0, 0.0, 0.0]);
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .set_placement_transform(pin_p, moved_tf);
+    h.run_steps(2);
+    assert!(h.state().document().unwrap().is_dirty());
+
+    // Save in place.
+    let saved = h
+        .state_mut()
+        .document_mut()
+        .unwrap()
+        .save_geometry(None)
+        .unwrap();
+    assert_eq!(saved, t4_path);
+    assert!(!h.state().document().unwrap().is_dirty());
+
+    let text = std::fs::read_to_string(&t4_path).unwrap();
+    assert!(text.contains("/* Header comment preserved */"));
+    assert!(text.contains("VOLU 2 COMBI 2 2 0 0 SMASH 1 1 NAME Pin ENDV"));
+
+    // Verify immediate SMASH hole sync in the rebuilt viewer geometry:
+    // (0, 0, 0) is now Host (no stale hole) and (20, 0, 0) is Pin!
+    {
+        let doc = h.state().document().unwrap();
+        let host_v = doc.g.volumes.iter().position(|v| v.name == "Host").unwrap() as u32;
+        let pin_v = doc.g.volumes.iter().position(|v| v.name == "Pin").unwrap() as u32;
+        assert_eq!(
+            doc.g.locate_point([0.0, 0.0, 0.0]).volume(&doc.g),
+            Some(host_v)
+        );
+        assert_eq!(
+            doc.g.locate_point([20.0, 0.0, 0.0]).volume(&doc.g),
+            Some(pin_v)
+        );
+    }
+
+    // Second edit + Save As: shift Pin another +10 mm (+1 cm) -> total x = 3 cm (no double-counting).
+    let pin_p2 = {
+        let doc = h.state().document().unwrap();
+        let w = doc.g.world;
+        doc.g.volumes[w as usize]
+            .placements
+            .clone()
+            .find(|&p| doc.g.placements[p as usize].copy_number == 2)
+            .expect("Pin placement after rebuild")
+    };
+    let moved_tf2 = talaia::Affine::IDENTITY.with_mother_translation([10.0, 0.0, 0.0]);
+    h.state_mut()
+        .document_mut()
+        .unwrap()
+        .set_placement_transform(pin_p2, moved_tf2);
+    h.run_steps(2);
+
+    let save_as_path = dir.join("reactor_v2.t4");
+    let saved2 = h
+        .state_mut()
+        .document_mut()
+        .unwrap()
+        .save_geometry(Some(save_as_path.clone()))
+        .unwrap();
+    assert_eq!(saved2, save_as_path);
+    let text2 = std::fs::read_to_string(&save_as_path).unwrap();
+    assert!(text2.contains("VOLU 2 COMBI 2 3 0 0 SMASH 1 1 NAME Pin ENDV"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

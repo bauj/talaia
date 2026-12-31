@@ -22,6 +22,7 @@ use talaia_scene::root_edits::{
     ClonedSolid, ClonedVolume, EditFile, RootEdit, RootMatrix, RootSolid, UniqueStep,
 };
 use talaia_scene::rule::Matcher;
+use talaia_scene::tripoli_write::{self, TripoliEdit};
 use talaia_scene::{CompiledHiding, Rule};
 
 use crate::camera::Orbit;
@@ -1923,6 +1924,7 @@ impl Document {
         if self.face_draft.is_some() {
             self.commit_face_drag(None);
         }
+        let is_save_as = dest.is_some();
         let target = dest.unwrap_or_else(|| self.default_save_path());
         let active: Vec<&GeomEdit> = self
             .undo_order
@@ -1935,7 +1937,86 @@ impl Document {
 
         match self.reader {
             Reader::Tripoli => {
-                return Err("Tripoli-4 write-back is not supported yet (read-only)".into());
+                let mut tripoli_edits = Vec::with_capacity(active.len());
+                for e in &active {
+                    match e {
+                        GeomEdit::MakeUnique { .. } => {
+                            tripoli_edits.push(TripoliEdit::MakeUnique);
+                        }
+                        GeomEdit::MovePlacement {
+                            mother_name,
+                            copy_number,
+                            after,
+                            ..
+                        } => {
+                            tripoli_edits.push(TripoliEdit::SetPlacement {
+                                mother: mother_name.clone(),
+                                copy_number: *copy_number,
+                                transform: **after,
+                            });
+                        }
+                        GeomEdit::EditSolid {
+                            solid_name, after, ..
+                        } => {
+                            tripoli_edits.push(TripoliEdit::SetSolid {
+                                solid: solid_name.clone(),
+                                value: (**after).clone(),
+                            });
+                        }
+                        GeomEdit::EditFace {
+                            solid_name,
+                            after_solid,
+                            placement,
+                            mother_name,
+                            copy_number,
+                            after_tf,
+                            ..
+                        } => {
+                            tripoli_edits.push(TripoliEdit::SetSolid {
+                                solid: solid_name.clone(),
+                                value: (**after_solid).clone(),
+                            });
+                            if placement.is_some()
+                                && let Some(tf) = after_tf
+                            {
+                                tripoli_edits.push(TripoliEdit::SetPlacement {
+                                    mother: mother_name.clone(),
+                                    copy_number: *copy_number,
+                                    transform: **tf,
+                                });
+                            }
+                        }
+                    }
+                }
+                let patched = tripoli_write::apply_edits_file(&self.path, &tripoli_edits)?;
+                if is_save_as {
+                    tripoli_write::save_as(&patched, &target)?;
+                    self.path = target.clone();
+                    self.messages
+                        .push(format!("saved TRIPOLI-4 to {}", target.display()));
+                } else {
+                    let written = tripoli_write::save_in_place(&patched, &self.path)?;
+                    if written.len() == 1 {
+                        self.messages
+                            .push(format!("saved TRIPOLI-4 to {}", written[0].display()));
+                    } else {
+                        self.messages.push(format!(
+                            "saved TRIPOLI-4 ({} files updated)",
+                            written.len()
+                        ));
+                    }
+                }
+                // Rebuild Geometry from the patched .t4 so SMASH holes and placements sync immediately.
+                let t4_doc = talaia_scene::tripoli::read_file(&target)?;
+                let (rebuilt, _notices) =
+                    talaia_scene::tripoli::build_against(&t4_doc, Some(&self.saved_g))?;
+                let rebuilt = Arc::new(rebuilt);
+                self.picked = None;
+                self.hovered = None;
+                self.swap_geometry_full(rebuilt.clone(), None);
+                self.saved_g = rebuilt;
+                self.undo_order.retain(|e| matches!(e, UndoEntry::Scene));
+                self.redo_order.retain(|e| matches!(e, UndoEntry::Scene));
             }
             Reader::Gdml => {
                 if self.base_gdml_source.is_none() {

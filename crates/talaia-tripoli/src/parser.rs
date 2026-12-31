@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::lexer::{Token, resolve_include, tokenize_str};
+use crate::lexer::{Span, Token, resolve_include, tokenize_str};
 use crate::model::*;
 
 struct Cursor<'a> {
@@ -52,13 +52,19 @@ impl<'a> Cursor<'a> {
         format!("line {}: {}", self.line(), msg.into())
     }
 
-    fn next_i64(&mut self, ctx: &str) -> Result<i64, String> {
+    fn next_i64_spanned(&mut self, ctx: &str) -> Result<(i64, Span), String> {
         let Some(t) = self.next() else {
             return Err(self.err(format!("{ctx}: unexpected end of input")));
         };
-        t.text
+        let v = t
+            .text
             .parse::<i64>()
-            .map_err(|_| format!("line {}: {ctx}: expected integer, got `{}`", t.line, t.text))
+            .map_err(|_| format!("line {}: {ctx}: expected integer, got `{}`", t.line, t.text))?;
+        Ok((v, t.span.clone()))
+    }
+
+    fn next_i64(&mut self, ctx: &str) -> Result<i64, String> {
+        self.next_i64_spanned(ctx).map(|(v, _)| v)
     }
 
     fn next_usize(&mut self, ctx: &str) -> Result<usize, String> {
@@ -73,20 +79,28 @@ impl<'a> Cursor<'a> {
         })
     }
 
-    fn next_f64(&mut self, ctx: &str) -> Result<f64, String> {
+    fn next_f64_spanned(&mut self, ctx: &str) -> Result<(f64, Span), String> {
         let Some(t) = self.next() else {
             return Err(self.err(format!("{ctx}: unexpected end of input")));
         };
-        parse_f64(&t.text)
-            .ok_or_else(|| format!("line {}: {ctx}: expected number, got `{}`", t.line, t.text))
+        let v = parse_f64(&t.text)
+            .ok_or_else(|| format!("line {}: {ctx}: expected number, got `{}`", t.line, t.text))?;
+        Ok((v, t.span.clone()))
+    }
+
+    fn next_f64(&mut self, ctx: &str) -> Result<f64, String> {
+        self.next_f64_spanned(ctx).map(|(v, _)| v)
+    }
+
+    fn next_vec3_spanned(&mut self, ctx: &str) -> Result<([f64; 3], [Span; 3]), String> {
+        let (x, sx) = self.next_f64_spanned(ctx)?;
+        let (y, sy) = self.next_f64_spanned(ctx)?;
+        let (z, sz) = self.next_f64_spanned(ctx)?;
+        Ok(([x, y, z], [sx, sy, sz]))
     }
 
     fn next_vec3(&mut self, ctx: &str) -> Result<[f64; 3], String> {
-        Ok([
-            self.next_f64(ctx)?,
-            self.next_f64(ctx)?,
-            self.next_f64(ctx)?,
-        ])
+        self.next_vec3_spanned(ctx).map(|(v, _)| v)
     }
 
     fn next_ivec3(&mut self, ctx: &str) -> Result<[i64; 3], String> {
@@ -273,6 +287,7 @@ pub fn parse_tokens(toks: &[Token], base_dir: Option<&Path>) -> Result<Document,
                     smash: Vec::new(),
                     fictive: false,
                     vol_except: false,
+                    combi_spans: None,
                 });
             }
         }
@@ -393,7 +408,7 @@ fn parse_geometry(cur: &mut Cursor<'_>, doc: &mut Document) -> Result<(), String
                 doc.surfaces.insert(surf.id, surf);
             }
             "TYPE" => {
-                let st = parse_type(cur)?;
+                let st = parse_type(cur, t.span.clone())?;
                 doc.types.insert(st.id, st);
             }
             "VOLU" => {
@@ -583,76 +598,109 @@ fn parse_surf(cur: &mut Cursor<'_>) -> Result<Surface, String> {
     })
 }
 
-fn parse_type(cur: &mut Cursor<'_>) -> Result<ShapeType, String> {
-    let id = cur.next_i64("TYPE id")?;
+fn parse_type(cur: &mut Cursor<'_>, type_kw_span: Span) -> Result<ShapeType, String> {
+    let (id, id_span) = cur.next_i64_spanned("TYPE id")?;
     let Some(kt) = cur.next() else {
         return Err(cur.err(format!("TYPE {id} missing shape keyword")));
     };
+    let kw_span = kt.span.clone();
     let k = kt.text.to_ascii_uppercase();
     let ctx = format!("TYPE {id} {k}");
+    let mut params = Vec::new();
+    let mut syntax = TypeSyntax::Standard;
     let kind = match k.as_str() {
-        "SPHERE" => ShapeTypeKind::Sphere {
-            radius: cur.next_f64(&ctx)?,
-        },
-        "BOX" | "BOITE" => ShapeTypeKind::Box {
-            hx: cur.next_f64(&ctx)?,
-            hy: cur.next_f64(&ctx)?,
-            hz: cur.next_f64(&ctx)?,
-        },
+        "SPHERE" => {
+            let (radius, sr) = cur.next_f64_spanned(&ctx)?;
+            params.push(sr);
+            ShapeTypeKind::Sphere { radius }
+        }
+        "BOX" | "BOITE" => {
+            let (hx, sx) = cur.next_f64_spanned(&ctx)?;
+            let (hy, sy) = cur.next_f64_spanned(&ctx)?;
+            let (hz, sz) = cur.next_f64_spanned(&ctx)?;
+            params.extend([sx, sy, sz]);
+            ShapeTypeKind::Box { hx, hy, hz }
+        }
         "CYLX" | "CYLY" | "CYLZ" => {
             let axis = match k.as_str() {
                 "CYLX" => Axis::X,
                 "CYLY" => Axis::Y,
                 _ => Axis::Z,
             };
+            let (radius, sr) = cur.next_f64_spanned(&ctx)?;
+            let (half_height, sh) = cur.next_f64_spanned(&ctx)?;
+            params.extend([sr, sh]);
             ShapeTypeKind::CylAxis {
                 axis,
-                radius: cur.next_f64(&ctx)?,
-                half_height: cur.next_f64(&ctx)?,
+                radius,
+                half_height,
             }
         }
-        "CYL" => ShapeTypeKind::Cyl {
-            radius: cur.next_f64(&ctx)?,
-            half_height: cur.next_f64(&ctx)?,
-            axis: cur.next_vec3(&ctx)?,
-        },
+        "CYL" => {
+            let (radius, sr) = cur.next_f64_spanned(&ctx)?;
+            let (half_height, sh) = cur.next_f64_spanned(&ctx)?;
+            let (axis, sa) = cur.next_vec3_spanned(&ctx)?;
+            params.extend([sr, sh]);
+            params.extend(sa);
+            ShapeTypeKind::Cyl {
+                radius,
+                half_height,
+                axis,
+            }
+        }
         "CYLINDRE" | "CYLINDER" => {
             // Legacy alias: radius, full height (converted to half_height).
-            let radius = cur.next_f64(&ctx)?;
-            let full_h = cur.next_f64(&ctx)?;
+            syntax = TypeSyntax::CylinderFullHeight;
+            let (radius, sr) = cur.next_f64_spanned(&ctx)?;
+            let (full_h, sh) = cur.next_f64_spanned(&ctx)?;
+            params.extend([sr, sh]);
             ShapeTypeKind::CylAxis {
                 axis: Axis::Z,
                 radius,
                 half_height: 0.5 * full_h,
             }
         }
-        "CONE" => ShapeTypeKind::Cone {
-            theta_deg: cur.next_f64(&ctx)?,
-            axis: cur.next_vec3(&ctx)?,
-        },
-        "PARALLELEPIPEDE" => ShapeTypeKind::Parallelepiped {
-            lengths: cur.next_vec3(&ctx)?,
-            u: cur.next_vec3(&ctx)?,
-            v: cur.next_vec3(&ctx)?,
-            w: cur.next_vec3(&ctx)?,
-        },
+        "CONE" => {
+            let (theta_deg, st) = cur.next_f64_spanned(&ctx)?;
+            let (axis, sa) = cur.next_vec3_spanned(&ctx)?;
+            params.push(st);
+            params.extend(sa);
+            ShapeTypeKind::Cone { theta_deg, axis }
+        }
+        "PARALLELEPIPEDE" => {
+            let (lengths, sl) = cur.next_vec3_spanned(&ctx)?;
+            let (u, su) = cur.next_vec3_spanned(&ctx)?;
+            let (v, sv) = cur.next_vec3_spanned(&ctx)?;
+            let (w, sw) = cur.next_vec3_spanned(&ctx)?;
+            params.extend(sl);
+            params.extend(su);
+            params.extend(sv);
+            params.extend(sw);
+            ShapeTypeKind::Parallelepiped { lengths, u, v, w }
+        }
         "HEXAX" | "HEXAY" | "HEXAZ" => {
             let axis = match k.as_str() {
                 "HEXAX" => Axis::X,
                 "HEXAY" => Axis::Y,
                 _ => Axis::Z,
             };
+            let (diameter, sd) = cur.next_f64_spanned(&ctx)?;
+            let (height, sh) = cur.next_f64_spanned(&ctx)?;
+            let (theta_deg, st) = cur.next_f64_spanned(&ctx)?;
+            params.extend([sd, sh, st]);
             ShapeTypeKind::Hexa {
                 axis,
-                diameter: cur.next_f64(&ctx)?,
-                height: cur.next_f64(&ctx)?,
-                theta_deg: cur.next_f64(&ctx)?,
+                diameter,
+                height,
+                theta_deg,
             }
         }
         "HEXAG" | "HEX" => {
             // Legacy alias: apothem r, height.
-            let r = cur.next_f64(&ctx)?;
-            let height = cur.next_f64(&ctx)?;
+            syntax = TypeSyntax::HexaApothem;
+            let (r, sr) = cur.next_f64_spanned(&ctx)?;
+            let (height, sh) = cur.next_f64_spanned(&ctx)?;
+            params.extend([sr, sh]);
             ShapeTypeKind::Hexa {
                 axis: Axis::Z,
                 diameter: 2.0 * r,
@@ -660,16 +708,24 @@ fn parse_type(cur: &mut Cursor<'_>) -> Result<ShapeType, String> {
                 theta_deg: 0.0,
             }
         }
-        "TORUS" => ShapeTypeKind::Torus {
-            axis: cur.next_vec3(&ctx)?,
-            r_major: cur.next_f64(&ctx)?,
-            r_minor: cur.next_f64(&ctx)?,
-        },
+        "TORUS" => {
+            let (axis, sa) = cur.next_vec3_spanned(&ctx)?;
+            let (r_major, smaj) = cur.next_f64_spanned(&ctx)?;
+            let (r_minor, smin) = cur.next_f64_spanned(&ctx)?;
+            params.extend(sa);
+            params.extend([smaj, smin]);
+            ShapeTypeKind::Torus {
+                axis,
+                r_major,
+                r_minor,
+            }
+        }
         "COMBI" => {
             let mut ints = Vec::new();
             while let Some(t) = cur.peek() {
                 if let Ok(v) = t.text.parse::<i64>() {
                     ints.push(v);
+                    params.push(t.span.clone());
                     cur.next();
                 } else {
                     break;
@@ -689,7 +745,21 @@ fn parse_type(cur: &mut Cursor<'_>) -> Result<ShapeType, String> {
             ));
         }
     };
-    Ok(ShapeType { id, kind })
+    let decl_end = params
+        .last()
+        .map_or(kw_span.range.end, |s| s.range.end);
+    let decl = Span::new(type_kw_span.file_id, type_kw_span.range.start..decl_end);
+    Ok(ShapeType {
+        id,
+        kind,
+        spans: TypeSpans {
+            decl,
+            id: id_span,
+            keyword: kw_span,
+            params,
+            syntax,
+        },
+    })
 }
 
 fn parse_volu(cur: &mut Cursor<'_>, doc: &Document) -> Result<Volume, String> {
@@ -700,24 +770,39 @@ fn parse_volu(cur: &mut Cursor<'_>, doc: &Document) -> Result<Volume, String> {
     let mode = mt.text.to_ascii_uppercase();
     let ctx = format!("VOLU {id} {mode}");
 
+    let mut combi_spans = None;
     let mut body = match mode.as_str() {
         "COMBI" => {
-            let type_id = cur.next_i64(&ctx)?;
+            let (type_id, type_id_span) = cur.next_i64_spanned(&ctx)?;
+            let center_insert = Span::new(
+                type_id_span.file_id,
+                type_id_span.range.end..type_id_span.range.end,
+            );
             let is_cone = doc
                 .types
                 .get(&type_id)
                 .is_some_and(|st| matches!(st.kind, ShapeTypeKind::Cone { .. }));
             // Coordinates are optional only in legacy shorthand (`VOLU 1 COMBI 1 ENDV`).
-            let center = if cur.peek().is_some_and(|t| parse_f64(&t.text).is_some()) {
-                cur.next_vec3(&ctx)?
+            let (center, center_spans) =
+                if cur.peek().is_some_and(|t| parse_f64(&t.text).is_some()) {
+                    let (c, sp) = cur.next_vec3_spanned(&ctx)?;
+                    (c, Some(sp))
+                } else {
+                    ([0.0; 3], None)
+                };
+            let (cone_height, cone_height_span) = if is_cone {
+                let (h, sp) = cur.next_f64_spanned(&format!("{ctx} cone height"))?;
+                (Some(h), Some(sp))
             } else {
-                [0.0; 3]
+                (None, None)
             };
-            let cone_height = if is_cone {
-                Some(cur.next_f64(&format!("{ctx} cone height"))?)
-            } else {
-                None
-            };
+            combi_spans = Some(CombiVolSpans {
+                type_id: type_id_span,
+                center: center_spans,
+                center_insert,
+                cone_height: cone_height_span,
+                v_origin_id: None,
+            });
             VolumeBody::Combi {
                 type_id,
                 center,
@@ -841,9 +926,12 @@ fn parse_volu(cur: &mut Cursor<'_>, doc: &Document) -> Result<Volume, String> {
                 }
             }
             "V_ORIGIN" => {
-                let orig_v = cur.next_i64(&format!("VOLU {id} V_ORIGIN"))?;
+                let (orig_v, orig_span) = cur.next_i64_spanned(&format!("VOLU {id} V_ORIGIN"))?;
                 if let VolumeBody::Combi { origin_ref, .. } = &mut body {
                     *origin_ref = OriginRef::Volume(orig_v);
+                    if let Some(cs) = &mut combi_spans {
+                        cs.v_origin_id = Some(orig_span);
+                    }
                 } else {
                     return Err(format!("line {}: V_ORIGIN only valid in COMBI", t.line));
                 }
@@ -941,6 +1029,7 @@ fn parse_volu(cur: &mut Cursor<'_>, doc: &Document) -> Result<Volume, String> {
         smash,
         fictive,
         vol_except,
+        combi_spans,
     })
 }
 
@@ -953,10 +1042,14 @@ fn parse_copy(cur: &mut Cursor<'_>) -> Result<CopyDirective, String> {
             cur.next();
             break;
         }
-        let center = cur.next_vec3("COPY center")?;
+        let (center, center_spans) = cur.next_vec3_spanned("COPY center")?;
         cur.expect_kw("PLUS", "COPY")?;
         let increment = cur.next_i64("COPY increment")?;
-        copies.push(CopyTarget { center, increment });
+        copies.push(CopyTarget {
+            center,
+            increment,
+            center_spans,
+        });
     }
     Ok(CopyDirective { source_vol, copies })
 }
