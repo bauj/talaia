@@ -43,6 +43,8 @@ pub struct DevOptions {
     pub state: Option<PathBuf>,
     /// Whether `--backend` was explicitly passed on the CLI (overrides view file's backend).
     pub backend_explicit: bool,
+    /// Window renderer choice (`--renderer auto|wgpu|glow`).
+    pub renderer: crate::RendererChoice,
 }
 
 enum OrbitPhase {
@@ -110,9 +112,17 @@ pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
             .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
             .collect();
         ok.sort_by_key(|a| talaia_gpu::adapter_rank(&a.get_info()));
-        ok.first()
-            .map(|a| (*a).clone())
-            .ok_or_else(|| "no GPU adapter can show the window".to_string())
+        ok.first().map(|a| (*a).clone()).ok_or_else(|| {
+            let details: Vec<(String, wgpu::Backend, wgpu::DeviceType, bool)> = adapters
+                .iter()
+                .map(|a| {
+                    let info = a.get_info();
+                    let ok = surface.is_none_or(|s| a.is_surface_supported(s));
+                    (info.name, info.backend, info.device_type, ok)
+                })
+                .collect();
+            format_no_adapter_error(&details)
+        })
     }));
     egui_wgpu::WgpuConfiguration {
         wgpu_setup: WgpuSetup::CreateNew(setup),
@@ -457,7 +467,7 @@ impl eframe::App for ViewerApp {
         self.dev_hooks(&ctx, ui_ms);
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.settings.save();
     }
 }
@@ -2450,5 +2460,60 @@ fn sample_names(names: &[String]) -> String {
         format!("e.g. {}, …", shown.join(", "))
     } else {
         format!("e.g. {}", shown.join(", "))
+    }
+}
+
+/// Format a diagnostic when no wgpu adapter can present to the window surface.
+pub(crate) fn format_no_adapter_error(
+    adapters: &[(String, wgpu::Backend, wgpu::DeviceType, bool)],
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("no GPU adapter can show the window\nEnumerated adapters:");
+    if adapters.is_empty() {
+        out.push_str("\n  (none)");
+    } else {
+        for (name, backend, device_type, surface_ok) in adapters {
+            let _ = write!(
+                out,
+                "\n  - {name} ({backend:?}, {device_type:?}, surface_supported={surface_ok})"
+            );
+        }
+    }
+    out.push_str(
+        "\nHints (e.g. over forwarded X11 / MobaXterm without DRI3):\n  \
+         - retry with `--renderer glow` (OpenGL/GLX fallback)\n  \
+         - set `LIBGL_ALWAYS_SOFTWARE=1` or `WGPU_BACKEND=gl`\n  \
+         - install `mesa-vulkan-drivers` for software Vulkan (lavapipe)",
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_no_adapter_error;
+
+    #[test]
+    fn no_adapter_error_lists_empty_and_hints() {
+        let msg = format_no_adapter_error(&[]);
+        assert!(msg.contains("no GPU adapter can show the window"));
+        assert!(msg.contains("(none)"));
+        assert!(msg.contains("--renderer glow"));
+        assert!(msg.contains("LIBGL_ALWAYS_SOFTWARE=1"));
+        assert!(msg.contains("WGPU_BACKEND=gl"));
+        assert!(msg.contains("mesa-vulkan-drivers"));
+    }
+
+    #[test]
+    fn no_adapter_error_lists_enumerated_adapters() {
+        let msg = format_no_adapter_error(&[(
+            "NVIDIA GeForce RTX 4090".into(),
+            wgpu::Backend::Vulkan,
+            wgpu::DeviceType::DiscreteGpu,
+            false,
+        )]);
+        assert!(msg.contains("NVIDIA GeForce RTX 4090"));
+        assert!(msg.contains("Vulkan"));
+        assert!(msg.contains("DiscreteGpu"));
+        assert!(msg.contains("surface_supported=false"));
     }
 }

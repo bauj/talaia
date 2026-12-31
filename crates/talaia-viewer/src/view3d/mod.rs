@@ -182,9 +182,12 @@ impl View3d {
         backend: Box<dyn TraceBackend>,
         repaint: Option<egui::Context>,
         render_state: Option<egui_wgpu::RenderState>,
+        backend_choice: crate::document::BackendChoice,
     ) -> View3d {
         let hiding = Arc::new(CompiledHiding::solid(&g));
-        let display = render_state.map(|rs| GpuDisplay::new(rs, g.depth() as u32));
+        let display = render_state
+            .filter(|rs| GpuDisplay::is_supported(rs, backend_choice))
+            .map(|rs| GpuDisplay::new(rs, g.depth() as u32));
         View3d {
             g,
             looks,

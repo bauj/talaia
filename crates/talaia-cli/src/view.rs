@@ -12,6 +12,9 @@ pub(crate) struct ViewArgs {
     /// Where the 3D view traces: auto (the GPU on a hardware adapter), gpu or cpu.
     #[arg(long)]
     backend: Option<String>,
+    /// Window renderer: auto (wgpu, falling back to glow/OpenGL), wgpu or glow.
+    #[arg(long)]
+    renderer: Option<String>,
     /// Open the geometry at a saved view file (JSON).
     #[arg(long)]
     state: Option<PathBuf>,
@@ -30,6 +33,8 @@ impl ViewArgs {
     ) -> Result<u8, String> {
         let backend_explicit = self.backend.is_some();
         let choice = talaia_viewer::BackendChoice::parse(self.backend.as_deref().unwrap_or("auto"))?;
+        let renderer =
+            talaia_viewer::RendererChoice::parse(self.renderer.as_deref().unwrap_or("auto"))?;
         talaia_viewer::run(
             self.input,
             choice,
@@ -39,6 +44,7 @@ impl ViewArgs {
                 root_materials,
                 state: self.state,
                 backend_explicit,
+                renderer,
             },
         )?;
         Ok(0)

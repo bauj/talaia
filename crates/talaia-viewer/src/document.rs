@@ -926,6 +926,7 @@ impl Document {
                 cpu,
                 Some(ctx.clone()),
                 render_state.clone(),
+                choice,
             ),
             slice: SliceView::new(g.clone(), looks, region, ctx.clone()),
             orbit: Orbit::fit(&region, 1.5),

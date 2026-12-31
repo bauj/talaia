@@ -29,6 +29,39 @@ pub use app::{DevOptions, ViewerApp, wgpu_options};
 pub use document::BackendChoice;
 pub use state::ViewState;
 
+/// Which window renderer `eframe` uses: `auto` tries wgpu and falls back to Glow
+/// (OpenGL/GLX) on wgpu initialization failure (e.g. forwarded X11 / MobaXterm without
+/// DRI3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RendererChoice {
+    #[default]
+    Auto,
+    Wgpu,
+    Glow,
+}
+
+impl RendererChoice {
+    pub fn parse(s: &str) -> Result<RendererChoice, String> {
+        match s {
+            "auto" => Ok(RendererChoice::Auto),
+            "wgpu" => Ok(RendererChoice::Wgpu),
+            "glow" => Ok(RendererChoice::Glow),
+            _ => Err(format!("renderer {s}: auto, wgpu or glow")),
+        }
+    }
+}
+
+fn native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        renderer,
+        wgpu_options: wgpu_options(),
+        viewport: egui::ViewportBuilder::default()
+            .with_title("talaia")
+            .with_inner_size([1500.0, 860.0]),
+        ..Default::default()
+    }
+}
+
 /// Show the viewer window, on `input` or on the start screen, until it is closed.
 pub fn run(
     input: Option<std::path::PathBuf>,
@@ -42,18 +75,59 @@ pub fn run(
         // Fail fast on unreadable or malformed explicit --state before opening a window.
         ViewState::load(sp)?;
     }
-    let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Wgpu,
-        wgpu_options: wgpu_options(),
-        viewport: egui::ViewportBuilder::default()
-            .with_title("talaia")
-            .with_inner_size([1500.0, 860.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "talaia",
-        options,
-        Box::new(move |cc| Ok(Box::new(ViewerApp::new(cc, input, choice, dev)))),
-    )
-    .map_err(|e| e.to_string())
+    match dev.renderer {
+        RendererChoice::Glow => eframe::run_native(
+            "talaia",
+            native_options(eframe::Renderer::Glow),
+            Box::new(move |cc| Ok(Box::new(ViewerApp::new(cc, input, choice, dev)))),
+        )
+        .map_err(|e| e.to_string()),
+        RendererChoice::Wgpu => eframe::run_native(
+            "talaia",
+            native_options(eframe::Renderer::Wgpu),
+            Box::new(move |cc| Ok(Box::new(ViewerApp::new(cc, input, choice, dev)))),
+        )
+        .map_err(|e| e.to_string()),
+        RendererChoice::Auto => {
+            let input_fb = input.clone();
+            let dev_fb = dev.clone();
+            match eframe::run_native(
+                "talaia",
+                native_options(eframe::Renderer::Wgpu),
+                Box::new(move |cc| Ok(Box::new(ViewerApp::new(cc, input, choice, dev)))),
+            ) {
+                Ok(()) => Ok(()),
+                Err(eframe::Error::Wgpu(err)) => {
+                    eprintln!(
+                        "talaia-viewer: wgpu initialization failed ({err}); falling back to OpenGL (glow)"
+                    );
+                    eframe::run_native(
+                        "talaia",
+                        native_options(eframe::Renderer::Glow),
+                        Box::new(move |cc| {
+                            Ok(Box::new(ViewerApp::new(cc, input_fb, choice, dev_fb)))
+                        }),
+                    )
+                    .map_err(|glow_err| {
+                        format!("wgpu failed ({err}); glow fallback also failed ({glow_err})")
+                    })
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RendererChoice;
+
+    #[test]
+    fn renderer_choice_parse() {
+        assert_eq!(RendererChoice::parse("auto"), Ok(RendererChoice::Auto));
+        assert_eq!(RendererChoice::parse("wgpu"), Ok(RendererChoice::Wgpu));
+        assert_eq!(RendererChoice::parse("glow"), Ok(RendererChoice::Glow));
+        let err = RendererChoice::parse("vulkan").unwrap_err();
+        assert!(err.contains("auto, wgpu or glow"), "unexpected err: {err}");
+    }
 }

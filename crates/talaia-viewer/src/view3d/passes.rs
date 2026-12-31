@@ -401,6 +401,36 @@ pub struct GpuDisplay {
 }
 
 impl GpuDisplay {
+    /// Whether `render_state` can (and should) run the GPU display compute pipeline.
+    ///
+    /// Requires compute shaders, at least 5 storage buffers per stage (`resolve.wgsl`),
+    /// at least 1 storage texture per stage (`pass_layout`), and non-zero compute
+    /// dispatch dimensions. Also returns `false` on software adapters
+    /// (`DeviceType::Cpu`, e.g. llvmpipe/lavapipe) unless `--backend gpu` was requested
+    /// explicitly, so software windows use the native CPU display composer.
+    pub fn is_supported(
+        render_state: &egui_wgpu::RenderState,
+        backend: crate::document::BackendChoice,
+    ) -> bool {
+        let info = render_state.adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu
+            && backend != crate::document::BackendChoice::Gpu
+        {
+            return false;
+        }
+        let downlevel = render_state.adapter.get_downlevel_capabilities();
+        if !downlevel
+            .flags
+            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        {
+            return false;
+        }
+        let limits = render_state.device.limits();
+        limits.max_storage_buffers_per_shader_stage >= 5
+            && limits.max_storage_textures_per_shader_stage >= 1
+            && limits.max_compute_workgroups_per_dimension > 0
+    }
+
     pub fn new(render_state: egui_wgpu::RenderState, max_depth: u32) -> GpuDisplay {
         let device = &render_state.device;
         let resolve_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {

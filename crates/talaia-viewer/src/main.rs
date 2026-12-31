@@ -13,6 +13,9 @@ struct Args {
     /// Where the 3D view traces: auto (the GPU on a hardware adapter), gpu or cpu.
     #[arg(long)]
     backend: Option<String>,
+    /// Window renderer: auto (wgpu, falling back to glow/OpenGL), wgpu or glow.
+    #[arg(long)]
+    renderer: Option<String>,
     /// Open the geometry at a saved view file (JSON).
     #[arg(long)]
     state: Option<PathBuf>,
@@ -32,16 +35,18 @@ fn main() -> std::process::ExitCode {
     let args = Args::parse();
     let backend_explicit = args.backend.is_some();
     let backend_str = args.backend.as_deref().unwrap_or("auto");
+    let renderer_str = args.renderer.as_deref().unwrap_or("auto");
     let run = talaia_viewer::BackendChoice::parse(backend_str)
         .and_then(|choice| {
+            let renderer = talaia_viewer::RendererChoice::parse(renderer_str)?;
             let root_materials = args
                 .root_materials
                 .as_deref()
                 .map(talaia_scene::open::MaterialSource::parse)
                 .transpose()?;
-            Ok((choice, root_materials))
+            Ok((choice, renderer, root_materials))
         })
-        .and_then(|(choice, root_materials)| {
+        .and_then(|(choice, renderer, root_materials)| {
             talaia_viewer::run(
                 args.input,
                 choice,
@@ -51,6 +56,7 @@ fn main() -> std::process::ExitCode {
                     root_materials,
                     state: args.state,
                     backend_explicit,
+                    renderer,
                 },
             )
         });
